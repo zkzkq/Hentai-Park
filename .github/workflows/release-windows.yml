@@ -3,49 +3,69 @@ name: Release Windows EXE/ZIP (fork 源码构建)
 # fork 专用：内联 windows-release.yml 的打包步骤，去掉 `environment: release`
 # 审批门槛与 checks 复用。无 PFX 时 package-release.mjs 自动产出 *-unsigned
 # 便携 ZIP + Inno Setup EXE，不失败；需要正式签名请自行用证书重签。
+# 编译完自动发布到 GitHub Release。
 on:
-  workflow_dispatch:
+ workflow_dispatch:
 
 permissions:
-  contents: read
+ contents: write
 
 concurrency:
-  group: windows-release-fork-${{ github.ref }}
-  cancel-in-progress: false
+ group: windows-release-fork-${{ github.ref }}
+ cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, arm64]
-    runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Ensure Inno Setup 6 is installed
-        run: |
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - name: Package Windows Setup EXE and Portable ZIP (unsigned OK)
-        run: node 'clients/windows/scripts/package-release.mjs' package '${{ matrix.arch }}'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: distribution-windows-${{ matrix.arch }}
-          path: test/distribution/*
-          if-no-files-found: error
-          retention-days: 7
+ build:
+   strategy:
+     fail-fast: false
+     matrix:
+       arch: [x64, arm64]
+   runs-on: windows-latest
+   timeout-minutes: 45
+   defaults:
+     run: {shell: pwsh}
+   steps:
+     - uses: actions/checkout@v4
+       with:
+         persist-credentials: false
+     - uses: actions/setup-node@v4
+       with:
+         node-version: '22'
+     - uses: actions/setup-dotnet@v4
+       with:
+         dotnet-version: '10.0.x'
+     - name: Ensure Inno Setup 6 is installed
+       run: |
+         $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+         if (-not (Test-Path $iscc)) {
+           choco install innosetup --no-progress -y
+           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+         }
+     - name: Package Windows Setup EXE and Portable ZIP (unsigned OK)
+       run: node 'clients/windows/scripts/package-release.mjs' package '${{ matrix.arch }}'
+     - uses: actions/upload-artifact@v4
+       with:
+         name: distribution-windows-${{ matrix.arch }}
+         path: test/distribution/*
+         if-no-files-found: error
+         retention-days: 7
+
+ release:
+   needs: build
+   runs-on: ubuntu-latest
+   permissions:
+     contents: write
+   steps:
+     - uses: actions/download-artifact@v4
+       with:
+         path: dist
+         pattern: distribution-windows-*
+     - uses: softprops/action-gh-release@v2
+       with:
+         tag_name: v0.17.2-windows-${{ github.run_number }}
+         name: HentaiPark v0.17.2 Windows (build ${{ github.run_number }})
+         files: |
+           dist/**/*.exe
+           dist/**/*.zip
+         generate_release_notes: true
+         fail_on_unmatched_files: true
