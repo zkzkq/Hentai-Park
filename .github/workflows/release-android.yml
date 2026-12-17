@@ -1,0 +1,17 @@
+name: Release Android APK (fork 源码构建)
+
+# fork 专用：复用上游 build.yml，关闭签名门槛（release:false），
+# 只跑 Android 三 ABI，产物上传为 distribution-android artifact。
+# 触发后到本 run 的 Artifacts 下载 APK；需要正式签名请自行用 keystore 重签。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    uses: ./.github/workflows/build.yml
+    with:
+      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"}]}'
+      release: false
