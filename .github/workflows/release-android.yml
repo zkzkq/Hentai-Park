@@ -1,42 +1,60 @@
 name: Release Android APK (fork 源码构建)
 
 # fork 专用：内联 build.yml 的 Android 编译步骤（release 签名门槛关闭），
-# 编译完直接上传三个 ABI 的无签名 APK（build.yml 的 package 步骤按设计不分发无签名包）。
+# 编译完上传三个 ABI 的无签名 APK，并自动发布到 GitHub Release。
 on:
-  workflow_dispatch:
+ workflow_dispatch:
 
 permissions:
-  contents: read
+ contents: write
 
 jobs:
-  android:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
-    defaults:
-      run: {shell: bash}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: clients/web/.nvmrc
-      - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17', cache: gradle}
-      - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: '9.3.1'}
-      - name: Build Android Compose (unsigned)
-        run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
-          "$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
-          npm install --global pnpm@10.33.2
-          pnpm --dir clients/web install --frozen-lockfile
-          gradle -p clients/android :app:assembleRelease --max-workers=2 --no-daemon
-      - name: Upload unsigned APKs
-        uses: actions/upload-artifact@v4
-        with:
-          name: distribution-android-unsigned
-          path: clients/android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: error
-          retention-days: 7
+ android:
+   runs-on: ubuntu-24.04
+   timeout-minutes: 55
+   defaults:
+     run: {shell: bash}
+   steps:
+     - uses: actions/checkout@v4
+       with:
+         persist-credentials: false
+     - uses: actions/setup-node@v4
+       with:
+         node-version-file: clients/web/.nvmrc
+     - uses: actions/setup-java@v4
+       with: {distribution: temurin, java-version: '17', cache: gradle}
+     - uses: gradle/actions/setup-gradle@v4
+       with: {gradle-version: '9.3.1'}
+     - name: Build Android Compose (unsigned)
+       run: |
+         rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+         sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+         "$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+         npm install --global pnpm@10.33.2
+         pnpm --dir clients/web install --frozen-lockfile
+         gradle -p clients/android :app:assembleRelease --max-workers=2 --no-daemon
+     - name: Upload unsigned APKs
+       uses: actions/upload-artifact@v4
+       with:
+         name: distribution-android-unsigned
+         path: clients/android/app/build/outputs/apk/**/*.apk
+         if-no-files-found: error
+         retention-days: 7
+
+ release:
+   needs: android
+   runs-on: ubuntu-latest
+   permissions:
+     contents: write
+   steps:
+     - uses: actions/download-artifact@v4
+       with:
+         name: distribution-android-unsigned
+         path: dist
+     - uses: softprops/action-gh-release@v2
+       with:
+         tag_name: v0.17.2-android-${{ github.run_number }}
+         name: HentaiPark v0.17.2 Android (build ${{ github.run_number }})
+         files: dist/**/*.apk
+         generate_release_notes: true
+         fail_on_unmatched_files: true
