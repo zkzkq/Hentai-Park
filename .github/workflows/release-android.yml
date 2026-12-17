@@ -1,8 +1,7 @@
 name: Release Android APK (fork 源码构建)
 
-# fork 专用：复用上游 build.yml，关闭签名门槛（release:false），
-# 只跑 Android 三 ABI，产物上传为 distribution-android artifact。
-# 触发后到本 run 的 Artifacts 下载 APK；需要正式签名请自行用 keystore 重签。
+# fork 专用：内联 build.yml 的 Android 编译步骤（release 签名门槛关闭），
+# 编译完直接上传三个 ABI 的无签名 APK（build.yml 的 package 步骤按设计不分发无签名包）。
 on:
   workflow_dispatch:
 
@@ -11,7 +10,33 @@ permissions:
 
 jobs:
   android:
-    uses: ./.github/workflows/build.yml
-    with:
-      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"}]}'
-      release: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run: {shell: bash}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/web/.nvmrc
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17', cache: gradle}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '9.3.1'}
+      - name: Build Android Compose (unsigned)
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          "$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          npm install --global pnpm@10.33.2
+          pnpm --dir clients/web install --frozen-lockfile
+          gradle -p clients/android :app:assembleRelease --max-workers=2 --no-daemon
+      - name: Upload unsigned APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: distribution-android-unsigned
+          path: clients/android/app/build/outputs/apk/release/app-*-release.apk
+          if-no-files-found: error
+          retention-days: 7
