@@ -10,7 +10,54 @@ namespace Park.App.Views;
 
 public static partial class LibraryAndSettingsViews
 {
-    private static FrameworkElement RepositoryActions(TextBlock status, Action refresh)
+    private sealed class SiteFilters
+    {
+        private readonly TextBox search = new() { PlaceholderText = L.Tr("搜索站点") };
+        private readonly ComboBox category = new() { MaxWidth = 160 };
+        public Grid Bar { get; } = new() { ColumnSpacing = 8 };
+        public bool Active => category.SelectedIndex > 0 || !string.IsNullOrWhiteSpace(search.Text);
+        public event Action? Changed;
+
+        public SiteFilters()
+        {
+            Bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Bar.Children.Add(search);
+            Grid.SetColumn(category, 1);
+            Bar.Children.Add(category);
+            search.TextChanged += (_, _) => Changed?.Invoke();
+            category.SelectionChanged += (_, _) => { if (!updating) Changed?.Invoke(); };
+        }
+
+        private bool updating;
+        private string[] ids = [];
+        public void Categories(IEnumerable<string?> categories)
+        {
+            var next = categories.Select(id => string.IsNullOrWhiteSpace(id) ? "other" : id)
+                .Distinct().OrderBy(id => L.DomainDisplayName(id)).ToArray();
+            if (category.ItemsSource != null && ids.SequenceEqual(next)) return;
+            var previous = category.SelectedIndex > 0 ? ids[category.SelectedIndex - 1] : "";
+            updating = true;
+            ids = next;
+            category.ItemsSource = new[] { L.Tr("全部分类") }.Concat(ids.Select(id => L.DomainDisplayName(id))).ToArray();
+            category.SelectedIndex = Array.IndexOf(ids, previous) + 1;
+            updating = false;
+        }
+
+        public bool Matches(string key, string name, string? domain, string? description)
+        {
+            if (string.IsNullOrWhiteSpace(domain)) domain = "other";
+            if (category.SelectedIndex > 0 && ids[category.SelectedIndex - 1] != domain) return false;
+            var q = search.Text.Trim();
+            return q.Length == 0 || new[] { key, name, domain, L.DomainDisplayName(domain), description }
+                .Any(value => value?.Contains(q, StringComparison.OrdinalIgnoreCase) == true);
+        }
+
+        public bool Matches(InstalledSourceRecord site) =>
+            Matches(site.Key, site.Manifest.Name, site.Manifest.Category, site.Manifest.Description);
+    }
+
+    private static FrameworkElement RepositoryActions(TextBlock status, Action refresh, SiteFilters filters)
     {
         var manager = AppHost.Instance.Sources;
         var tools = new StackPanel { Orientation=Orientation.Horizontal, Spacing = 8 };
@@ -95,8 +142,8 @@ public static partial class LibraryAndSettingsViews
                 timeout.CancelAfter(TimeSpan.FromSeconds(20));
                 try
                 {
-                    var rows = await manager.CheckRepositoryAsync(url, timeout.Token);
-                    entries.AddRange(rows.Where(item => newIndex != null || manager.IsRegistered(item.Key)));
+                    var candidates = await manager.CheckRepositoryAsync(url, timeout.Token);
+                    entries.AddRange(candidates.Where(item => newIndex != null || manager.IsRegistered(item.Key)));
                 }
                 catch when (!lifetime.IsCancellationRequested) { failures = true; }
             }
@@ -106,13 +153,109 @@ public static partial class LibraryAndSettingsViews
                 ShowStatus(failures ? "加载失败" : "站点已是最新版本");
                 return;
             }
-            var items = new ListView { MaxHeight = 360, SelectionMode = ListViewSelectionMode.Multiple };
+            var items = new StackPanel { Spacing = 4 };
+            var rows = new List<(RepositoryItem Item, CheckBox Check, bool Default)>();
+            var filter = new SiteFilters();
+            filter.Categories(entries.Select(item => item.Category));
+            var all = new CheckBox { Content = L.Tr("全选") };
+            var count = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+            var only = ParkKit.TonalButton(L.Tr("仅选当前结果"));
+            var empty = new TextBlock { Text = L.Tr("没有找到") };
+            var content = new StackPanel { Spacing = 8 };
+            if (newIndex != null) content.Children.Add(new TextBlock {
+                Text = L.Tr("新站点默认全选，安装后启用。"), TextWrapping = TextWrapping.Wrap
+            });
+            content.Children.Add(filter.Bar);
+            content.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { all, count } });
+            content.Children.Add(only);
+            content.Children.Add(empty);
+            content.Children.Add(new ScrollViewer { MaxHeight = 320, Content = items });
+            var dialog = new ContentDialog {
+                XamlRoot = tools.XamlRoot, Title = L.Tr(newIndex == null ? "第三方站点更新" : "选择要安装的站点"),
+                Content = content, PrimaryButtonText = L.Tr(newIndex == null ? "更新全部" : "安装"),
+                CloseButtonText = L.Tr("取消")
+            };
+            static string TypeLabel(string? type) => type switch
+            {
+                "video" => L.Tr("视频"),
+                "comic" => L.Tr("漫画"),
+                "novel" => L.Tr("小说"),
+                "voice" => L.Tr("音频"),
+                "game" => L.Tr("游戏"),
+                "tavern" => L.Tr("酒馆"),
+                "article" => L.Tr("文章"),
+                _ => type ?? ""
+            };
             foreach (var item in entries)
-                items.Items.Add($"{item.Name} · {item.Key} · {item.Version} ({item.RepositoryUrl.Host})");
-            if (newIndex == null)
-                foreach (var row in items.Items) items.SelectedItems.Add(row);
-            if (!await Confirm("第三方站点", items, newIndex == null ? "更新全部" : "安装")) return;
-            var selected = items.SelectedItems.Select(row => entries[items.Items.IndexOf(row)]).ToList();
+            {
+                var box = new StackPanel { Spacing = 2, Padding = new Thickness(0, 4, 0, 4) };
+                box.Children.Add(new TextBlock { Text = $"{item.Name} · {item.Key}", TextWrapping = TextWrapping.Wrap });
+                var meta = string.Join(" · ", new[]
+                {
+                    string.IsNullOrWhiteSpace(item.Category) ? null : L.DomainDisplayName(item.Category),
+                    string.IsNullOrWhiteSpace(item.Version) ? null : $"v{item.Version}",
+                    string.IsNullOrWhiteSpace(item.Type) ? null : TypeLabel(item.Type),
+                    item.RepositoryUrl.Host
+                }.Where(part => !string.IsNullOrWhiteSpace(part)));
+                box.Children.Add(new TextBlock
+                {
+                    Text = meta,
+                    FontSize = 12,
+                    Foreground = ParkTheme.Current.OnSurfaceVariant,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                if (!string.IsNullOrWhiteSpace(item.Description))
+                {
+                    box.Children.Add(new TextBlock
+                    {
+                        Text = item.Description,
+                        FontSize = 12,
+                        Foreground = ParkTheme.Current.OnSurfaceVariant,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxLines = 2,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                }
+                var initial = newIndex == null || !manager.IsRegistered(item.Key);
+                if (!initial) box.Children.Add(new TextBlock { Text = L.Tr("已安装") });
+                var check = new CheckBox { Content = box, IsChecked = initial, HorizontalAlignment = HorizontalAlignment.Stretch };
+                check.Click += (_, _) => Sync();
+                rows.Add((item, check, initial));
+                items.Children.Add(check);
+            }
+            void Sync()
+            {
+                var n = rows.Count(r => r.Check.IsChecked == true);
+                var defaults = rows.Where(r => r.Default).ToArray();
+                dialog.IsPrimaryButtonEnabled = n > 0;
+                count.Text = L.Tr("已选 {count}").Replace("{count}", n.ToString());
+                all.IsEnabled = defaults.Length > 0 || n > 0;
+                all.IsChecked = defaults.Length == 0 ? n > 0 : defaults.All(r => r.Check.IsChecked == true);
+            }
+            void ApplyFilter()
+            {
+                foreach (var (item, check, _) in rows)
+                    check.Visibility = filter.Matches(item.Key, item.Name, item.Category, item.Description)
+                        ? Visibility.Visible : Visibility.Collapsed;
+                empty.Visibility = rows.Any(r => r.Check.Visibility == Visibility.Visible) ? Visibility.Collapsed : Visibility.Visible;
+                only.Visibility = filter.Active ? Visibility.Visible : Visibility.Collapsed;
+                only.IsEnabled = rows.Any(r => r.Default && r.Check.Visibility == Visibility.Visible);
+            }
+            filter.Changed += ApplyFilter;
+            all.Click += (_, _) => {
+                foreach (var (_, check, initial) in rows)
+                    if (initial || all.IsChecked != true) check.IsChecked = all.IsChecked;
+                Sync();
+            };
+            only.Click += (_, _) => {
+                foreach (var (_, check, initial) in rows)
+                    check.IsChecked = initial && check.Visibility == Visibility.Visible;
+                Sync();
+            };
+            ApplyFilter();
+            Sync();
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            var selected = rows.Where(r => r.Check.IsChecked == true).Select(r => r.Item).ToList();
             foreach (var item in selected)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -132,7 +275,8 @@ public static partial class LibraryAndSettingsViews
         AddAction("第三方站点更新", () => Browse(null));
         AddAction("批量操作", async () =>
         {
-            var available = manager.AllSources;
+            var available = manager.AllSources.Where(filters.Matches).ToList();
+            if (available.Count == 0) { ShowStatus("没有找到"); return; }
             var list = new ListView { MaxHeight = 320, SelectionMode = ListViewSelectionMode.Multiple };
             foreach (var site in available) list.Items.Add($"{site.Manifest.Name} ({site.Key})");
             var operation = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -146,7 +290,18 @@ public static partial class LibraryAndSettingsViews
             };
             operation.SelectionChanged += (_, _) =>
                 picker.Visibility = operation.SelectedIndex == 4 ? Visibility.Visible : Visibility.Collapsed;
-            var content = new StackPanel { Spacing = 8, Children = { operation, picker, list } };
+            var all = new CheckBox { Content = L.Tr("全选") };
+            var count = new TextBlock { Text = $"0 / {available.Count}", VerticalAlignment = VerticalAlignment.Center };
+            all.Click += (_, _) => {
+                if (all.IsChecked == true) list.SelectAll();
+                else list.SelectedItems.Clear();
+            };
+            list.SelectionChanged += (_, _) => {
+                all.IsChecked = list.SelectedItems.Count == available.Count;
+                count.Text = $"{list.SelectedItems.Count} / {available.Count}";
+            };
+            var selection = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { all, count } };
+            var content = new StackPanel { Spacing = 8, Children = { operation, picker, selection, list } };
             if (!await Confirm("批量操作", content, "确定") || list.SelectedItems.Count == 0) return;
             var keys = list.SelectedItems.Select(row => available[list.Items.IndexOf(row)].Key).ToHashSet();
             switch (operation.SelectedIndex)
@@ -158,7 +313,7 @@ public static partial class LibraryAndSettingsViews
                 case 2:
                 case 3:
                     manager.ResetLatencyOrder();
-                    await manager.SaveOrderAsync(available.OrderBy(s => keys.Contains(s.Key) == (operation.SelectedIndex == 3))
+                    await manager.SaveOrderAsync(manager.AllSources.OrderBy(s => keys.Contains(s.Key) == (operation.SelectedIndex == 3))
                         .Select(s => s.Key).ToList());
                     break;
                 case 4 when picker.SelectedIndex >= 0:

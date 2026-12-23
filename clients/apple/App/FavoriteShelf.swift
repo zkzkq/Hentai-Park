@@ -57,7 +57,7 @@ private extension View {
                         }
                     }
                 }
-            } else if message == nil { ProgressView() }
+            } else if message == nil { ParkPageLoading() }
             else { Button(tr("重试")) { revision += 1 } }
         }
         .disabled(busy)
@@ -153,11 +153,24 @@ private extension View {
                 Button(tr("返回")) { self.choice = nil; failed = false }
             } else if let site {
                 Text(site.name ?? site.key)
-                TextField(tr("搜索"), text: $term)
-                Button(tr("搜索")) { request += 1 }.disabled(term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                HStack {
+                    ParkSearchCapsule(text: $term, placeholder: tr("搜索")) {
+                        if !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { request += 1 }
+                    }.submitLabel(.search)
+                    Button { request += 1 } label: {
+                        Label(tr("搜索"), systemImage: "arrow.up").labelStyle(.iconOnly)
+                    }.buttonStyle(ParkCircleGlassButtonStyle())
+                        .disabled(term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
                 if let results {
                     if results.isEmpty { Text(tr("没有找到")) }
-                    List(results) { row in Button(row.title) { choice = row; failed = false } }
+                    List(results) { row in
+                        Button { choice = row; failed = false } label: {
+                            ParkResultPreview(session: session, site: site, item: row, tr: tr) {
+                                Text(row.title)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }.parkPageSurface()
                 }
                 Button(tr("返回")) { self.site = nil; results = nil; failed = false }
             } else if let sites {
@@ -311,24 +324,30 @@ private extension View {
     let tr: (String) -> String
     let details: (LibraryWork) -> Void
     let open: (LibraryWork, String) -> Void
-    var containerWidth: CGFloat = 390
+    @State private var containerWidth: CGFloat = 0
+    @ScaledMetric(relativeTo: .subheadline) private var titleHeight: CGFloat = 36
     @State private var expanded: LibraryWorkID?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.sizeCategory) private var textSize
 
+    @Environment(\.blurCovers) private var blurCovers
+
     var body: some View {
-        let textOnly = works.allSatisfy { $0.media == "novel" && (options.stats[$0.source + ":" + $0.workId]?.cover ?? "").isEmpty }
-        let columns = textOnly
-            ? [GridItem(.flexible())]
-            : ParkAspect.gridColumns(
-                for: containerWidth,
-                aspect: ParkAspect.portrait,
-                accessibility: textSize.isAccessibilityCategory,
-                fixed: options.display.gridColumns
-            )
+        let columns = ParkAspect.gridColumns(
+            for: containerWidth,
+            aspect: ParkAspect.portrait,
+            accessibility: textSize.isAccessibilityCategory,
+            fixed: options.display.gridColumns
+        )
         if options.grid {
             LazyVGrid(columns: columns, alignment: .leading, spacing: ParkGap.l) { entries }
                 .padding(.horizontal, ParkGap.page)
+                .frame(maxWidth: .infinity)
+                .background(GeometryReader { area in
+                    Color.clear
+                        .onAppear { containerWidth = area.size.width }
+                        .onChange(of: area.size.width) { containerWidth = $0 }
+                })
         } else {
             LazyVStack(alignment: .leading, spacing: 0) { entries }
                 .padding(.horizontal, ParkGap.page)
@@ -338,6 +357,8 @@ private extension View {
     private var entries: some View {
         ForEach(works, id: \.libraryID) { work in
             let info = options.stats[work.source + ":" + work.workId]
+            let jacket = work.media == "novel" && info != nil && (info?.cover ?? "").isEmpty
+                && info?.coverBlurred != true && !blurCovers
             let selected = options.selected.contains(work.libraryID)
             let localOnly = work.source == "local" || work.media == "bundle"
             let canOpenLocal = work.downloaded && !work.invalidDownload && !work.chapters.isEmpty
@@ -361,35 +382,41 @@ private extension View {
                                     source: work.source,
                                     address: info?.cover ?? "",
                                     aspect: ParkAspect.portrait,
-                                    placeholder: placeholder
+                                    placeholder: placeholder, coverBlurred: info?.coverBlurred == true,
+                                    bookPaper: jacket ? ParkCoverImage.paper(work.source, work.workId) : nil
                                 )
-                                if options.selecting {
-                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundColor(selected ? .accentColor : .white)
-                                        .padding(6)
-                                        .background(Circle().fill(ParkPalette.scrim))
-                                        .padding(6)
-                                }
-                                if options.display.badgeUnread, let info, !info.oneShot, info.unread > 0 {
-                                    HStack {
-                                        Spacer()
-                                        Text(String(info.unread))
-                                            .font(.caption2.weight(.semibold).monospacedDigit())
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Capsule().fill(Color.accentColor))
-                                            .padding(6)
+                                if jacket {
+                                    ParkBookText(author: info?.author ?? "",
+                                        reserveTop: options.selecting || (options.display.badgeUnread && (info?.unread ?? 0) > 0)) {
+                                        Text(bookTitleLines(work.title))
                                     }
                                 }
+                                HStack(alignment: .top, spacing: ParkGap.xs) {
+                                    if options.selecting {
+                                        ParkCoverSelection(selected: selected).layoutPriority(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                    if options.display.badgeUnread, let info, !info.oneShot, info.unread > 0 {
+                                        Text(String(info.unread))
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                            .foregroundColor(ParkPalette.onAccent(scheme))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(ParkPalette.defaultAccent(scheme)))
+                                    }
+                                }
+                                .padding(6)
                             }
-                            Text(work.title)
-                                .font(.system(.subheadline, design: .serif).weight(.medium))
-                                .foregroundColor(ParkPalette.onSurface(scheme))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
+                            if !jacket {
+                                Text(work.title)
+                                    .font(.system(.subheadline, design: .serif).weight(.medium))
+                                    .foregroundColor(ParkPalette.onSurface(scheme))
+                                    .lineLimit(textSize.isAccessibilityCategory ? nil : (work.media == "game" ? 3 : 2))
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, minHeight: titleHeight, alignment: .topLeading)
+                            }
                             HStack(spacing: 4) {
                                 if options.display.badgeSource {
                                     Text(work.source)
@@ -400,7 +427,7 @@ private extension View {
                                 if options.display.badgeDownloaded, info?.downloaded == true {
                                     Image(systemName: "arrow.down.circle.fill")
                                         .font(.caption2)
-                                        .foregroundColor(.accentColor)
+                                        .foregroundColor(ParkPalette.defaultAccent(scheme))
                                 }
                             }
                         }
@@ -410,7 +437,7 @@ private extension View {
                         HStack(alignment: .center, spacing: ParkGap.m) {
                             if options.selecting {
                                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(selected ? .accentColor : ParkPalette.onSurfaceVariant(scheme))
+                                    .foregroundColor(selected ? ParkPalette.defaultAccent(scheme) : ParkPalette.onSurfaceVariant(scheme))
                             }
                             ParkCoverImage(
                                 session: session,
@@ -426,7 +453,7 @@ private extension View {
                                 Text(work.title)
                                     .font(.system(.body, design: .serif).weight(.medium))
                                     .foregroundColor(ParkPalette.onSurface(scheme))
-                                    .lineLimit(2)
+                                    .lineLimit(textSize.isAccessibilityCategory ? nil : 2)
                                     .multilineTextAlignment(.leading)
                                 HStack(spacing: 6) {
                                     if options.display.badgeSource {
@@ -443,10 +470,10 @@ private extension View {
                                     if options.display.badgeDownloaded, info?.downloaded == true {
                                         Text(tr("已下载"))
                                             .font(.caption2.weight(.medium))
-                                            .foregroundColor(.accentColor)
+                                            .foregroundColor(ParkPalette.defaultAccent(scheme))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                            .background(Capsule().fill(ParkPalette.defaultAccent(scheme).opacity(0.10)))
                                     }
                                 }
                             }
@@ -454,10 +481,10 @@ private extension View {
                             if options.display.badgeUnread, let info, !info.oneShot, info.unread > 0 {
                                 Text(String(info.unread))
                                     .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundColor(.white)
+                                    .foregroundColor(ParkPalette.onAccent(scheme))
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color.accentColor))
+                                    .background(Capsule().fill(ParkPalette.defaultAccent(scheme)))
                             }
                         }
                         .padding(.vertical, 8)

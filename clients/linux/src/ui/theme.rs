@@ -213,6 +213,46 @@ button.park-tab-active:hover {{
     background-color: {accent_soft};
 }}
 
+flowbox.park-tags > flowboxchild {{
+    padding: 0;
+    margin: 0;
+}}
+
+button.park-action-tag, button.park-service {{
+    border: none;
+    box-shadow: none;
+    background: {high};
+    color: {on_surface};
+    border-radius: 999px;
+    padding: 4px 8px;
+    min-height: 20px;
+    font-size: 0.92em;
+    font-weight: 500;
+}}
+
+button.park-service {{
+    border-radius: 10px;
+    min-height: 24px;
+    padding: 5px 12px;
+}}
+
+button.park-service:checked, button.park-action-tag:checked {{
+    background: {accent_soft};
+    color: {accent_soft_fg};
+}}
+
+button.park-reverse-picker {{
+    border: 1px solid {outline};
+    border-radius: 16px;
+    background: {high};
+    min-height: 150px;
+    padding: 0;
+}}
+
+button.park-action-tag:hover, button.park-service:hover, button.park-reverse-picker:hover {{
+    background: {highest};
+}}
+
 button.park-chip {{
     border-radius: 999px;
     padding: 3px 11px;
@@ -294,6 +334,20 @@ button.park-card:hover {{
     font-size: 11px;
 }}
 
+.park-jacket {{
+    border-radius: 9px;
+    background-color: #e1ded7;
+}}
+.park-jacket .park-card-title {{
+    font-family: serif;
+    font-size: 17px;
+    color: #262528;
+}}
+.park-jacket .park-card-meta {{
+    font-size: 13px;
+    color: #403d43;
+}}
+
 .park-section {{
     background-color: {card};
     border: 1px solid {outline};
@@ -318,6 +372,30 @@ button.park-card:hover {{
     color: {on_surface};
     font-size: 20px;
     font-weight: 600;
+}}
+
+.park-shelf-header,
+.park-site-row {{
+    border-bottom: 1px solid {outline};
+    padding-bottom: 4px;
+}}
+
+.park-shelf-header button.flat,
+.park-site-row button.image-button {{
+    color: {on_variant};
+}}
+
+.park-shelf-header button.park-shelf-title {{
+    color: {on_surface};
+    font-size: 16px;
+    font-weight: 600;
+    padding: 4px 8px;
+}}
+
+.park-shelf-header button.flat:hover,
+.park-site-row button.flat:hover {{
+    color: {accent_soft_fg};
+    background-color: {accent_soft};
 }}
 
 .park-list-row {{

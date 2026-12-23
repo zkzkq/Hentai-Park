@@ -1,24 +1,42 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
+using System.Text;
 using Park.Core;
+using Park.Core.Configuration;
 using Park.Core.Localization;
+using Park.Native.Bindings;
 
 namespace Park.App.Services;
 
 internal static class ContentTranslation
 {
-    internal static async Task<string> TranslateAsync(string text, CancellationToken ct)
+    internal static Task<string> TranslateAsync(string text, CancellationToken ct)
     {
         var language = PublicContract.Languages.First(language => language.Id == L.CurrentLocale).TranslationId;
-        var url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&dt=t&tl=" +
-            Uri.EscapeDataString(language) + "&q=" + Uri.EscapeDataString(text);
-        var options = JsonSerializer.SerializeToElement(new { url, followRedirects = false, timeout = 12000 });
-        var response = await AppHost.Instance.Http.SendSourceRequestAsync("_translation", ["translate.googleapis.com"], "native", options, ct);
-        if (response.Status is < 200 or >= 300 || response.Body.Length > 512000 ||
-            JsonNode.Parse(response.Body) is not JsonArray rows || rows.FirstOrDefault() is not JsonArray sentences)
-            throw new InvalidDataException();
-        var translated = string.Concat(sentences.OfType<JsonArray>().Select(row => row.FirstOrDefault()?.GetValue<string>())).Trim();
-        if (translated.Length == 0) throw new InvalidDataException();
-        return translated;
+        return Task.Run(() =>
+        {
+            var service = AppHost.Instance.TextService ?? throw new InvalidOperationException();
+            service.SetSiteDnsFallback(AppSettings.Instance.SiteDnsFallback);
+            using var request = new Request();
+            using var registration = ct.Register(request.Cancel);
+            var output = new StringBuilder();
+            // The shared translator accepts up to 1,000 UTF-16 units per request.
+            for (var start = 0; start < text.Length;)
+            {
+                ct.ThrowIfCancellationRequested();
+                var end = Math.Min(start + 1000, text.Length);
+                if (end < text.Length && char.IsLowSurrogate(text[end])) end--;
+                var chunk = text.AsSpan(start, end - start);
+                var content = chunk.Trim();
+                if (content.IsEmpty) output.Append(chunk);
+                else
+                {
+                    output.Append(chunk[..(chunk.Length - chunk.TrimStart().Length)]);
+                    output.Append(service.TranslateText(content.ToString(), language, request));
+                    output.Append(chunk[chunk.TrimEnd().Length..]);
+                }
+                start = end;
+            }
+            ct.ThrowIfCancellationRequested();
+            return output.ToString();
+        }, ct);
     }
 }

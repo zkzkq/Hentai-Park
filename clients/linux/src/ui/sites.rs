@@ -4,6 +4,7 @@ mod home;
 mod maintenance;
 mod rankings;
 mod reverse;
+mod tools;
 
 pub(super) fn discover(shell: Rc<Shell>) {
     let p = shell.page(&shell.tr("发现"), true);
@@ -23,6 +24,15 @@ pub(super) fn discover(shell: Rc<Shell>) {
             };
             clear(&p.body);
             let shortcuts = row(8);
+            let s = shell.clone();
+            shortcuts.append(&button(&shell.tr("搜索作品"), move || {
+                s.switch_tab(Tab::More);
+                if let Some(page) = s.current_page() {
+                    if let Some(focus) = page.focus_search.borrow().clone() {
+                        focus();
+                    }
+                }
+            }));
             let available = |cap: &str| {
                 rows(&data)
                     .iter()
@@ -45,10 +55,12 @@ pub(super) fn discover(shell: Rc<Shell>) {
                 }));
             }
             p.body.append(&shortcuts);
-            home::render(&shell, &p, rows(&data));
             let search = gtk::SearchEntry::new();
             search.set_placeholder_text(Some(&shell.tr("搜索站点")));
             p.body.append(&search);
+            let shelves = column(12);
+            p.body.append(&shelves);
+            home::render(&shell, &p, rows(&data), &shelves);
             let list = gtk::ListBox::builder()
                 .selection_mode(gtk::SelectionMode::None)
                 .build();
@@ -80,14 +92,91 @@ pub(super) fn discover(shell: Rc<Shell>) {
             if entries.is_empty() {
                 p.body.append(&label(&shell.tr("还没有启用的站点")));
             }
+            let empty = dim_label(&shell.tr("没有找到"));
+            empty.set_visible(false);
+            p.body.append(&empty);
             search.connect_search_changed(move |input| {
                 let q = input.text().trim().to_lowercase();
+                shelves.set_visible(q.is_empty());
+                let mut found = false;
                 for (row, name) in &entries {
-                    row.set_visible(name.contains(&q));
+                    let visible = name.contains(&q);
+                    row.set_visible(visible);
+                    found |= visible;
                 }
+                empty.set_visible(!q.is_empty() && !found);
             });
         },
     );
+}
+
+// Keep display metadata separate from the exact record used by preview_installed_plugin.
+fn site_filters(
+    shell: &Shell,
+    parent: &gtk::Box,
+    entries: &[Value],
+    changed: impl Fn(Vec<usize>, bool) + 'static,
+) {
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some(&shell.tr("搜索站点")));
+    search.set_hexpand(true);
+    let mut categories = vec![String::new()];
+    let mut names = vec![shell.tr("全部分类")];
+    let mut terms = Vec::new();
+    for entry in entries {
+        let id = entry["category"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("other");
+        let title = shell.tr(crate::app::category_name(id));
+        if !categories.iter().any(|c| c == id) {
+            categories.push(id.to_owned());
+            names.push(title.clone());
+        }
+        let text = [
+            string(entry, "name"),
+            string(entry, "key"),
+            string(entry, "description"),
+            id.to_owned(),
+            title,
+        ]
+        .join(" ")
+        .to_lowercase();
+        terms.push((id.to_owned(), text));
+    }
+    let picker = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let bar = row(8);
+    bar.append(&search);
+    bar.append(&picker);
+    parent.append(&bar);
+    let count = dim_label("");
+    parent.append(&count);
+    let empty = shell.tr("没有找到");
+    let (input, menu) = (search.downgrade(), picker.downgrade());
+    let apply = Rc::new(move || {
+        let (Some(input), Some(menu)) = (input.upgrade(), menu.upgrade()) else {
+            return;
+        };
+        let q = input.text().trim().to_lowercase();
+        let selected = &categories[menu.selected() as usize];
+        let found: Vec<_> = terms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (id, text))| {
+                ((selected.is_empty() || selected == id) && text.contains(&q)).then_some(i)
+            })
+            .collect();
+        count.set_text(&if found.is_empty() {
+            empty.clone()
+        } else {
+            format!("{} / {}", found.len(), terms.len())
+        });
+        changed(found, !selected.is_empty() || !q.is_empty());
+    });
+    apply();
+    let update = apply.clone();
+    search.connect_search_changed(move |_| update());
+    picker.connect_selected_notify(move |_| apply());
 }
 
 pub(super) fn manage(shell: Rc<Shell>) {
@@ -95,10 +184,29 @@ pub(super) fn manage(shell: Rc<Shell>) {
     loading(&page.body, &shell.app);
     let service = shell.app.service.clone();
     page.scope.clone().run(
-        move |r| parse(&service.plugin_registry(r).map_err(source_error)?),
+        move |r| {
+            let registry = parse(&service.plugin_registry(r.clone()).map_err(source_error)?)?;
+            let mut plugins = rows(&registry["sources"]).to_vec();
+            plugins.sort_by_key(|v| v["order"].as_i64().unwrap_or(i64::MAX));
+            let mut descriptions = Vec::new();
+            for entry in &plugins {
+                let key = string(entry, "key");
+                let mut info = service
+                    .plugin_description(key.clone(), r.clone())
+                    .ok()
+                    .and_then(|s| parse(&s).ok())
+                    .unwrap_or_else(|| entry.clone());
+                info["key"] = Value::String(key.clone());
+                if string(&info, "name").is_empty() {
+                    info["name"] = Value::String(key);
+                }
+                descriptions.push(info);
+            }
+            Ok((plugins, descriptions))
+        },
         move |result| {
             clear(&page.body);
-            let registry = match result {
+            let (plugins, descriptions) = match result {
                 Ok(x) => x,
                 Err(e) => {
                     failure(&page.body, &shell.app.clone(), e, move || {
@@ -120,26 +228,46 @@ pub(super) fn manage(shell: Rc<Shell>) {
             actions.append(&button(&shell.tr("添加站点"), move || {
                 maintenance::add(s.clone())
             }));
-            let (s, items) = (shell.clone(), registry["sources"].clone());
-            actions.append(&button(&shell.tr("批量操作"), move || {
-                maintenance::batch(s.clone(), &items)
-            }));
+            let plugins = Rc::new(plugins);
+            let visible = Rc::new(RefCell::new(Vec::<usize>::new()));
+            let (s, items, found, labels) = (
+                shell.clone(),
+                plugins.clone(),
+                visible.clone(),
+                descriptions.clone(),
+            );
+            let batch = button(&shell.tr("批量操作"), move || {
+                let entries: Vec<_> = found
+                    .borrow()
+                    .iter()
+                    .map(|&i| (items[i].clone(), string(&labels[i], "name")))
+                    .collect();
+                maintenance::batch(s.clone(), &entries)
+            });
+            actions.append(&batch);
             page.body.append(&actions);
-            let mut plugins = rows(&registry["sources"]).to_vec();
-            plugins.sort_by_key(|r| r["order"].as_i64().unwrap_or(i64::MAX));
+            let bar = row(8);
+            let s = shell.clone();
+            bar.append(&button(&shell.tr("站点测速排序"), move || {
+                tools::speed(s.clone())
+            }));
+            let s = shell.clone();
+            bar.append(&button(&shell.tr("翻译包管理"), move || {
+                tools::packs(s.clone())
+            }));
+            page.body.append(&bar);
+            let list = column(6);
+            let mut lines = Vec::new();
             for (index, plugin) in plugins.iter().enumerate() {
                 let key = string(plugin, "key");
-                let title = string(plugin, "name");
+                let title = string(&descriptions[index], "name");
                 let line = row(8);
-                let (s, entry) = (shell.clone(), plugin.clone());
-                let caption = button(
-                    &format!(
-                        "{}   {}",
-                        if title.is_empty() { &key } else { &title },
-                        string(plugin, "version")
-                    ),
-                    move || maintenance::installed(s.clone(), entry.clone()),
-                );
+                line.add_css_class("park-site-row");
+                let (s, entry, name) = (shell.clone(), plugin.clone(), title.clone());
+                let caption = button(if title.is_empty() { &key } else { &title }, move || {
+                    maintenance::installed(s.clone(), entry.clone(), &name)
+                });
+                caption.set_tooltip_text(Some(&format!("{} · {}", key, string(plugin, "version"))));
                 caption.add_css_class("flat");
                 if let Some(text) = caption
                     .child()
@@ -150,24 +278,36 @@ pub(super) fn manage(shell: Rc<Shell>) {
                 }
                 caption.set_hexpand(true);
                 line.append(&caption);
-                for (up, adjacent) in [
-                    (true, index.checked_sub(1)),
-                    (false, Some(index + 1).filter(|i| *i < plugins.len())),
-                ] {
-                    let Some(anchor) = adjacent else {
-                        continue;
-                    };
-                    let anchor = string(&plugins[anchor], "key");
+                let mut moves = Vec::new();
+                for up in [true, false] {
+                    let (items, found) = (plugins.clone(), visible.clone());
                     let (s, p, k) = (shell.clone(), page.clone(), key.clone());
                     let action =
                         button(&shell.tr(if up { "上移" } else { "下移" }), move || {
                             let service = s.app.service.clone();
-                            let (k, anchor) = (k.clone(), anchor.clone());
+                            let found = found.borrow();
+                            let Some(pos) = found.iter().position(|&i| i == index) else {
+                                return;
+                            };
+                            let Some(&adjacent) =
+                                found.get(if up { pos.wrapping_sub(1) } else { pos + 1 })
+                            else {
+                                return;
+                            };
+                            let (k, anchor) = (k.clone(), string(&items[adjacent], "key"));
                             act(s.clone(), p.clone(), move |r| {
                                 service.move_plugin(k, anchor, !up, r)
                             });
                         });
+                    action.set_tooltip_text(Some(&shell.tr(if up { "上移" } else { "下移" })));
+                    action.set_icon_name(if up {
+                        "go-up-symbolic"
+                    } else {
+                        "go-down-symbolic"
+                    });
+                    action.add_css_class("flat");
                     line.append(&action);
+                    moves.push(action);
                 }
                 let enabled = plugin["enabled"] != false;
                 let toggle = gtk::CheckButton::with_label(&shell.tr("已启用"));
@@ -180,8 +320,20 @@ pub(super) fn manage(shell: Rc<Shell>) {
                     });
                 });
                 line.append(&toggle);
-                page.body.append(&line);
+                list.append(&line);
+                lines.push((line, moves));
             }
+            site_filters(&shell, &page.body, &descriptions, move |found, _| {
+                batch.set_sensitive(!found.is_empty());
+                let indices: HashSet<_> = found.iter().copied().collect();
+                for (i, (line, moves)) in lines.iter().enumerate() {
+                    line.set_visible(indices.contains(&i));
+                    moves[0].set_sensitive(found.first() != Some(&i));
+                    moves[1].set_sensitive(found.last() != Some(&i));
+                }
+                *visible.borrow_mut() = found;
+            });
+            page.body.append(&list);
         },
     );
 }
@@ -296,6 +448,15 @@ fn updates(shell: Rc<Shell>, _: Page) {
 }
 
 fn review(shell: Rc<Shell>, page: Page, offer: UiResult<Arc<PluginOffer>>) {
+    review_then(shell, page, offer, move |s| manage(s));
+}
+
+fn review_then(
+    shell: Rc<Shell>,
+    page: Page,
+    offer: UiResult<Arc<PluginOffer>>,
+    done: impl FnOnce(Rc<Shell>) + 'static,
+) {
     let offer = match offer {
         Ok(o) => o,
         Err(e) => {
@@ -319,9 +480,18 @@ fn review(shell: Rc<Shell>, page: Page, offer: UiResult<Arc<PluginOffer>>) {
         .modal(true)
         .build();
     dialog.add_button(&shell.tr("取消"), gtk::ResponseType::Cancel);
-    dialog.add_button(&shell.tr("确定"), gtk::ResponseType::Accept);
+    let reset = data["resetPrivateState"] == true;
+    let accept = dialog.add_button(
+        &shell.tr(if reset { "替换并重置" } else { "确定" }),
+        gtk::ResponseType::Accept,
+    );
     let area = dialog.content_area();
     margins(&area, 16);
+    if reset {
+        accept.add_css_class("destructive-action");
+        area.append(&label(&string(m, "key")));
+        area.append(&label(&shell.tr("无法核实文件来源。替换后将清除该站点的设置、登录信息、Cookie 和私有数据，需重新登录。书库、阅读进度和下载会保留。")));
+    }
     if data["withdrawn"] == true {
         area.append(&label(&shell.tr("卸载此站点")));
         area.append(&label(&shell.tr(
@@ -350,9 +520,11 @@ fn review(shell: Rc<Shell>, page: Page, offer: UiResult<Arc<PluginOffer>>) {
         ));
         area.append(&label(&string(&data, "sha256")));
     }
+    let done = RefCell::new(Some(done));
+    let token = page.scope.token();
     dialog.connect_response(move |d, response| {
         d.close();
-        if response != gtk::ResponseType::Accept {
+        if response != gtk::ResponseType::Accept || !page.scope.current(&token) {
             return;
         }
         let (service, host, o) = (
@@ -360,9 +532,25 @@ fn review(shell: Rc<Shell>, page: Page, offer: UiResult<Arc<PluginOffer>>) {
             shell.app.browser.clone(),
             offer.clone(),
         );
-        act(shell.clone(), page.clone(), move |r| {
-            service.confirm_plugin(o, Box::new(host), r)
-        });
+        let Some(done) = done.borrow_mut().take() else {
+            return;
+        };
+        let (s, p) = (shell.clone(), page.clone());
+        p.body.set_sensitive(false);
+        page.scope.run(
+            move |r| {
+                service
+                    .confirm_plugin(o, Box::new(host), r)
+                    .map_err(source_error)
+            },
+            move |result| {
+                p.body.set_sensitive(true);
+                match result {
+                    Ok(()) => done(s),
+                    Err(e) => p.body.prepend(&label(&s.tr(e))),
+                }
+            },
+        );
     });
     dialog.present();
 }

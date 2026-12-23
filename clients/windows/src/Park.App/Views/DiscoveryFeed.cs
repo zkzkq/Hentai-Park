@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Park.App.Controls;
 using Park.App.Services;
 using Park.App.Theme;
@@ -54,7 +55,7 @@ internal static class DiscoveryFeed
         _hooksAttached = true;
         AppSettings.Instance.Changed += (_, key) =>
         {
-            if (key is "proxy" or "dataSavingMode" or "homeDimension" or "homeMedia")
+            if (key is "dataSavingMode" or "homeDimension" or "homeMedia")
                 InvalidateAll();
         };
         AppHost.Instance.Sources.SourcesChanged += InvalidateAll;
@@ -68,12 +69,11 @@ internal static class DiscoveryFeed
     {
         try
         {
-            return $"{AppSettings.Instance.Proxy}|{AppHost.Instance.Sources.SubscriptionContext(sourceKey)}";
+            return AppHost.Instance.Sources.SubscriptionContext(sourceKey);
         }
         catch
         {
-            var sha = AppHost.Instance.Sources.GetSource(sourceKey)?.ScriptSha256 ?? string.Empty;
-            return $"{AppSettings.Instance.Proxy}|{sha}";
+            return AppHost.Instance.Sources.GetSource(sourceKey)?.ScriptSha256 ?? string.Empty;
         }
     }
 
@@ -115,8 +115,8 @@ internal static class DiscoveryFeed
         var cardRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Spacing = 10,
-            Padding = new Thickness(0, 2, 0, 6),
+            Spacing = 14,
+            Padding = new Thickness(0, 2, 0, 10),
         };
         var tailHost = new Grid
         {
@@ -129,14 +129,21 @@ internal static class DiscoveryFeed
         var renderedUids = new HashSet<string>(StringComparer.Ordinal);
         CancellationTokenSource? pending = null;
         bool visible = false;
-        bool loading = false;
+        bool hasCachedCards = false;
         int autoFillsSinceScroll = 0;
         double lastUserOffset = -1;
+        ScrollViewer? pageScroll = null;
 
         double CurrentCardWidth()
         {
             var w = shelf.ActualWidth > 160 ? shelf.ActualWidth : 1120;
-            return CoverLayoutHelper.ComputeShelfCardWidth(w, session.LockedAspect);
+            var width = CoverLayoutHelper.ComputeShelfCardWidth(w, session.LockedAspect);
+            if (manifest?.Type == "voice") width = Math.Max(248, width);
+            var height = pageScroll?.ActualHeight ?? 0;
+            if (shelf.XamlRoot is { } root && root.Size.Width > root.Size.Height)
+                width = CoverLayoutHelper.FitShelfWidth(width, session.LockedAspect,
+                    height > 0 ? height : root.Size.Height, manifest?.Type, isLive);
+            return width;
         }
 
         void ResizeCards()
@@ -147,13 +154,20 @@ internal static class DiscoveryFeed
                 if (child is Button btn && !ReferenceEquals(btn, tailHost))
                     btn.Width = cw;
             }
-            var est = CoverLayoutHelper.EstimatedShelfHeight(cw, session.LockedAspect, isLive);
+            // Text covers and compact audio rows measure their own height once populated.
+            var est = manifest?.Type is "voice" or "novel" ? 0 :
+                CoverLayoutHelper.EstimatedShelfHeight(cw, session.LockedAspect, isLive);
             if (Math.Abs(shelf.MinHeight - est) > 4) shelf.MinHeight = est;
         }
 
         void UpdateTail()
         {
             tailHost.Children.Clear();
+            if (hasCachedCards)
+            {
+                tailHost.Visibility = Visibility.Collapsed;
+                return;
+            }
             var c = ParkTheme.Current;
             var stack = new StackPanel
             {
@@ -162,13 +176,13 @@ internal static class DiscoveryFeed
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            if (loading)
+            if (pending is not null)
             {
                 stack.Children.Add(new ProgressRing { IsActive = true, Width = 24, Height = 24 });
             }
             else if (session.LastError is not null)
             {
-                var verify = VerificationView.Action(session.LastError, v => LoadPageAsync(append: session.Items.Count > 0, manual: true, resume: v));
+                var verify = VerificationView.Action(session.LastError, RetryAsync);
                 stack.Children.Add(new TextBlock
                 {
                     Text = verify is null ? L.Tr("加载失败") : L.Tr("站点验证暂未完成"),
@@ -177,7 +191,7 @@ internal static class DiscoveryFeed
                     TextWrapping = TextWrapping.Wrap,
                     TextAlignment = TextAlignment.Center,
                 });
-                stack.Children.Add(verify ?? ParkKit.TonalButton(L.Tr("重试"), onClick: () => _ = LoadPageAsync(append: session.Items.Count > 0, manual: true)));
+                stack.Children.Add(verify ?? ParkKit.TonalButton(L.Tr("重试"), onClick: () => _ = RetryAsync(null)));
             }
             else if (session.HasNext)
             {
@@ -210,16 +224,19 @@ internal static class DiscoveryFeed
             var block = AppHost.Instance.CurrentBlockEngine;
             var visibleItems = session.Items.Where(w => !block.IsBlocked(w)).ToList();
 
+            hasCachedCards = false;
             if (visibleItems.Count == 0)
             {
                 shelf.Children.Clear();
                 if (!session.Initialized && session.LastError is null)
                 {
-                    shelf.Children.Add(CoverLayoutHelper.BuildShelfSkeletonRow(shelf.ActualWidth, session.LockedAspect, isLive));
+                    var width = CurrentCardWidth();
+                    shelf.MinHeight = CoverLayoutHelper.EstimatedShelfHeight(width, session.LockedAspect, isLive);
+                    shelf.Children.Add(CoverLayoutHelper.BuildShelfSkeletonRow(shelf.ActualWidth, session.LockedAspect, isLive, width));
                 }
                 else if (session.LastError is not null)
                 {
-                    var verify = VerificationView.Action(session.LastError, v => LoadPageAsync(append: false, manual: true, resume: v));
+                    var verify = VerificationView.Action(session.LastError, RetryAsync);
                     var errRow = new StackPanel
                     {
                         Orientation = Orientation.Horizontal,
@@ -233,7 +250,7 @@ internal static class DiscoveryFeed
                         Foreground = ParkTheme.Current.OnSurfaceVariant,
                         VerticalAlignment = VerticalAlignment.Center,
                     });
-                    errRow.Children.Add(verify ?? ParkKit.TonalButton(L.Tr("重试"), onClick: () => _ = LoadPageAsync(append: false, manual: true)));
+                    errRow.Children.Add(verify ?? ParkKit.TonalButton(L.Tr("重试"), onClick: () => _ = RetryAsync(null)));
                     shelf.Children.Add(errRow);
                 }
                 else
@@ -274,8 +291,12 @@ internal static class DiscoveryFeed
                 cardRow.Children.Remove(tailHost);
 
             var cw = CurrentCardWidth();
+            // Build roughly two viewports, then append cached cards before requesting another page.
+            var batch = Math.Max(8, (int)Math.Ceiling(2 * shelf.ActualWidth / (cw + cardRow.Spacing)));
+            var limit = renderedUids.Count + batch;
             foreach (var work in visibleItems)
             {
+                if (renderedUids.Count >= limit) { hasCachedCards = true; break; }
                 if (!renderedUids.Add(work.Uid)) continue;
                 var card = WorkCardBuilder.CreateCard(
                     work,
@@ -283,26 +304,29 @@ internal static class DiscoveryFeed
                     width: cw,
                     showSource: false,
                     bindTitle: titles.Bind,
-                    aspectRatio: session.LockedAspect);
+                    aspectRatio: session.LockedAspect, horizontalShelf: true);
                 cardRow.Children.Add(card);
             }
 
+            ResizeCards();
             cardRow.Children.Add(tailHost);
             UpdateTail();
             scroller.ResetNearEndGuard();
         }
 
+        // 前一页可能为空，或所有条目都被屏蔽。重试仍需沿用失败页的页码和游标。
+        Task RetryAsync(SiteVerification? resume) =>
+            LoadPageAsync(append: session.NextPage > 1, manual: true, resume: resume);
+
         async Task LoadPageAsync(bool append, bool manual = false, SiteVerification? resume = null)
         {
             if (!shelf.IsLoaded || AppSettings.Instance.DataSavingMode || !AppSettings.Instance.ShowsHomeWorks(source)) return;
             if (!manual && !visible) return;
-            if (loading) return;
+            if (pending is not null) return;
             if (append && (!session.HasNext || (!manual && (session.AutoPaused || session.LastError is not null)))) return;
 
-            pending?.Cancel();
             using var request = new CancellationTokenSource();
             pending = request;
-            loading = true;
             session.LastError = null;
 
             if (!append)
@@ -374,7 +398,13 @@ internal static class DiscoveryFeed
                 session.EmptyPages = fresh.Any(w => !AppHost.Instance.CurrentBlockEngine.IsBlocked(w)) ? 0 : session.EmptyPages + 1;
                 session.AutoPaused = session.EmptyPages >= 3;
                 if (session.EmptyPages > 0 && !session.AutoPaused && session.HasNext)
-                    shelf.DispatcherQueue.TryEnqueue(() => _ = LoadPageAsync(true));
+                {
+                    var nextPage = session.NextPage;
+                    shelf.DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (session.NextPage == nextPage) _ = LoadPageAsync(true);
+                    });
+                }
 
                 RenderFromSession(resetRow: !append);
             }
@@ -390,9 +420,11 @@ internal static class DiscoveryFeed
             }
             finally
             {
-                loading = false;
-                if (ReferenceEquals(pending, request)) pending = null;
-                if (shelf.IsLoaded) UpdateTail();
+                if (ReferenceEquals(pending, request))
+                {
+                    pending = null;
+                    if (shelf.IsLoaded) UpdateTail();
+                }
             }
         }
 
@@ -407,14 +439,25 @@ internal static class DiscoveryFeed
 
         scroller.NearEndReached += () =>
         {
-            if (!visible || loading || !session.HasNext || session.AutoPaused || session.LastError is not null) return;
+            if (!visible || pending is not null) return;
+            if (hasCachedCards) { RenderFromSession(); return; }
+            if (!session.HasNext || session.AutoPaused || session.LastError is not null) return;
             if (autoFillsSinceScroll >= 24) return;
             autoFillsSinceScroll++;
             _ = LoadPageAsync(append: true);
         };
 
+        void CancelPending()
+        {
+            // 先解除占用，避免旧请求的 finally 清除新请求的加载状态。
+            var previous = pending;
+            pending = null;
+            previous?.Cancel();
+        }
+
         void Refresh()
         {
+            CancelPending();
             session = GetOrCreateSession(source, defaultAspect);
             session.Reset();
             autoFillsSinceScroll = 0;
@@ -422,37 +465,67 @@ internal static class DiscoveryFeed
             else RenderFromSession(resetRow: true);
         }
 
-        shelf.SizeChanged += (_, _) =>
+        void UpdateLayout()
         {
-            if (renderedUids.Count > 0) ResizeCards();
+            if (renderedUids.Count > 0)
+            {
+                ResizeCards();
+                if (hasCachedCards) scroller.ResetNearEndGuard();
+            }
             else if (!session.Initialized) RenderFromSession(resetRow: false);
+        }
+        void OnViewportChanged(object sender, SizeChangedEventArgs e) => UpdateLayout();
+        shelf.SizeChanged += (_, e) =>
+        {
+            if (e.PreviousSize.Width != e.NewSize.Width) UpdateLayout();
         };
+
+        // The initial viewport can arrive before Loaded. Restore a cached row only once,
+        // and defer cards and image requests for offscreen shelves.
+        bool restorePending = true;
+        void ShowVisibleShelf()
+        {
+            if (!visible || !shelf.IsLoaded || pending is not null) return;
+            if (restorePending)
+            {
+                restorePending = false;
+                if (session.Initialized || session.LastError is not null)
+                    RenderFromSession(resetRow: true);
+            }
+            if (!session.Initialized && session.LastError is null) _ = LoadPageAsync(append: false);
+        }
 
         shelf.EffectiveViewportChanged += (sender, e) =>
         {
             var rect = e.EffectiveViewport;
             visible = rect.Bottom > -160 && rect.Right > 0 && rect.Top < shelf.ActualHeight + 160 && rect.Left < shelf.ActualWidth;
-            if (visible && !session.Initialized && !loading)
-                _ = LoadPageAsync(append: false);
+            ShowVisibleShelf();
         };
 
         shelf.Loaded += (_, _) =>
         {
+            for (var parent = VisualTreeHelper.GetParent(shelf); parent != null; parent = VisualTreeHelper.GetParent(parent))
+            {
+                if (parent is not ScrollViewer viewer) continue;
+                pageScroll = viewer;
+                viewer.SizeChanged += OnViewportChanged;
+                break;
+            }
+            UpdateLayout();
             reload.Add(Refresh);
-            // Instant restore from in-memory session cache if already populated!
-            RenderFromSession(resetRow: true);
-            if (visible && !session.Initialized && !loading)
-                _ = LoadPageAsync(append: false);
+            ShowVisibleShelf();
         };
 
         shelf.Unloaded += (_, _) =>
         {
+            if (pageScroll != null) pageScroll.SizeChanged -= OnViewportChanged;
+            pageScroll = null;
+            restorePending = true;
             reload.Remove(Refresh);
-            pending?.Cancel();
+            CancelPending();
         };
 
-        // Render initial cached content or aspect-matched skeleton immediately
-        RenderFromSession(resetRow: true);
+        shelf.Children.Add(CoverLayoutHelper.BuildShelfSkeletonRow(0, session.LockedAspect, isLive));
         return shelf;
     }
 }

@@ -105,7 +105,6 @@ public struct LibraryPrivacy: Decodable, Sendable {
     public var savingMode: DataSavingMode { DataSavingMode(rawValue: dataSavingMode ?? "") ?? .off }
     public let domainOrder: [String]?
     public let autoSourceUpdates: Bool?
-    public let proxy: String?
 
     public var subscriptionHours: Int {
         adultConfirmed == true ? max(0, subscriptionUpdateHours ?? 6) : 0
@@ -405,7 +404,7 @@ public actor ProgressSession {
         }
     }
     private struct Pending: Sendable {
-        let request: Request
+        let cancel: @Sendable () -> Void
         let join: @Sendable () async -> Void
     }
 
@@ -486,11 +485,21 @@ public actor ProgressSession {
         try await run { store, _ in try store.deleteReadDownloads() }
     }
 
-    public func comicReadingSettings(_ key: ChapterKey) async throws -> ComicReadingSettings {
+    public func defaultComicMode() async throws -> ComicReadingMode {
         let defaults = try await preferences(ComicDefaults.self)
+        return defaults.readerMode.flatMap(ComicReadingMode.init(rawValue:)) ?? .vertical
+    }
+
+    public func setDefaultComicMode(_ mode: ComicReadingMode) async throws {
+        try await run { store, _ in try store.savePreference(name: "readerMode", json: String(mode.rawValue)) }
+        await MainActor.run { NotificationCenter.default.post(name: .parkReaderModeChanged, object: nil) }
+    }
+
+    public func comicReadingSettings(_ key: ChapterKey) async throws -> ComicReadingSettings {
+        let defaultMode = try await defaultComicMode()
         let stored = try await run { store, _ in try store.readerMode(key: key) }
         return ComicReadingSettings(workMode: stored.flatMap(ComicReadingMode.init(rawValue:)),
-            defaultMode: defaults.readerMode.flatMap(ComicReadingMode.init(rawValue:)) ?? .vertical)
+            defaultMode: defaultMode)
     }
 
     public func setComicMode(_ key: ChapterKey, mode: ComicReadingMode?) async throws {
@@ -559,23 +568,9 @@ public actor ProgressSession {
         try await run { store, _ in try store.savePreference(name: name, json: enabled ? "true" : "false") }
     }
 
-    public static func proxySummary(_ value: String) -> String? {
-        guard !value.contains(where: { $0.isWhitespace || $0 == "\\" }),
-              let url = URLComponents(string: value.contains("://") ? value : "http://" + value),
-              ["http","https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil,
-              let host = url.host, !host.isEmpty, url.url != nil,
-              let port = url.port, (1...65535).contains(port),
-              url.path.isEmpty || url.path == "/", url.query == nil, url.fragment == nil else { return nil }
-        return host + ":" + String(port)
-    }
-
     public func setPreference(_ name: String, json: String) async throws {
-        guard ["language", "themeMode", "seedColor", "autoTranslateContent", "homeCategories", "domainOrder", "proxy", "appLockAfter", "subscriptionUpdateHours", "onboarded", "dataSavingMode"].contains(name) else {
+        guard ["language", "themeMode", "seedColor", "autoTranslateContent", "homeCategories", "domainOrder", "appLockAfter", "subscriptionUpdateHours", "onboarded", "dataSavingMode"].contains(name) else {
             throw CocoaError(.coderInvalidValue)
-        }
-        if name == "proxy" {
-            let value = try JSONDecoder().decode(String.self, from: Data(json.utf8))
-            guard value.isEmpty || Self.proxySummary(value) != nil else { throw CocoaError(.coderInvalidValue) }
         }
         try await run { store, _ in try store.savePreference(name: name, json: json) }
     }
@@ -704,6 +699,18 @@ public actor ProgressSession {
     public func setDownloadDisplayMode(_ mode:String)async throws{
         guard mode=="grid" || mode=="list" else{throw StorageError.Conflict}
         try await run{store,_ in try store.savePreference(name:"downloadDisplay",json:mode=="grid" ? "\"grid\"" : "\"list\"")}
+    }
+
+    public func saveShelfDisplay(_ options: ShelfPreferences, from original: ShelfPreferences) async throws {
+        var changes: [String: Any] = [:]
+        if original.gridColumns != options.gridColumns { changes["gridColumns"] = options.gridColumns }
+        if original.badgeSource != options.badgeSource { changes["badgeSource"] = options.badgeSource }
+        if original.badgeUnread != options.badgeUnread { changes["badgeUnread"] = options.badgeUnread }
+        if original.badgeDownloaded != options.badgeDownloaded { changes["badgeDownloaded"] = options.badgeDownloaded }
+        guard !changes.isEmpty else { return }
+        let encoded = String(decoding: try JSONSerialization.data(withJSONObject: changes), as: UTF8.self)
+        try await run { store, _ in try store.saveShelfPreferences(json: encoded) }
+        await Self.favoritesChanged([])
     }
 
     public func setShelfGrid(_ enabled: Bool) async throws {
@@ -850,17 +857,22 @@ public actor ProgressSession {
 
     func run<T: Sendable>(request: Request = Request(), _ operation: @escaping @Sendable (ProgressStore, Request) throws -> T) async throws -> T {
         guard let store else { throw CancellationError() }
+        return try await runSessionTask(request: request) { try operation(store, request) }
+    }
+
+    func runSessionTask<T: Sendable>(request: Request? = nil,
+                                     _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        guard store != nil else { throw CancellationError() }
         try Task.checkCancellation()
         let id = UUID()
-        let task = Task.detached { try operation(store, request) }
-        pending[id] = Pending(request: request, join: { _ = await task.result })
+        let task = Task.detached { try await operation() }
+        let cancel: @Sendable () -> Void = { task.cancel(); request?.cancel() }
+        pending[id] = Pending(cancel: cancel, join: { _ = await task.result })
         defer { pending.removeValue(forKey: id) }
         do {
             let result = try await withTaskCancellationHandler {
                 try await task.value
-            } onCancel: {
-                request.cancel()
-            }
+            } onCancel: { cancel() }
             try Task.checkCancellation()
             guard self.store != nil else { throw CancellationError() }
             return result
@@ -874,7 +886,7 @@ public actor ProgressSession {
     public func close() async {
         store = nil
         let calls = Array(pending.values)
-        for call in calls { call.request.cancel() }
+        for call in calls { call.cancel() }
         for call in calls { await call.join() }
     }
 }
@@ -883,6 +895,8 @@ public struct FavoriteCardInfo: Decodable, Sendable {
     public let added, updated, unread: Int64
     public let downloaded, oneShot: Bool
     public let cover: String?
+    public let author: String?
+    public let coverBlurred: Bool?
 }
 
 // The same actor that changes the privacy epoch performs the final check and synchronous disk write.

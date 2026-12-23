@@ -29,7 +29,11 @@ extension EnvironmentValues {
         Menu {
             Button(tr((page.override ?? automatic) ? "显示原文（仅当前页面）" : "翻译当前页面")) { page.toggle(automatic: automatic) }
             if page.failed { Button(tr("翻译失败，请重试")) { page.retry() } }
-        } label: { Label(tr("内容翻译"), systemImage: "character.bubble") }
+        } label: {
+            Image(systemName: (page.override ?? automatic) ? "character.bubble.fill" : "character.bubble")
+        }
+        .buttonStyle(ParkCircleGlassButtonStyle())
+        .accessibilityLabel(Text(tr("内容翻译")))
     }
 }
 
@@ -40,6 +44,7 @@ extension EnvironmentValues {
     let library: SourceLibrary
     let locale: String
     @ObservedObject var page: TranslationPage
+    var bookTitle = false
     @Environment(\.autoTranslateContent) private var automatic
     @Environment(\.privacyObscured) private var obscured
     @State private var result: String?
@@ -58,7 +63,7 @@ extension EnvironmentValues {
     }
     var body: some View {
         let showing = page.override == false ? original : dictionary ?? (request.active && received == request.key ? result : nil) ?? original
-        Text(showing).task(id: request) {
+        Text(bookTitle ? bookTitleLines(showing) : showing).task(id: request) {
             let target = request
             guard target.active, received != target.key else { return }
             do {

@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
@@ -28,15 +29,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 internal val settingsGroups = listOf(
-    "使用" to listOf("外观", "阅读", "短视频", "书架与下载", "搜索与翻译"),
+    "使用" to listOf("外观", "阅读", "播放设置", "短视频", "书架与下载", "搜索与翻译", "AI 服务设置"),
     "连接与隐私" to listOf("网络", "隐私与安全", "订阅与通知","内容过滤"),
     "数据" to listOf("站点", "存储", "备份", "关于"),
 )
 internal fun settingsIcon(section: String) = when (section) {
     "外观" -> R.drawable.settings_palette
     "阅读" -> R.drawable.settings_read
+    "播放设置" -> R.drawable.play_action
     "短视频" -> R.drawable.settings_video
     "书架与下载" -> R.drawable.nav_favorites
+    "AI 服务设置" -> R.drawable.settings_network
     "搜索与翻译" -> R.drawable.translate_action
     "网络" -> R.drawable.settings_network
     "隐私与安全" -> R.drawable.settings_privacy
@@ -58,12 +61,14 @@ internal fun ReaderPreferences.sectionSummary(section: String): String = when(se
     "外观" -> tr(listOf("跟随系统","浅色","深色").getOrElse(mode){"跟随系统"}) + " · " +
         (languages[language]?.takeIf { language.isNotEmpty() } ?: tr("跟随系统"))
     "阅读" -> tr(listOf("上下滚动（条漫）","左右翻页（从左到右）","左右翻页（日漫，从右到左）")[readerMode])
+    "播放设置" -> tr("长按 {speed} 倍速，双击跳转 {seconds} 秒", mapOf("speed" to videoLongPressSpeed.toString(), "seconds" to videoDoubleTapSeekSeconds.toString()))
     "短视频" -> tr("预加载 {preload} 条，保留已看 {retained} 条",mapOf("preload" to shortPreload.toString(),"retained" to shortRetain.toString()))
     "书架与下载" -> if(libraryHours==0) tr("不自动检查更新") else tr("每 {hours} 小时检查更新",mapOf("hours" to libraryHours.toString()))
     "搜索与翻译" -> tr("多语言搜索、内容翻译")
     "内容过滤" -> if (hasBlockRules) tr("已启用") else tr("未屏蔽标签")
-    "网络" -> proxyAddress(proxy)?.host?.let { host -> tr("代理 {proxy}",mapOf("proxy" to host)) } ?: tr("未设置代理")
-    "隐私与安全" -> listOfNotNull("应用锁".takeIf {locked}, "模糊封面".takeIf {blurCovers}, "防截屏".takeIf {secure}).joinToString(" · ", transform=::tr)
+    "AI 服务设置" -> tr("酒馆")
+    "网络" -> tr("省流量模式") + " · " + tr(when (dataSavingMode) { "standard" -> "普通省流"; "super" -> "超级省流"; else -> "关闭" })
+    "隐私与安全" -> listOfNotNull("无痕模式".takeIf {incognito}, "应用锁".takeIf {locked}, "模糊封面".takeIf {blurCovers}, "防截屏".takeIf {secure}).joinToString(" · ", transform=::tr)
     "订阅与通知" -> tr(if(subscriptionHours>0) "自动检查" else "已关闭")
     "存储" -> tr("缓存、下载、数据库占用与清理")
     "备份" -> tr(if(backupHours>0) "自动备份已开启" else "自动备份已关闭")
@@ -117,6 +122,7 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
     backups: () -> Unit, updates: () -> Unit, subscriptions: () -> Unit, categories: () -> Unit) {
     val scope = rememberCoroutineScope()
     val activity = LocalActivity.current
+    val context = LocalContext.current
     val notices = remember { SnackbarHostState() }
     var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -133,6 +139,10 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
             catch (_: Exception) { failed = true;retryWrite=action }
             finally { saving = false; pendingBack = false }
         }
+    }
+    if (section == "AI 服务设置") {
+        TavernSettings(prefs, back)
+        return
     }
     var showLicenses by rememberSaveable(section) { mutableStateOf(false) }
     var showLogs by rememberSaveable(section) { mutableStateOf(false) }
@@ -175,8 +185,21 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                         save { prefs.columns(it) }
                     }
                     SettingsDivider()
+                    SettingChoice(prefs.tr("每行预览数"), prefs.previewColumns, mapOf(0 to prefs.tr("自动")) + (2..8).associateWith { it.toString() }, !saving) {
+                        save { prefs.changePreviewColumns(it) }
+                    }
+                    SettingsDivider()
                     SettingsSwitch(prefs.tr("显示已收藏标记"), prefs.favoriteOptions["badgeFavorite"] == true, !saving) {
                         save { prefs.favoriteOption("badgeFavorite", it) }
+                    }
+                }
+                SettingsGroup(title = prefs.tr("相册")) {
+                    SettingChoice(prefs.tr("相册列数"), prefs.albumColumns, (1..6).associateWith(Int::toString), !saving) {
+                        save { prefs.changeAlbumColumns(it) }
+                    }
+                    SettingsDivider()
+                    SettingsSwitch(prefs.tr("收起同一作品的媒体"), prefs.albumCollapsed, !saving) {
+                        save { prefs.changeAlbumCollapsed(it) }
                     }
                 }
                 SettingsGroup(title = prefs.tr("高级")) {
@@ -188,22 +211,42 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                 }
             }
             "阅读" -> {
+                var comic by rememberSaveable { mutableStateOf(false) }
+                var novel by rememberSaveable { mutableStateOf(false) }
+                if (comic) ComicSettings(prefs, prefs.readerMode, false, { mode ->
+                    if (mode != null) prefs.readingDirection(mode)
+                }, editingDefault = true) { comic = false }
+                if (novel) NovelSettingsSheet(prefs, { novel = false }) {
+                    scope.launch { notices.showSnackbar(prefs.tr("保存失败，请重试")) }
+                }
                 SettingsGroup {
-                    val directions = listOf("上下滚动（条漫）","左右翻页（从左到右）","左右翻页（日漫，从右到左）")
-                    SettingChoice(prefs.tr("默认阅读模式"), prefs.readerMode, directions.mapIndexed { i, key -> i to prefs.tr(key) }.toMap(), !saving) {
-                        save { prefs.readingDirection(it) }
-                    }
+                    SettingAction(prefs.tr("漫画"), prefs.sectionSummary("阅读")) { comic = true }
                     SettingsDivider()
-                    SettingChoice(prefs.tr("双页显示"), prefs.readerDual, mapOf("off" to prefs.tr("关闭"), "landscape" to prefs.tr("横屏时"), "always" to prefs.tr("总是")), !saving) { save { prefs.dualMode(it) } }
+                    SettingAction(prefs.tr("小说"), prefs.tr("字号") + " · " + prefs.fontSize.toInt()) { novel = true }
                     SettingsDivider()
                     SettingChoice(prefs.tr("预加载页数"), prefs.preloadPages, (0..10).associateWith(Int::toString), !saving) {
                         save { prefs.setComicPreload(it) }
                     }
                 }
-                SettingsGroup {
-                    SettingsInset {
-                        ReaderFontSlider(prefs.tr("字号"), prefs.fontSize, !saving) { font -> save { prefs.resize(font) } }
+            }
+            "播放设置" -> {
+                SettingsGroup(prefs.tr("音声")) {
+                    SettingsSwitch(prefs.tr("后台播放"), prefs.voiceBackground, !saving) {
+                        save { prefs.setVoiceBackgroundPlayback(it) }
                     }
+                }
+                SettingsGroup(prefs.tr("直播弹幕")) {
+                    SettingChoice(prefs.tr("弹幕显示区域"), prefs.danmakuArea,
+                        danmakuAreaNames.mapValues { prefs.tr(it.value) }, !saving) { save { prefs.saveDanmakuArea(it) } }
+                }
+                SettingsGroup(prefs.tr("视频")) {
+                    SettingChoice(prefs.tr("双击快进/快退秒数"), prefs.videoDoubleTapSeekSeconds,
+                        videoDoubleTapSeekOptions.associateWith { prefs.tr("{seconds}秒", mapOf("seconds" to it.toString())) },
+                        !saving) { save { prefs.setVideoDoubleTapSeekSeconds(it) } }
+                    SettingsDivider()
+                    SettingChoice(prefs.tr("长按倍速"), prefs.videoLongPressSpeed,
+                        videoLongPressSpeedOptions.associateWith { prefs.tr("{speed} 倍速", mapOf("speed" to it.toString())) },
+                        !saving) { save { prefs.setVideoLongPressSpeed(it) } }
                 }
             }
             "短视频" -> SettingsGroup {
@@ -230,6 +273,26 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                     PrivacyChoice(prefs.tr("自动下载新章节"), prefs.tr("书库更新发现新章节后自动加入下载队列"),
                         prefs.libraryOptions.getValue("autoDownloadNew"), !saving) { save { prefs.libraryOption("autoDownloadNew", it) } }
                 }
+                SettingsGroup(prefs.tr("显示")) {
+                    val layouts = mapOf(true to prefs.tr("网格"), false to prefs.tr("列表"))
+                    SettingChoice(prefs.tr("收藏"), prefs.favoritesGrid, layouts, !saving) { save { prefs.setLibraryGrid(false, it) } }
+                    SettingsDivider()
+                    SettingChoice(prefs.tr("下载"), prefs.downloadsGrid, layouts, !saving) { save { prefs.setLibraryGrid(true, it) } }
+                    SettingsDivider()
+                    SettingChoice(prefs.tr("浏览历史"), prefs.historyGrid, layouts, !saving) { save { prefs.setHistoryGridDisplay(it) } }
+                    for ((key, title) in listOf("badgeUnread" to "未读数徽标", "badgeDownloaded" to "已下载徽标", "badgeSource" to "站点图标")) {
+                        SettingsDivider()
+                        SettingsSwitch(prefs.tr(title), prefs.favoriteOptions.getValue(key), !saving) {
+                            save { prefs.favoriteOption(key, it) }
+                        }
+                    }
+                }
+                SettingsGroup(prefs.tr("导出 PDF")) {
+                    SettingChoice(prefs.tr("每个文件最多页数"), prefs.pdfPages,
+                        pdfPageOptions.associateWith { if (it == 0) prefs.tr("不限") else it.toString() }, !saving) {
+                        save { prefs.pdfLimit(it) }
+                    }
+                }
                 DownloadLimits(prefs, !saving) { key, value -> save { prefs.downloadLimit(key, value) } }
                 SettingsGroup {
                     SettingAction(prefs.tr("备份与恢复"), open = backups)
@@ -240,9 +303,52 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                     PrivacyChoice(prefs.tr("自动翻译可见内容"), prefs.tr("标题、简介等远端文字按界面语言显示，原文保留"),
                         prefs.autoTranslate, !saving) { save { prefs.autoTranslation(it) } }
                     SettingsDivider()
-                    ListItem(headlineContent = { Text(prefs.tr("翻译服务")) },
-                        supportingContent = { Text(prefs.tr("谷歌翻译")) },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent))
+                    SettingChoice(
+                        prefs.tr("翻译服务"),
+                        prefs.translateEngine,
+                        mapOf("google" to prefs.tr("Google 翻译（微软备用）"), "custom" to prefs.tr("自定义 API")),
+                        !saving,
+                    ) { engine ->
+                        save {
+                            prefs.changeTranslateEngine(engine)
+                            val cfg = TranslationService.config(context)
+                            val existingBase = cfg.optString("baseUrl")
+                            val existingModel = cfg.optString("model")
+                            if (engine == "google" || (existingBase.isNotBlank() && existingModel.isNotBlank())) {
+                                TranslationService.save(
+                                    context,
+                                    engine == "custom",
+                                    existingBase,
+                                    existingModel,
+                                    "",
+                                    false,
+                                )
+                            }
+                        }
+                    }
+                    if (prefs.translateEngine == "custom") {
+                        SettingsDivider()
+                        CustomTranslationFields(prefs, !saving)
+                    }
+                }
+                var choosingSites by remember { mutableStateOf(false) }
+                val searchHome = remember { HomeShelves() }
+                LoadHomeSites(searchHome, prefs, choosingSites)
+                SettingsGroup {
+                    SettingAction(prefs.tr("参与搜索的站点"), enabled = !choosingSites) { choosingSites = true }
+                }
+                if (choosingSites) {
+                    val sites = searchHome.catalog
+                    when {
+                        searchHome.failed -> AlertDialog(onDismissRequest = { choosingSites = false },
+                            title = { Text(prefs.tr("加载失败")) },
+                            confirmButton = { TextButton(onClick = { searchHome.revision++ }) { Text(prefs.tr("重试")) } },
+                            dismissButton = { TextButton(onClick = { choosingSites = false }) { Text(prefs.tr("取消")) } })
+                        sites == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                        else -> SearchSiteDialog(prefs, sites.filter {
+                            it.optBoolean("search") && !it.optBoolean("rankingOnly") && it.optBoolean("enabled", true)
+                        }, { choosingSites = false }, { choosingSites = false })
+                    }
                 }
                 SettingsGroup(title = prefs.tr("多语言搜索")) {
                     SettingsInset {
@@ -260,10 +366,15 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                 if (dictionaries) DictionaryManager(prefs) { dictionaries = false }
             }
             "网络" -> SettingsGroup {
-                NetworkSettingsFields(prefs, !saving, { scope.launch { notices.showSnackbar(prefs.tr("代理地址格式无效，请填写主机:端口")) } }, ::save)
+                NetworkSettingsFields(prefs, !saving, ::save)
             }
             "隐私与安全" -> {
                 SettingsGroup {
+                    SettingsSwitch(prefs.tr("无痕模式"), prefs.incognito, !saving,
+                        prefs.tr("暂停记录历史、阅读进度与已读状态"), R.drawable.visibility_off) {
+                        save { prefs.setPrivateMode(it) }
+                    }
+                    SettingsDivider()
                     PrivacyChoice(prefs.tr("在线搜索联想"), prefs.tr("开启后，输入中的关键词可能发送给多个站点。无痕模式下暂停。"),
                         prefs.onlineSearchSuggestions, !saving) { save { prefs.updateSearchSuggestions(it) } }
                     SettingsDivider()
@@ -279,6 +390,20 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                     }
                     SettingsDivider()
                     PrivacyChoice(prefs.tr("防截屏与多任务预览"), prefs.tr("最近任务中隐藏内容，并禁止截屏（Android）"), prefs.secure, !saving) { save { prefs.setSecureScreen(it) } }
+                }
+                if (prefs.replyWithoutAsking.isNotEmpty()) {
+                    SettingsGroup(prefs.tr("回复解锁并获取链接")) {
+                        prefs.replyWithoutAsking.sorted().forEachIndexed { index, source ->
+                            if (index > 0) SettingsDivider()
+                            ListItem(headlineContent = { Text(source) },
+                                supportingContent = { Text(prefs.tr("这个站点不再询问")) },
+                                trailingContent = {
+                                    TextButton(enabled = !saving, onClick = {
+                                        save { prefs.setReplyPermissions(prefs.replyWithoutAsking - source) }
+                                    }) { Text(prefs.tr("撤销")) }
+                                })
+                        }
+                    }
                 }
             }
             "订阅与通知" -> SettingsGroup {
@@ -309,6 +434,11 @@ internal fun SettingsPage(prefs: ReaderPreferences, section: String, appUpdateCh
                         }
                         SettingsDivider()
                     }
+                    SettingsSwitch(prefs.tr("不再提示版本降级"), prefs.ignoreAppDowngrade, !saving,
+                        prefs.tr("当前版本高于正式版时，不再提示安装较低的正式版本。")) {
+                        save { prefs.updateIgnoreAppDowngrade(it) }
+                    }
+                    SettingsDivider()
                     SettingsInset {
                         appUpdateCheck.checkedVersion?.let { Text("HentaiPark v$it", style = MaterialTheme.typography.bodyMedium) }
                         val checking = appUpdateCheck.loading
@@ -412,14 +542,6 @@ internal fun DownloadLimitSheet(prefs: ReaderPreferences, dismiss: () -> Unit) {
 }
 
 @Composable
-private fun ReaderFontSlider(label: String, initial: Float, enabled: Boolean, change: (Float) -> Unit) {
-    var font by remember { mutableFloatStateOf(initial) }
-    SettingsSliderLabel(label, font.toInt())
-    Slider(modifier = Modifier.semantics { contentDescription = label }, value = font, onValueChange = { font = it }, valueRange = 12f..42f, enabled = enabled,
-        onValueChangeFinished = { change(font) })
-}
-
-@Composable
 private fun DownloadLimits(prefs: ReaderPreferences, enabled: Boolean, change: (String, Int) -> Unit) {
     val labels = mapOf("downloadSiteConcurrency" to "同时下载站点数", "downloadTaskConcurrency" to "每站同时下载作品数",
         "downloadConcurrency" to "每个下载任务的并发页数")
@@ -493,27 +615,6 @@ private fun InterestSetting(prefs: ReaderPreferences, enabled: Boolean, save: (S
 }
 
 @Composable
-private fun ProxySetting(prefs: ReaderPreferences, enabled: Boolean, invalid: () -> Unit, save: (String, () -> Unit) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    var address by remember { mutableStateOf("") }
-    val proxy = proxyAddress(prefs.proxy)
-    val summary = if (proxy?.host != null) "${proxy.host}:${proxy.proxyPort}" else prefs.tr("未设置（使用系统网络 / VPN）")
-    SettingAction(prefs.tr("HTTP 代理"), summary, enabled) { address = prefs.proxy; open = true }
-    if (open) AlertDialog(onDismissRequest = { if (enabled) open = false }, title = { Text(prefs.tr("HTTP 代理")) },
-        text = { OutlinedTextField(address, { address = it }, singleLine = true, enabled = enabled,
-            label = { Text(prefs.tr("填写代理主机:端口，留空表示不使用")) }) },
-        dismissButton = { TextButton(enabled = enabled, onClick = { open = false }) { Text(prefs.tr("取消")) } },
-        confirmButton = { TextButton(enabled = enabled, onClick = {
-            val trimmed = address.trim()
-            val uri = proxyAddress(trimmed)
-            if (trimmed.isNotEmpty() && (uri == null || uri.port == -1 && "://" !in trimmed)) {
-                open = false
-                invalid()
-            } else save(trimmed) { open = false }
-        }) { Text(prefs.tr("保存")) } })
-}
-
-@Composable
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun <T> SettingChoice(title: String, value: T, options: Map<T,String>, enabled: Boolean, summary: String? = null, change: (T) -> Unit) {
     var expanded by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
@@ -540,7 +641,7 @@ internal fun <T> SettingChoice(title: String, value: T, options: Map<T,String>, 
 }
 
 @Composable
-internal fun NetworkSettingsFields(prefs:ReaderPreferences,enabled:Boolean,invalid:()->Unit,save:(suspend ()->Unit)->Unit) {
+internal fun NetworkSettingsFields(prefs:ReaderPreferences,enabled:Boolean,save:(suspend ()->Unit)->Unit) {
     SettingChoice(prefs.tr("每个站点的图片并发数"),prefs.imageConcurrency,(2..12).associateWith(Int::toString),enabled) {
         save { prefs.changeImageConcurrency(it) }
     }
@@ -550,5 +651,57 @@ internal fun NetworkSettingsFields(prefs:ReaderPreferences,enabled:Boolean,inval
         save { prefs.setDataSavingMode(it) }
     }
     SettingsDivider()
-    ProxySetting(prefs,enabled,invalid) {address,done->save {prefs.setNetworkProxy(address);done()} }
+    SettingsSwitch(prefs.tr("备用 DNS"), prefs.siteDnsFallback, enabled,
+        prefs.tr("原生请求解析失败时，通过 HTTPS 将站点或媒体域名发送给 Google。")) {
+        save { prefs.updateSiteDns(it) }
+    }
+}
+
+@Composable
+private fun CustomTranslationFields(prefs: ReaderPreferences, enabled: Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var base by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("") }
+    var key by remember { mutableStateOf("") }
+    var clearKey by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        val cfg = TranslationService.config(context)
+        base = cfg.optString("baseUrl")
+        model = cfg.optString("model")
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(base, { base = it; message = null }, label = { Text(prefs.tr("接口地址")) },
+            singleLine = true, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(model, { model = it; message = null }, label = { Text(prefs.tr("模型名称")) },
+            singleLine = true, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(key, { key = it; if (it.isNotEmpty()) clearKey = false; message = null },
+            label = { Text(prefs.tr("API 密钥")) },
+            supportingText = { Text(prefs.tr("留空保留已保存的密钥；更换服务地址时需重新填写。")) },
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            singleLine = true, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth())
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(clearKey, { clearKey = it; if (it) key = "" }, enabled = enabled && !busy)
+            Text(prefs.tr("清除已保存的密钥"), style = MaterialTheme.typography.bodySmall)
+        }
+        Button(enabled = enabled && !busy, onClick = {
+            scope.launch {
+                busy = true; message = null
+                try {
+                    TranslationService.save(context, true, base, model, key, clearKey)
+                    key = ""; clearKey = false
+                    message = prefs.tr("已保存")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    message = prefs.tr(if (base.trim().startsWith("http:") && key.isNotBlank()) "HTTP 服务不能发送 API 密钥" else "保存失败，请重试")
+                } finally {
+                    busy = false
+                }
+            }
+        }) { Text(prefs.tr("保存")) }
+        message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    }
 }

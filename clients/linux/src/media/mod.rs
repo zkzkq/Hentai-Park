@@ -3,9 +3,10 @@ mod live;
 mod mpris;
 mod player;
 mod sequence;
-pub use sequence::paged_short_videos;
+pub use sequence::{author_list, paged_short_videos};
 mod voice;
 
+pub(crate) use downloads::download_limits;
 pub use downloads::{enqueue, enqueue_game, open_downloads, start_queue, stop_queue};
 pub use player::open_video;
 pub use voice::attachments;

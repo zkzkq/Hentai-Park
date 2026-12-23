@@ -114,6 +114,7 @@ private struct NovelPage {
 private final class NovelSpeech: NSObject, ObservableObject, PlaybackOwner,
   AVSpeechSynthesizerDelegate
 {
+  @Published private(set) var speaking = false
   private let synthesizer = AVSpeechSynthesizer()
   private var current: AVSpeechUtterance?
   private var source: NSString?
@@ -144,10 +145,12 @@ private final class NovelSpeech: NSObject, ObservableObject, PlaybackOwner,
     let utterance = AVSpeechUtterance(string: source.substring(with:range))
     utterance.rate=rate
     current = utterance
+    speaking = true
     synthesizer.speak(utterance)
   }
   func stop() { interrupt() }
   func interrupt() {
+    speaking = false
     current = nil
     source=nil;follow=nil
     synthesizer.stopSpeaking(at: .immediate)
@@ -292,6 +295,19 @@ private enum NovelNotePanel: String, Identifiable {
 
   var body: some View {
     readerLifecycle
+      .overlay(alignment: .bottomTrailing) {
+        if speech.speaking || autoScroll {
+          Button {
+            autoScroll = false
+            speech.stop()
+          } label: {
+            Label(tr(speech.speaking ? "停止朗读" : "停止自动滚动"), systemImage: "stop.fill")
+          }
+          .buttonStyle(ParkGlassPillButtonStyle())
+          .padding(.trailing, 16)
+          .padding(.bottom, 76)
+        }
+      }
       .sheet(isPresented:$seeking){ progressSheet }
       .sheet(isPresented:$showingDirectory){ directorySheet }
       .sheet(isPresented:$searchingChapter){ searchSheet }
@@ -359,13 +375,13 @@ private enum NovelNotePanel: String, Identifiable {
     if controls || view == nil {
     HStack {
       if showBack { Button(tr("返回"), action: back) }
-      Text(document.flatMap { $0.title.isEmpty ? nil : $0.title } ?? title).lineLimit(2)
+      Text(document.flatMap { $0.title.isEmpty ? nil : $0.title } ?? title).font(.subheadline.weight(.semibold)).lineLimit(2)
       Spacer()
       if let document, view != nil {
             Menu(tr("阅读设置")) {
               navigationMenu(document)
               displayMenu(document)
-              typeMenu
+              NovelStyleFields(style: style, tr: tr, updateStyle: updateStyle)
               notesMenu(document)
               speechMenu
             }.disabled(pending != nil)
@@ -395,63 +411,11 @@ private enum NovelNotePanel: String, Identifiable {
     }
   }
   @ViewBuilder private func displayMenu(_ document:NovelDocument) -> some View {
-    screenMenu
-    Button {controls=false} label:{Label(tr("全屏查看"),systemImage:"eye.slash")}
-    Toggle(tr("显示阅读状态"),isOn:Binding(get:{style?.novelShowStatus ?? true},set:{updateStyle(.showStatus($0))}))
-    Toggle(tr("点击翻页"),isOn:Binding(get:{style?.novelTapToPage ?? true},set:{updateStyle(.tapToPage($0))}))
-    Toggle(tr("翻页动画"),isOn:Binding(get:{style?.novelAnimate ?? true},set:{updateStyle(.animate($0))}))
-    Toggle(tr("保持屏幕常亮"),isOn:Binding(get:{style?.novelKeepScreenOn ?? true},set:{updateStyle(.keepOn($0))}))
-    Menu(tr("亮度遮罩")) {
-      ForEach([0,10,20,30,40,50,60,70],id:\.self) { n in Button("\(n)%") { updateStyle(.dim(Double(n)/100)) } }
-    }
-    Button(tr("标记本章已读")) { jump(Int32(clamping: (document.text as NSString).length)) }
-  }
-  @ViewBuilder private var screenMenu: some View {
     #if os(iOS)
-    Menu(tr("屏幕方向")){
-      Button(tr("自动")){updateStyle(.readingOrientation("auto"))}
-      Button(tr("竖屏")){updateStyle(.readingOrientation("portrait"))}
-      Button(tr("横屏")){updateStyle(.readingOrientation("landscape"))}
-    }
-    if canSetBrightness{
-      Toggle(tr("亮度跟随系统"),isOn:Binding(get:{(style?.novelBrightness ?? -1)<0},set:{updateStyle(.brightness($0 ? -1 : Double(UIScreen.main.brightness)))}))
-      if let brightness=style?.novelBrightness,brightness>=0{
-        Menu(tr("亮度")+" "+String(Int((brightness*100).rounded()))+"%"){
-          ForEach([5,10,20,30,40,50,60,70,80,90,100],id:\.self){n in Button("\(n)%"){updateStyle(.brightness(Double(n)/100))}}
-        }
-      }
-    }
+    NovelScreenFields(style: style, tr: tr, canSetBrightness: canSetBrightness, updateStyle: updateStyle)
     #endif
-    #if !os(iOS)
-    EmptyView()
-    #endif
-  }
-  @ViewBuilder private var typeMenu: some View {
-    Menu(tr("字体")) {
-      ForEach(["system","serif","monospace"],id: \.self) { family in
-        Button(tr(family == "system" ? "系统字体" : family == "serif" ? "衬线字体" : "等宽字体")) { updateStyle(.family(family)) }
-      }
-    }
-    Toggle(tr("粗体"),isOn: Binding(get: { style?.novelBold ?? false },set: { updateStyle(.bold($0)) }))
-    Toggle(tr("两端对齐"),isOn: Binding(get: { style?.novelJustify ?? false },set: { updateStyle(.justify($0)) }))
-    Menu(tr("字距")) {
-      ForEach(0...4,id: \.self) { n in Button(String(n)) { updateStyle(.spacing(Double(n))) } }
-    }
-    Menu(tr("行距")) {
-      ForEach([1.2,1.5,1.8,2.0,2.3,2.8],id: \.self) { n in Button(String(n)) { updateStyle(.leading(n)) } }
-    }
-    Menu(tr("段间距")) {
-      ForEach([0,4,8,12,16,24,30,36],id:\.self){n in Button(String(n)){updateStyle(.gap(Double(n)))}}
-    }
-    Toggle(tr("首行缩进"),isOn:Binding(get:{style?.novelIndent ?? true},set:{updateStyle(.indent($0))}))
-    Menu(tr("阅读主题")){
-      ForEach(["paper","white","green","dark","system"],id:\.self){name in
-        Button(tr(["paper":"纸张","white":"白色","green":"护眼绿","dark":"夜间","system":"跟随系统"][name] ?? "跟随系统")){updateStyle(.theme(name))}
-      }
-    }
-    Menu(tr("页边距")) {
-      ForEach([8,12,16,20,24,32,40,48],id: \.self) { n in Button(String(n)) { updateStyle(.margin(Double(n))) } }
-    }
+    Button {controls=false} label:{Label(tr("全屏查看"),systemImage:"eye.slash")}
+    Button(tr("标记本章已读")) { jump(Int32(clamping: (document.text as NSString).length)) }
   }
   @ViewBuilder private func notesMenu(_ document:NovelDocument) -> some View {
     Button(tr("添加书签")) { notePanel = .bookmark }
@@ -466,7 +430,7 @@ private enum NovelNotePanel: String, Identifiable {
     Button(tr("字号") + " −") { resize(to: max(12, fontSize - 2)) }.disabled(fontSize <= 12)
   }
   @ViewBuilder private var speechMenu: some View {
-    Button(tr("朗读"), action: speak)
+    if !speech.speaking { Button(tr("朗读"), action: speak) }
     Menu(tr("朗读速度")){
       ForEach([20,30,40,50,60,70,80],id:\.self){ n in Button(String(format:"%.1f",Double(n)/100)) { updateStyle(.speechRate(Double(n)/100)) } }
     }
@@ -478,7 +442,7 @@ private enum NovelNotePanel: String, Identifiable {
         ForEach([10,20,30,40,50,60,70,80,90,100],id:\.self){n in Button(String(n)){updateStyle(.autoSpeed(Double(n)))}}
       }
     }
-    Button(tr("停止朗读")) { speech.stop() }
+    if speech.speaking { Button(tr("停止朗读")) { speech.stop() } }
   }
   @ViewBuilder private var readerFailure: some View {
     if let error {
@@ -545,25 +509,39 @@ private enum NovelNotePanel: String, Identifiable {
       CTLineDraw(line, cg)
     }
   }
+  private func canCrossChapter(_ delta: Int) -> Bool {
+    guard changeChapter != nil, let index = chapterIndex else { return false }
+    return work.chapters.indices.contains(index + delta)
+  }
+
+  private func turnPage(_ forward: Bool, view: NovelPresentation, font: CGFloat,
+                        start: Int, page: NovelPage, canAdvance: Bool) {
+    guard phase == .active, !obscured, pending == nil, viewport != .zero,
+          !showingDirectory, !searchingChapter, !seeking, notePanel == nil else { return }
+    if forward ? canAdvance : start > 0 {
+      let position = forward ? page.next : NovelPage(
+        text: text, cursor: start, box: viewport, fontSize: font, style: style, backwards: true).next
+      let display = Int32(clamping: position)
+      jump(view.source(offset: display), display: display)
+      return
+    }
+    let delta = forward ? 1 : -1
+    guard canCrossChapter(delta), let index = chapterIndex else { return }
+    let next = ChapterKey(source: key.source, workId: key.workId, chapterId: work.chapters[index + delta].id)
+    // The destination clamps this source offset after loading its own original text.
+    navigationAnchor = NovelReaderAnchor(key: next, offset: forward ? 0 : Int32.max)
+    changeChapter?(next)
+  }
+
   private func pageTapped(_ point:UnitPoint,view:NovelPresentation,font:CGFloat,start:Int,page:NovelPage,canAdvance:Bool) {
     guard style?.novelTapToPage != false, point.x < 0.25 || point.x > 0.75 else { controls.toggle();return }
-    guard pending == nil,viewport != .zero else{return}
     let forward = direction == .rightToLeft ? point.x < 0.25 : point.x > 0.75
-    if forward,canAdvance {jump(view.source(offset:Int32(page.next)),display:Int32(page.next))}
-    else if !forward,start>0 {
-      let previous=NovelPage(text:text,cursor:start,box:viewport,fontSize:font,style:style,backwards:true).next
-      jump(view.source(offset:Int32(previous)),display:Int32(previous))
-    }
+    turnPage(forward, view: view, font: font, start: start, page: page, canAdvance: canAdvance)
   }
   private func pageDragged(_ distance:CGSize,view:NovelPresentation,font:CGFloat,start:Int,page:NovelPage,canAdvance:Bool) {
     let x=distance.width
-    guard abs(x)>1.4*abs(distance.height),pending==nil,viewport != .zero else{return}
-    if direction == .rightToLeft ? x>0 : x<0 {
-      if canAdvance{jump(view.source(offset:Int32(page.next)),display:Int32(page.next))}
-    } else if start>0 {
-      let prev=NovelPage(text:text,cursor:start,box:viewport,fontSize:font,style:style,backwards:true).next
-      jump(view.source(offset:Int32(prev)),display:Int32(prev))
-    }
+    guard abs(x)>1.4*abs(distance.height) else{return}
+    turnPage(direction == .rightToLeft ? x > 0 : x < 0, view: view, font: font, start: start, page: page, canAdvance: canAdvance)
   }
   @ViewBuilder private func pageArtwork(_ view:NovelPresentation,font:CGFloat,start:Int,page:NovelPage,canAdvance:Bool) -> some View {
     GeometryReader { geometry in
@@ -584,10 +562,11 @@ private enum NovelNotePanel: String, Identifiable {
       .accessibilityElement(children: .ignore).accessibilityLabel(
         Text(page.content)
       )
+      .accessibilityAction(named: Text(tr("上一页"))) {
+        turnPage(false, view: view, font: font, start: start, page: page, canAdvance: canAdvance)
+      }
       .accessibilityAction(named: Text(tr("下一页"))) {
-        if canAdvance {
-          jump(view.source(offset: Int32(page.next)), display: Int32(page.next))
-        }
+        turnPage(true, view: view, font: font, start: start, page: page, canAdvance: canAdvance)
       }
       .onAppear { viewport = geometry.size }
       .accessibilityAction(named:Text(tr("阅读设置"))){controls.toggle()}
@@ -595,19 +574,22 @@ private enum NovelNotePanel: String, Identifiable {
     }
   }
   @ViewBuilder private func pageButtons(_ view:NovelPresentation,font:CGFloat,start:Int,page:NovelPage,canAdvance:Bool) -> some View {
-    if controls {HStack {
-      Button(tr("上一页")) {
-        let previous = NovelPage(
-          text: text, cursor: start, box: viewport, fontSize: font, style: style, backwards: true)
-        jump(view.source(offset: Int32(previous.next)), display: Int32(previous.next))
-      }.disabled(start <= 0 || pending != nil || viewport == .zero)
+    HStack {
+      Button {
+        turnPage(false, view: view, font: font, start: start, page: page, canAdvance: canAdvance)
+      } label: { Label(tr("上一页"), systemImage: "chevron.backward") }
+        .keyboardShortcut(.pageUp, modifiers: [])
+        .disabled((start <= 0 && !canCrossChapter(-1)) || pending != nil || viewport == .zero)
       Spacer()
-      Button(tr("下一页")) {
-        jump(view.source(offset: Int32(page.next)), display: Int32(page.next))
-      }
-      .disabled(!canAdvance)
+      Button {
+        turnPage(true, view: view, font: font, start: start, page: page, canAdvance: canAdvance)
+      } label: { Label(tr("下一页"), systemImage: "chevron.forward") }
+        .keyboardShortcut(.pageDown, modifiers: [])
+        .disabled((!canAdvance && !canCrossChapter(1)) || pending != nil || viewport == .zero)
     }
-    .fixedSize(horizontal: false, vertical: true)}
+    .buttonStyle(ParkGlassPillButtonStyle())
+    .opacity(controls ? 1 : 0).allowsHitTesting(controls).accessibilityHidden(!controls)
+    .fixedSize(horizontal: false, vertical: true)
   }
   @ViewBuilder private var readerProgress: some View {
     if style?.novelShowStatus != false,let document {
@@ -1006,5 +988,74 @@ private struct NoteTextSelection: NSViewRepresentable {
     return scroll
   }
   func updateNSView(_ view: NSScrollView, context: Context) {}
+}
+#endif
+
+@MainActor struct NovelStyleFields: View {
+  let style: NovelPreferences?
+  let tr: (String) -> String
+  let updateStyle: (NovelStyleChange) -> Void
+
+  var body: some View {
+    Toggle(tr("显示阅读状态"),isOn:Binding(get:{style?.novelShowStatus ?? true},set:{updateStyle(.showStatus($0))}))
+    Toggle(tr("点击翻页"),isOn:Binding(get:{style?.novelTapToPage ?? true},set:{updateStyle(.tapToPage($0))}))
+    Toggle(tr("翻页动画"),isOn:Binding(get:{style?.novelAnimate ?? true},set:{updateStyle(.animate($0))}))
+    Toggle(tr("保持屏幕常亮"),isOn:Binding(get:{style?.novelKeepScreenOn ?? true},set:{updateStyle(.keepOn($0))}))
+    Menu(tr("亮度遮罩")) {
+      ForEach([0,10,20,30,40,50,60,70],id:\.self) { n in Button("\(n)%") { updateStyle(.dim(Double(n)/100)) } }
+    }
+    typeMenu
+  }
+  @ViewBuilder private var typeMenu: some View {
+    Menu(tr("字体")) {
+      ForEach(["system","serif","monospace"],id: \.self) { family in
+        Button(tr(family == "system" ? "系统字体" : family == "serif" ? "衬线字体" : "等宽字体")) { updateStyle(.family(family)) }
+      }
+    }
+    Toggle(tr("粗体"),isOn: Binding(get: { style?.novelBold ?? false },set: { updateStyle(.bold($0)) }))
+    Toggle(tr("两端对齐"),isOn: Binding(get: { style?.novelJustify ?? false },set: { updateStyle(.justify($0)) }))
+    Menu(tr("字距")) {
+      ForEach(0...4,id: \.self) { n in Button(String(n)) { updateStyle(.spacing(Double(n))) } }
+    }
+    Menu(tr("行距")) {
+      ForEach([1.2,1.5,1.8,2.0,2.3,2.8],id: \.self) { n in Button(String(n)) { updateStyle(.leading(n)) } }
+    }
+    Menu(tr("段间距")) {
+      ForEach([0,4,8,12,16,24,30,36],id:\.self){n in Button(String(n)){updateStyle(.gap(Double(n)))}}
+    }
+    Toggle(tr("首行缩进"),isOn:Binding(get:{style?.novelIndent ?? true},set:{updateStyle(.indent($0))}))
+    Menu(tr("阅读主题")){
+      ForEach(["paper","white","green","dark","system"],id:\.self){name in
+        Button(tr(["paper":"纸张","white":"白色","green":"护眼绿","dark":"夜间","system":"跟随系统"][name] ?? "跟随系统")){updateStyle(.theme(name))}
+      }
+    }
+    Menu(tr("页边距")) {
+      ForEach([8,12,16,20,24,32,40,48],id: \.self) { n in Button(String(n)) { updateStyle(.margin(Double(n))) } }
+    }
+  }
+}
+
+#if os(iOS)
+@MainActor struct NovelScreenFields: View {
+  let style: NovelPreferences?
+  let tr: (String) -> String
+  let canSetBrightness: Bool
+  let updateStyle: (NovelStyleChange) -> Void
+
+  var body: some View {
+    Menu(tr("屏幕方向")){
+      Button(tr("自动")){updateStyle(.readingOrientation("auto"))}
+      Button(tr("竖屏")){updateStyle(.readingOrientation("portrait"))}
+      Button(tr("横屏")){updateStyle(.readingOrientation("landscape"))}
+    }
+    if canSetBrightness{
+      Toggle(tr("亮度跟随系统"),isOn:Binding(get:{(style?.novelBrightness ?? -1)<0},set:{updateStyle(.brightness($0 ? -1 : Double(UIScreen.main.brightness)))}))
+      if let brightness=style?.novelBrightness,brightness>=0{
+        Menu(tr("亮度")+" "+String(Int((brightness*100).rounded()))+"%"){
+          ForEach([5,10,20,30,40,50,60,70,80,90,100],id:\.self){n in Button("\(n)%"){updateStyle(.brightness(Double(n)/100))}}
+        }
+      }
+    }
+  }
 }
 #endif
