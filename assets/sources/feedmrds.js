@@ -1,7 +1,7 @@
 /* 由 tools/build_feed_sources.mjs 生成；请修改模板与站点配置。 */
 (function () {
   'use strict';
-  const SITE = {"key":"feedmrds","name":"每日大赛","names":{"zh-Hant":"每日大賽","en":"MRDS","ja":"毎日大賽","ko":"매일대회","es":"MRDS","ru":"MRDS","ar":"MRDS"},"homepage":"https://mrdsk.com","home":"https://www.mrds66.com","domain":"mrds66.com","release":"https://mrdsk.com/","encodedRelease":true,"releaseSelector":"a[href]","hostPattern":"^(?:www\\.)?mrds[0-9]+\\.com$","linkPattern":"(?:www\\.)?mrds[0-9]+\\.com","articleTags":true};
+  const SITE = {"key":"feedmrds","name":"每日大赛","names":{"zh-Hant":"每日大賽","en":"MRDS","ja":"毎日大賽","ko":"매일대회","es":"MRDS","ru":"MRDS","ar":"MRDS"},"homepage":"https://mrdsk.com","home":"https://www.mrds66.com","domain":"mrds66.com","release":"https://mrdsk.com/","encodedRelease":true,"releaseSelector":"a[href]","hostPattern":"^(?:(?:www\\.)?mrds[0-9]+\\.com|[a-z]+\\.(?:accgbdui|svkbflcv|xxkorvzz|ebmwmdfit)\\.cc)$","linkPattern":"(?:www\\.)?mrds[0-9]+\\.com","articleTags":true,"tagSubscriptions":true};
   const catalogCache = new Map();
   const option = (key, label) => ({key, label, type: 'multi', default: [], dynamic: true, values: []});
   const text = node => Park.html.text(node);
@@ -17,6 +17,15 @@
       let html = response.body;
       if (SITE.encodedRelease) {
         const encoded = /document\.write\(Base64\.decode\(['"]([A-Za-z0-9+/=]+)['"]\)\)/.exec(html)?.[1];
+        // 新版发布页直接列出线路，主机前缀会轮换。只读取列表中的 HTTPS 根地址。
+        if (!encoded) {
+          const lines = new Set(), allowed = new RegExp(SITE.hostPattern);
+          for (const node of Park.html.parse(html).querySelectorAll('li a[href]')) {
+            const host = /^https:\/\/([a-z0-9.-]+)\/?$/.exec(node.getAttribute('href'))?.[1];
+            if (host && allowed.test(host)) lines.add('https://' + host);
+          }
+          return [...lines];
+        }
         if (!encoded || encoded.length > 2097152) throw Park.error('PARSE', '加载失败');
         try {
           html = decodeURIComponent([...atob(encoded)].map(char => '%' + char.charCodeAt(0).toString(16).padStart(2, '0')).join(''));
@@ -65,6 +74,12 @@
       const name = decodeURIComponent(pathname.slice(5, -1));
       return !!name && name.length <= 200 && !/[\/\\\x00-\x1f\x7f]/.test(name);
     } catch (_) { return false; }
+  }
+  function tagDocumentPath(value, page) {
+    if (typeof value !== 'string' || !/^https:\/\//i.test(value)) return null;
+    const parsed = Park.url.parse(value, SITE.home, [SITE.domain]);
+    if (!parsed || parsed.search || String(value).includes('#') || !validTagPath(parsed.pathname)) return null;
+    return parsed.pathname + (page === 1 ? '' : (SITE.archive ? 'page/' : '') + page + '/');
   }
   const articlePath = id => '/archives/' + id + '/';
   function pageValue(value) {
@@ -180,7 +195,7 @@
     return {root, blocks, videos};
   }
   Park.register({
-    key: SITE.key, name: SITE.name, version: '0.0.14', minAppVersion: '0.13.6',
+    key: SITE.key, name: SITE.name, version: '0.0.18', minAppVersion: '0.13.6',
     type: 'article', category: 'feed', color: '#488A7B', language: 'zh',
     description: '吃瓜图文，支持分类、标签、搜索与视频',
     i18n: {
@@ -200,13 +215,28 @@
     defaultFeed: 'recommend',
     feeds: [
       {key: 'recommend', label: '推荐'},
-      {key: 'category', label: '分类', options: [option('category', '分类')]},
+      {key: 'category', label: '分类', directory: {option: 'category', mode: 'page'}, options: [option('category', '分类')]},
       {key: 'tag', label: '标签', options: [
         {key: 'tagPage', label: '标签页', type: 'number', default: 1},
         {...option('tag', '标签'), dependsOn: ['tagPage']},
       ]},
     ],
     async document(path) {
+      // 搜索和标签页需要浏览器加载。仅在当前线路为声明的站点时使用同源文档。
+      if (/^\/(?:search\/|tag\/|tags[./])/.test(path) && resolver.current(this) === SITE.home) {
+        const url = new URL(path, SITE.home);
+        try {
+          const response = this.http.ensureOk(await this.http.get(url.href, {
+            mode: 'browser', origin: SITE.home, document: true, timeout: 30000,
+          }));
+          if (Park.url.response(this, response, url.href).origin !== SITE.home) throw Park.error('BLOCKED', '访问受限');
+          const doc = Park.html.parse(response.body);
+          doc.__feedOrigin = SITE.home;
+          return doc;
+        } catch (error) {
+          if (error.code !== 'UNSUPPORTED') throw error;
+        }
+      }
       const {response: res, origin} = resolver
         ? await resolver.request(this, path, {method: 'GET', timeout: 20000})
         : {response: await this.http.get(new URL(path, SITE.home).href, {timeout: 20000}), origin: SITE.home};
@@ -318,8 +348,13 @@
       path = page === 1 ? path : path === '/' ? '/page/' + page + '/' : path + (SITE.archive ? 'page/' : '') + page + '/';
       return this.cards(await this.document(path), page);
     },
-    async search({keyword, page = 1} = {}) {
+    async search({keyword, page = 1, filters = {}} = {}) {
       page = pageValue(page);
+      if (SITE.tagSubscriptions && filters && typeof filters === 'object' && Object.prototype.hasOwnProperty.call(filters, 'tag')) {
+        const path = tagDocumentPath(filters.tag, page);
+        if (!path) throw Park.error('CONFIG', '访问受限');
+        return this.cards(await this.document(path), page);
+      }
       const value = String(keyword || '').trim();
       if (!value || value.length > 200) throw Park.error('CONFIG', '访问受限');
       if (SITE.archive) {
@@ -364,9 +399,8 @@
     },
     async searchLink(value, {page = 1} = {}) {
       page = pageValue(page);
-      const parsed = Park.url.parse(value, SITE.home, [SITE.domain]);
-      if (!parsed || parsed.search || String(value).includes('#') || !validTagPath(parsed.pathname)) throw Park.error('CONFIG', '访问受限');
-      const path = parsed.pathname + (page === 1 ? '' : (SITE.archive ? 'page/' : '') + page + '/');
+      const path = tagDocumentPath(value, page);
+      if (!path) throw Park.error('CONFIG', '访问受限');
       return this.cards(await this.document(path), page);
     },
     async comments(value, request = {}) {
@@ -439,4 +473,9 @@
         ...(doc.__feedOrigin === SITE.home ? {headers: {Referer: SITE.home + articlePath(id)}} : {})}];
     },
   });
+  if (SITE.tagSubscriptions) {
+    Park.enableUpdateSubscriptions(Park.__pending, {dimensions: [
+      {key: 'filter', label: '标签或作者筛选', hint: '从详情页标签菜单添加'},
+    ]});
+  }
 })();

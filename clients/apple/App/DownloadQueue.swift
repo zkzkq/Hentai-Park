@@ -7,10 +7,14 @@ import UniformTypeIdentifiers
   import UIKit
 #endif
 
+extension Notification.Name {
+  static let parkDownloadsChanged = Notification.Name("ParkDownloadsChanged")
+}
+
 @MainActor final class DownloadQueue: ObservableObject {
   let exports = ComicExportJobs()
   let recordings = BroadcastRecorder()
-  @Published private(set) var revision = 0
+  @Published private(set) var gameRevision = 0
   @Published private(set) var failed = false
   private var windows = Set<UUID>()
   private var monitor: NWPathMonitor?
@@ -67,14 +71,14 @@ import UniformTypeIdentifiers
   func toggle(_ work: LibraryWork, resume: Bool, fallback: ProgressSession) async {
     do {
       try await (session ?? fallback).setDownloadQueued(work, resume: resume)
-      revision += 1
+      downloadChanged([work.libraryID])
       refresh()
     } catch { failed = true }
   }
 
   func change(_ works: [LibraryWork], resume: Bool, fallback: ProgressSession) async throws {
     try await (session ?? fallback).changeQueue(works, resume: resume)
-    revision += 1
+    downloadChanged(Set(works.map(\.libraryID)))
     refresh()
   }
 
@@ -93,17 +97,17 @@ import UniformTypeIdentifiers
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     try await (session ?? fallback).importComic(from: url, chapterTitle: chapterTitle)
-    revision += 1
+    downloadChanged()
   }
 
   func remove(_ work: LibraryWork, fallback: ProgressSession) async throws {
-    defer { revision += 1 }
+    defer { downloadChanged([work.libraryID]) }
     try await (session ?? fallback).removeDownload(work)
   }
 
   func recoverRecord(_ work: LibraryWork, remove: Bool, fallback: ProgressSession) async throws {
     let library = session ?? fallback
-    defer { revision += 1 }
+    defer { downloadChanged([work.libraryID]) }
     if remove { try await library.removeInvalidDownloadRecord(work) }
     else {
       try await library.retryDownloadRecord(work)
@@ -113,12 +117,12 @@ import UniformTypeIdentifiers
 
   func removeRead(fallback: ProgressSession) async throws -> UInt64 {
     let count = try await (session ?? fallback).deleteReadDownloads()
-    if count > 0 { revision += 1 }
+    if count > 0 { downloadChanged() }
     return count
   }
 
-  func didEnqueue() {
-    revision += 1
+  func didEnqueue(_ id: LibraryWorkID? = nil) {
+    downloadChanged(id.map { Set([$0]) })
     refresh()
   }
 
@@ -140,13 +144,15 @@ import UniformTypeIdentifiers
       try? await Task.sleep(nanoseconds: 120_000_000_000)
       if let self, let grant, self.gameGrants[key] === grant { self.gameGrants.removeValue(forKey: key) }
     }
-    didEnqueue()
+    gameRevision += 1
+    refresh()
   }
 
   func changeGame(_ item: GameDownloadRecord, action: String, fallback: ProgressSession) async throws {
     try await (session ?? fallback).changeGameDownload(item.key, action: action)
     if action != "resume" { gameGrants.removeValue(forKey: item.key) }
-    didEnqueue()
+    gameRevision += 1
+    refresh()
   }
 
   private func startIfNeeded() {
@@ -166,8 +172,8 @@ import UniformTypeIdentifiers
         session = opened
         try await opened.processDownloads(library, wifi: wifi, gameGrant: { key in
           await self.takeGameGrant(key)
-        }, observeQueue: { await self.changesWhileDownloading() }) {
-          await self.downloadChanged()
+        }, observeQueue: { await self.changesWhileDownloading() }) { id in
+          await self.completed(id)
         }
       } catch { if !Task.isCancelled { failed = true } }
       await session?.close()
@@ -182,7 +188,13 @@ import UniformTypeIdentifiers
     }
   }
 
-  func downloadChanged() { revision += 1 }
+  private func completed(_ id: LibraryWorkID?) {
+    if let id { downloadChanged([id]) } else { gameRevision += 1 }
+  }
+
+  func downloadChanged(_ affected: Set<LibraryWorkID>? = nil) {
+    NotificationCenter.default.post(name: .parkDownloadsChanged, object: affected)
+  }
   private func takeGameGrant(_ key: [String]) -> GameLinks? { gameGrants.removeValue(forKey: key) }
 
   #if os(iOS)
@@ -198,6 +210,7 @@ import UniformTypeIdentifiers
   @Published var kind: String?
   @Published private var siteKinds: [String: String] = [:]
   @Published var selecting = false
+  @Published var busy = false
   @Published var selected = Set<LibraryWorkID>()
 
   func rows(_ works: [LibraryWork]) -> [LibraryWork] {
@@ -287,7 +300,7 @@ import UniformTypeIdentifiers
   let tr: (String) -> String
   @State private var confirming = false
   @State private var targets: [LibraryWork] = []
-  @State private var busy = false
+  private var busy: Bool { selection.busy }
   @State private var failed = false
   @State private var catalogFailed = false
   @State private var catalogRetry = 0
@@ -304,6 +317,18 @@ import UniformTypeIdentifiers
   private let kinds = [("comic", "漫画"), ("video", "视频"), ("voice", "音声"), ("novel", "小说"),
                        ("tavern", "酒馆"), ("game", "游戏"), ("article", "吃瓜"), ("mixed", "混合"), ("unknown", "未知")]
   private let statuses = ["等待下载", "下载中", "已暂停", "下载完成", "下载失败"]
+
+  private var selectable: [LibraryWork] { works.filter { $0.pendingDeletion == nil } }
+  private var selectedWorks: [LibraryWork] { selectable.filter { selection.selected.contains($0.libraryID) } }
+
+  private var removalSummary: String {
+    if targets.count == 1, let work = targets.first {
+      return tr("从下载列表移除「{title}」并删除已下载内容？").replacingOccurrences(of: "{title}", with: work.title)
+    }
+    let count = tr("已选择 {value0} 项").replacingOccurrences(of: "{value0}", with: String(targets.count))
+    let preview = targets.prefix(3).map { $0.title + " · " + $0.source }.joined(separator: "\n")
+    return count + "\n" + tr("已下载的文件也会一并删除。") + "\n" + preview + (targets.count > 3 ? "\n…" : "")
+  }
 
   private var filters: some View {
     ParkFlowLayout {
@@ -330,7 +355,7 @@ import UniformTypeIdentifiers
       }.buttonStyle(ParkGlassPillButtonStyle())
       Button { selection.selecting = true } label: {
         Label(tr("批量选择"), systemImage: "checkmark.circle")
-      }.buttonStyle(ParkGlassPillButtonStyle()).disabled(works.isEmpty)
+      }.buttonStyle(ParkGlassPillButtonStyle()).disabled(selectable.isEmpty)
     }
   }
 
@@ -353,11 +378,20 @@ import UniformTypeIdentifiers
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
-        Text(tr("下载")).font(.title2.bold())
+        if selection.selecting {
+          Text(tr("已选 {count}").replacingOccurrences(of: "{count}", with: String(selectedWorks.count)))
+            .font(.headline).monospacedDigit()
+        } else { Text(tr("下载")).font(.title2.bold()) }
         Spacer()
         if busy { ProgressView() }
         if selection.selecting {
-          Button(tr("取消")) { selection.finish(); failed = false }.buttonStyle(ParkGlassPillButtonStyle())
+          let ids = Set(selectable.map(\.libraryID))
+          let complete = !ids.isEmpty && ids.isSubset(of: selection.selected)
+          Button(tr(complete ? "取消全选" : "全选")) {
+            selection.selected = complete ? [] : ids
+          }.disabled(ids.isEmpty)
+          Button(tr("取消")) { selection.finish(); failed = false }
+            .keyboardShortcut(.cancelAction).buttonStyle(ParkGlassPillButtonStyle())
         } else {
           modeButton()
           actions
@@ -368,10 +402,10 @@ import UniformTypeIdentifiers
           ParkFlowLayout {
             queueButton(resume: false, selected: true).buttonStyle(ParkGlassPillButtonStyle())
             queueButton(resume: true, selected: true).buttonStyle(ParkGlassPillButtonStyle())
-            Button(tr("删除下载"), role: .destructive) {
-              targets = works.filter { selection.selected.contains($0.libraryID) }
+            Button(tr("删除下载") + " · " + String(selectedWorks.count), role: .destructive) {
+              targets = selectedWorks
               confirming = !targets.isEmpty
-            }.disabled(selection.selected.isEmpty)
+            }.disabled(selectedWorks.isEmpty)
           }
         } else { filters }
       }.padding(.horizontal, 16).padding(.vertical, 3)
@@ -385,6 +419,7 @@ import UniformTypeIdentifiers
       }
     }
     .padding(.top, 10)
+    .onChange(of: selectable.map(\.libraryID)) { ids in selection.selected.formIntersection(ids) }
     .onChange(of: selection.kind) { _ in selection.finish() }
     .onChange(of: selection.status) { _ in selection.finish() }
     .sheet(isPresented: $showFolders) { FolderBooks(tr: tr, incognito: incognito) }
@@ -398,10 +433,10 @@ import UniformTypeIdentifiers
           importMessage = "无法读取文件，请重试"
         }
       case .success(let url):
-        busy = true
+        selection.busy = true
         importMessage = nil
         Task {
-          defer { busy = false }
+          defer { selection.busy = false }
           do {
             try await queue.importComic(url, chapterTitle: tr("全本"), fallback: session)
             importMessage = "已导入"
@@ -418,11 +453,17 @@ import UniformTypeIdentifiers
     .disabled(busy)
     .alert(tr("删除下载？"), isPresented: $confirming) {
       Button(tr("删除"), role: .destructive) {
-        busy = true; failed = false
+        let snapshot = selectedWorks
+        guard !busy, !snapshot.isEmpty, Set(snapshot.map(\.libraryID)) == Set(targets.map(\.libraryID)) else {
+          importMessage = "选择已变化，请重新确认。"
+          return
+        }
+        selection.busy = true; failed = false
+        importMessage = nil
         Task {
-          defer { busy = false }
+          defer { selection.busy = false }
           do {
-            for work in targets {
+            for work in snapshot {
               try await queue.remove(work, fallback: session)
               selection.selected.remove(work.libraryID)
             }
@@ -432,30 +473,31 @@ import UniformTypeIdentifiers
       }
       Button(tr("取消"), role: .cancel) {}
     } message: {
-      Text(tr("从下载列表移除「{title}」并删除已下载内容？")
-        .replacingOccurrences(of: "{title}", with: targets.map(\.title).joined(separator: "\n")))
+      Text(removalSummary)
     }
   }
 
-  private func queueButton(resume: Bool, selected: Bool) -> some View {
-    let scope = selected ? works.filter { selection.selected.contains($0.libraryID) } : allWorks
+  @ViewBuilder private func queueButton(resume: Bool, selected: Bool) -> some View {
+    let scope = selected ? selectedWorks : allWorks
     let eligible = scope.filter { work in
       guard work.downloaded, !work.invalidDownload, work.pendingDeletion == nil, let state = work.downloadStatus else { return false }
       return resume ? state == 2 || state == 4 : state == 0 || state == 1
     }
     let label = selected ? (resume ? "继续下载" : "暂停下载") : (resume ? "全部继续" : "全部暂停")
-    return Button(tr(label)) {
-      guard !busy else { return }
-      busy = true
-      failed = false
-      Task {
-        defer { busy = false }
-        do {
-          try await queue.change(eligible, resume: resume, fallback: session)
-          if selected { selection.finish() }
-        } catch { failed = true }
-      }
-    }.disabled(busy || eligible.isEmpty)
+    if !selected || !eligible.isEmpty {
+      Button(tr(label) + " · " + String(eligible.count)) {
+        guard !busy, !eligible.isEmpty else { return }
+        selection.busy = true
+        failed = false
+        Task {
+          defer { selection.busy = false }
+          do {
+            try await queue.change(eligible, resume: resume, fallback: session)
+            if selected { selection.finish() }
+          } catch { failed = true }
+        }
+      }.disabled(busy || eligible.isEmpty)
+    }
   }
 
   private struct CatalogRequest: Equatable {
@@ -474,6 +516,7 @@ import UniformTypeIdentifiers
   @State private var working = false
   @State private var failed = false
   @State private var choosingLine = false
+  @State private var videoRevision = 0
   @State private var videoInfo: DownloadRowInfo?
   @State private var shareEpisode: OfflineChapter?
 
@@ -495,7 +538,12 @@ import UniformTypeIdentifiers
       }
       .accessibilityLabel(Text(tr("更多") + " · " + work.title))
       .disabled(working)
-      .task(id: queue.revision) {
+      .onReceive(NotificationCenter.default.publisher(for: .parkDownloadsChanged)) { note in
+        guard work.media == "video" else { return }
+        if let ids = note.object as? Set<LibraryWorkID>, !ids.contains(work.libraryID) { return }
+        videoRevision += 1
+      }
+      .task(id: videoRevision) {
         if work.media == "video" { videoInfo = try? await session.videoDownloadInfo(work) }
       }
       .sheet(isPresented: $choosingLine) {
@@ -528,7 +576,7 @@ import UniformTypeIdentifiers
       do {
         if chapters.isEmpty { try await queue.remove(work, fallback: session) }
         else {
-          defer { queue.downloadChanged() }
+          defer { queue.downloadChanged([work.libraryID]) }
           try await session.removeDownloadedChapters(Set(chapters), from: work)
         }
       } catch { failed = true }
@@ -606,7 +654,7 @@ import UniformTypeIdentifiers
               let key = ChapterKey(source: work.source, workId: work.workId, chapterId: episode.id)
               do {
                 try await session.chooseVideoDownloadLine(key: key, lines: grant, index: UInt32(index))
-                queue.didEnqueue()
+                queue.didEnqueue(work.libraryID)
                 dismiss()
               } catch { self.grant = nil; failed = true }
             }
@@ -676,7 +724,7 @@ import UniformTypeIdentifiers
         working = true
         failed = false
         Task {
-          defer { working = false; queue.downloadChanged() }
+          defer { working = false; queue.downloadChanged([work.libraryID]) }
           do { try await session.removeDownloadedChapters(selected, from: work); dismiss() }
           catch { failed = true }
         }

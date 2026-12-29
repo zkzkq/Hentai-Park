@@ -133,6 +133,7 @@ private struct ReverseCropView:View {
   let tr:(String)->String
   let back:()->Void
   @Environment(\.openURL) private var openURL
+  @StateObject private var translationPage = TranslationPage()
   @State private var engines:[InstalledSite]=[]
   @State private var selected=Set<String>()
   @State private var input:SearchInputPicture?
@@ -155,6 +156,7 @@ private struct ReverseCropView:View {
   @State private var detail:DisplayedMatch?
   @State private var picture:DisplayedPicture?
   @State private var attempt=0
+  @State private var dropTargeted=false
   struct DisplayedMatch:Identifiable { let id=UUID();let row:AppleReverseResult }
   struct DisplayedPicture:Identifiable {let id=UUID();let url:String}
   private var querying:Bool {query != nil}
@@ -195,7 +197,7 @@ private struct ReverseCropView:View {
 
   private var imagePicker: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(tr("寻找图片出处")).font(.system(.title2, design: .serif).weight(.semibold))
+      Text(tr("寻找图片出处")).font(.title2.bold())
       Text(tr("从截图或插画查找出处，再用作品名或番号搜索资源")).font(.subheadline).foregroundStyle(.secondary)
       Button { choosing = true } label: {
         Group {
@@ -209,12 +211,40 @@ private struct ReverseCropView:View {
             }.padding(.vertical, 26)
           }
         }
-        .frame(maxWidth: .infinity).background(Color.secondary.opacity(0.06))
+        .frame(maxWidth: .infinity)
+        .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.secondary.opacity(0.25)))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(dropTargeted ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: dropTargeted ? 2 : 1))
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain).accessibilityIdentifier("reverse-pick").accessibilityLabel(tr("选择图片"))
+      .onDrop(of: [UTType.fileURL, UTType.image], isTargeted: $dropTargeted) { providers in
+        guard let provider = providers.first else { return false }
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+          provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL? = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            Task { @MainActor in
+              do {
+                guard let url else { throw PictureFailure.invalid }
+                replace(try SearchInputPicture.from(url))
+              } catch { note = "图片无法处理" }
+            }
+          }
+          return true
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+          provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+            Task { @MainActor in
+              do {
+                guard let data else { throw PictureFailure.invalid }
+                replace(try SearchInputPicture.from(data))
+              } catch { note = "图片无法处理" }
+            }
+          }
+          return true
+        }
+        return false
+      }
       ParkFlowLayout(spacing: 12) {
         Button { paste() } label: { Label(tr("粘贴图片"), systemImage: "doc.on.clipboard") }.accessibilityIdentifier("reverse-paste")
         if input != nil {
@@ -230,12 +260,10 @@ private struct ReverseCropView:View {
       if let keyword {
         AggregateSearchPage(session:session,locale:locale,incognito:incognito,tr:tr,back:{self.keyword=nil},initialKeyword:keyword)
       } else {
-        VStack(alignment:.leading) {
-          HStack {
-            Button(tr("返回"),action:back)
-            Text(tr("图片反搜")).font(.headline)
-            Spacer();Button(tr("反搜历史")){showHistory=true}
-          }.padding(.horizontal)
+        VStack(alignment:.leading, spacing: 0) {
+          ParkSubpageHeader(title: tr("图片反搜"), backLabel: tr("返回"), back: back) {
+            Button(tr("反搜历史")) { showHistory = true }
+          }
           List {
             imagePicker
             if initializationFailed { Button(tr("重试")) { attempt += 1 } }
@@ -346,7 +374,9 @@ private struct ReverseCropView:View {
           ForEach(Array(matches.enumerated()), id: \.offset) { _, row in
             ParkResultLink(title: row.title, subtitle: row.similarity.map { score in
               tr("相似度 {score}%").replacingOccurrences(of: "{score}", with: String(score))
-            }, icon: row.uncertain == true ? "questionmark.circle" : "photo") {
+            }, icon: row.uncertain == true ? "questionmark.circle" : "photo",
+               translatedTitle: RemoteText(original: row.title, dictionary: nil, session: session,
+                                           library: library, locale: locale, page: translationPage)) {
               detail = .init(row: row)
             }
           }
@@ -372,8 +402,10 @@ private struct ReverseCropView:View {
   private func matchView(_ row:AppleReverseResult)->some View {
     List {
       Button(tr("返回")){detail=nil}
-      Text(row.title).font(.headline)
-      if let d=row.description {Text(d)}
+      RemoteText(original: row.title, dictionary: nil, session: session, library: library, locale: locale, page: translationPage).font(.headline)
+      if let d=row.description {
+        RemoteText(original: d, dictionary: nil, session: session, library: library, locale: locale, page: translationPage)
+      }
       if row.uncertain==true {Text(tr("服务标记为低可信候选，请核对"))}
       if let rank=row.similarity {Text(tr("相似度 {score}%").replacingOccurrences(of:"{score}",with:String(rank)))}
       if let episode=row.episode {Text(tr("第 {episode} 集").replacingOccurrences(of:"{episode}",with:episode))}

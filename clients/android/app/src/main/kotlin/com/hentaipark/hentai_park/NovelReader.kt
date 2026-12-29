@@ -48,6 +48,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextIndent
@@ -69,8 +73,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import uniffi.park_ffi.*
@@ -91,10 +93,18 @@ internal fun String.safeOffset(position: Int): Int {
     return if (at in 1 until length && this[at].isLowSurrogate()) at - 1 else at
 }
 
-/**
- * Formats a slice of novel text with paragraph spacing, paragraph-start indentation (`\n\n` only,
- * matching v0.15.6 `novelParagraphStart`), and inline highlight spans for saved annotations.
- */
+// A Compose ParagraphStyle boundary already starts a new line. A literal LF at
+// that boundary would add another empty line to the preceding paragraph.
+// Keep one code unit per LF for pagination, selection and saved offsets.
+internal fun novelLayout(text: AnnotatedString) = VisualTransformation {
+    TransformedText(text, OffsetMapping.Identity)
+}
+
+private val novelLineHeight = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Proportional,
+    trim = LineHeightStyle.Trim.None,
+)
+
 internal fun novelPage(
     text: String,
     start: Int,
@@ -105,22 +115,24 @@ internal fun novelPage(
     highlightColor: Color = Color.Transparent,
 ): AnnotatedString {
     val content = text.substring(start, end)
-    val result = AnnotatedString.Builder(content)
+    val result = AnnotatedString.Builder(content.replace('\n', '\u2060'))
     var at = 0
     while (at < content.length) {
         val newline = content.indexOf('\n', at)
-        val until = if (newline < 0) content.length else newline + 1
+        var until = if (newline < 0) content.length else newline + 1
         if (newline == at) {
             val height = gap.coerceAtLeast(0.1f).sp
-            result.addStyle(SpanStyle(fontSize = height), at, until)
-            result.addStyle(ParagraphStyle(lineHeight = height), at, until)
-        } else if (indent) {
+            result.addStyle(SpanStyle(fontSize = 0.1f.sp), at, until)
+            result.addStyle(ParagraphStyle(lineHeight = height, lineHeightStyle = novelLineHeight), at, until)
+        } else {
+            if (gap <= 0f) while (until < content.length && content[until] == '\n') until++
             val globalAt = start + at
             val isParagraphStart = globalAt == 0 ||
                 (globalAt >= 2 && text[globalAt - 1] == '\n' && text[globalAt - 2] == '\n')
-            if (isParagraphStart) {
-                result.addStyle(ParagraphStyle(textIndent = TextIndent(firstLine = 2.em)), at, until)
-            }
+            result.addStyle(ParagraphStyle(
+                textIndent = if (indent && isParagraphStart) TextIndent(firstLine = 2.em) else null,
+                lineHeightStyle = novelLineHeight,
+            ), at, until)
         }
         at = until
     }
@@ -223,10 +235,6 @@ private fun NovelChapter(
     var document by remember { mutableStateOf<NovelDocument?>(null) }
     var fromDownload by remember { mutableStateOf(work.downloaded) }
     var position by remember { mutableIntStateOf(0) }
-    var savedPosition by remember { mutableIntStateOf(-1) }
-    var updated by remember { mutableLongStateOf(0L) }
-    val progressLock = remember { Mutex() }
-    var saveDebounceJob by remember { mutableStateOf<Job?>(null) }
 
     var mode by remember { mutableStateOf(NovelTextMode.ORIGINAL) }
     var displayCursor by remember(mode) { mutableStateOf<Int?>(null) }
@@ -245,6 +253,12 @@ private fun NovelChapter(
     var speech by remember { mutableStateOf<Job?>(null) }
     var autoScroll by remember { mutableStateOf(false) }
 
+    val writes = rememberPageWrites(store, prefs, key, chapter) {
+        autoScroll = false
+        speech?.cancel()
+    }
+    fun leave() = writes.flush(back)
+    LaunchedEffect(appLocked) { if (appLocked) writes.flush() }
     val baseScheme = MaterialTheme.colorScheme
     val palette = remember(prefs.novelTheme, baseScheme) { ReaderPalette.novel(prefs.novelTheme, baseScheme) }
     val bgColor = palette.first
@@ -289,9 +303,10 @@ private fun NovelChapter(
         }
     }
 
-    // Immersive system bars matching novel theme luminance + re-hide on window focus regain
     val sheetOpen = typography || contents || showNotes || searchChapter || translatingSelection != null
-    DisposableEffect(activity, controls, sheetOpen, isLightPalette, windowFocusCount) {
+    DisposableEffect(activity, controls, sheetOpen, isLightPalette, bgColor, windowFocusCount) {
+        activity?.novelSystemBarLight = isLightPalette
+        activity?.novelSystemBarColor = bgColor
         val window = activity?.window
         val bars = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val types = WindowInsetsCompat.Type.systemBars()
@@ -307,6 +322,8 @@ private fun NovelChapter(
             bars?.hide(types)
         }
         onDispose {
+            activity?.novelSystemBarLight = null
+            activity?.novelSystemBarColor = null
             bars?.show(types)
             if (prevBehavior != null) bars.systemBarsBehavior = prevBehavior
             if (prevLightStatus != null) bars.isAppearanceLightStatusBars = prevLightStatus
@@ -331,6 +348,7 @@ private fun NovelChapter(
         accessProblem = null
         error = null
         try {
+            writes.awaitPrevious()
             val locale = prefs.copy.locale()
             val engine = prefs.translateEngine
             val cached = if (retry == 0) chapterCache.get(chapter.id) else null
@@ -358,14 +376,11 @@ private fun NovelChapter(
                 else -> (last?.pageIndex ?: history).coerceIn(0L, body.text.length.toLong()).toInt()
             }
             position = body.text.safeOffset(initialPos)
-            savedPosition = if (!openFromEnd) position else (last?.pageIndex?.toInt() ?: -1)
-            updated = last?.pageUpdatedMs ?: 0L
-            // Do NOT mark an unread previous chapter 100% read just from peeking backwards!
-            if (!openFromEnd && (selectedChapter || (!offline && updated == 0L)) && !prefs.incognito) {
-                val first = PageTurn(key, chapter.id, chapter.title, position.toLong(), body.text.length + 1L, maxOf(updated + 1, System.currentTimeMillis()))
-                updated = withContext(Dispatchers.IO) { store.turnReaderPage(first, prefs.deleteAfterRead, request).pageUpdatedMs ?: 0L }
-                savedPosition = position
-            }
+            val updated = last?.pageUpdatedMs ?: 0L
+            // Peeking at the end of a previous chapter is not a read event.
+            val first = !openFromEnd && (selectedChapter || (!offline && updated == 0L))
+            writes.start(if (first) -1 else position, updated)
+            if (first) writes.note(position, body.text.length + 1L, 0)
             consumedOffset()
 
             // Prefetch next chapter into 3-chapter LRU cache
@@ -413,55 +428,9 @@ private fun NovelChapter(
     val scrollState = rememberLazyListState()
     val scrolling = prefs.novelMode == "scroll"
 
-    // Non-blocking progress save with 500ms debounce + flush on pause/dispose/chapter switch
-    suspend fun savePositionNow(target: Int) {
-        val currentBody = document ?: return
-        val offset = currentBody.text.safeOffset(target)
-        progressLock.withLock {
-            if (savedPosition == offset) return
-            val time = maxOf(updated + 1, System.currentTimeMillis())
-            if (!prefs.incognito) {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    Request().use { saveReq ->
-                        store.turnReaderPage(
-                            PageTurn(key, chapter.id, chapter.title, offset.toLong(), currentBody.text.length + 1L, time),
-                            prefs.deleteAfterRead,
-                            saveReq,
-                        )
-                    }
-                }
-            }
-            updated = time
-            savedPosition = offset
-        }
-    }
-
     fun scheduleSave(target: Int) {
-        saveDebounceJob?.cancel()
-        saveDebounceJob = scope.launch {
-            delay(500)
-            runCatching { savePositionNow(target) }
-        }
-    }
-
-    val latestPosition by rememberUpdatedState(position)
-    DisposableEffect(lifecycleOwner) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                autoScroll = false
-                speech?.cancel()
-                saveDebounceJob?.cancel()
-                val pos = latestPosition
-                scope.launch { runCatching { savePositionNow(pos) } }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            saveDebounceJob?.cancel()
-            val pos = latestPosition
-            kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) { runCatching { savePositionNow(pos) } }
-        }
+        val current = document ?: return
+        writes.note(current.text.safeOffset(target), current.text.length + 1L, 500)
     }
 
     // Immediate non-blocking jump!
@@ -480,27 +449,14 @@ private fun NovelChapter(
         position = offset
         displayCursor = viewOffset
         if (moveViewport) scrollCommand++
-        if (flush) {
-            saveDebounceJob?.cancel()
-            scope.launch {
-                runCatching { savePositionNow(offset) }
-                after()
-            }
-        } else {
-            scheduleSave(offset)
-            after()
-        }
+        scheduleSave(offset)
+        if (flush) writes.flush(after) else after()
     }
 
     fun switchChapter(id: String, offset: Int? = null, end: Boolean = false) {
-        saveDebounceJob?.cancel()
         autoScroll = false
         speech?.cancel()
-        val pos = position
-        scope.launch {
-            runCatching { savePositionNow(pos) }
-            changeChapter(id, offset, end)
-        }
+        writes.flush { changeChapter(id, offset, end) }
     }
 
     // Load chapter & work notes so inline highlights display immediately (exact v0.15.6 behavior!)
@@ -651,9 +607,7 @@ private fun NovelChapter(
                     horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    val label = if (translated.failed) {
-                        "翻译或保存失败，已保留原文和已译内容"
-                    } else if (translationMode == ChapterTranslationMode.FULL) {
+                    val label = translated.error ?: if (translationMode == ChapterTranslationMode.FULL) {
                         "正在翻译全文（{done}/{total}）"
                     } else {
                         "正在翻译阅读位置附近的内容（{done}/{total}）"
@@ -698,7 +652,7 @@ private fun NovelChapter(
             barColor = chromeBarColor,
             foreground = fgColor,
             prefs = prefs,
-            onBack = back,
+            onBack = ::leave,
             actions = {
                 IconButton(
                     onClick = { contents = true },
@@ -1029,7 +983,7 @@ private fun NovelChapter(
                                     // Hardware keyboard + optional volume key paging (matches v0.15.6!)
                                     val handleKey by rememberUpdatedState<(Int) -> Boolean> { keyCode ->
                                         when (keyCode) {
-                                            KeyEvent.KEYCODE_ESCAPE -> { back(); true }
+                                            KeyEvent.KEYCODE_ESCAPE -> { leave(); true }
                                             KeyEvent.KEYCODE_VOLUME_DOWN -> if (prefs.novelVolumeKeys) { turn(true); true } else false
                                             KeyEvent.KEYCODE_VOLUME_UP -> if (prefs.novelVolumeKeys) { turn(false); true } else false
                                             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN,
@@ -1119,7 +1073,9 @@ private fun NovelChapter(
                                             val annotated = remember(shown, slice, indent, gap, highlightRanges, highlightColor) {
                                                 novelPage(shown, slice.start, slice.end, indent, gap, highlightRanges, highlightColor)
                                             }
-                                            var field by remember(annotated, slice.start) { mutableStateOf(TextFieldValue(annotated)) }
+                                            var field by remember(shown, slice) {
+                                                mutableStateOf(TextFieldValue(shown.substring(slice.start, slice.end)))
+                                            }
                                             Column(
                                                 Modifier
                                                     .fillMaxSize()
@@ -1128,6 +1084,7 @@ private fun NovelChapter(
                                             ) {
                                                 BasicTextField(
                                                     value = field,
+                                                    visualTransformation = remember(annotated) { novelLayout(annotated) },
                                                     onValueChange = { value ->
                                                         field = value
                                                         val sel = value.selection
@@ -1568,7 +1525,7 @@ private fun NovelContentsSheet(
                 Text(prefs.tr(if (descending) "正序" else "倒序"))
             }
         }
-        Box(Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.s)) {
+        Box(Modifier.pageSearchPadding()) {
             ParkSearchInput(query, { query = it }, prefs.tr("搜索章节"))
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -1666,7 +1623,7 @@ private fun ChapterSearchSheet(
                 Icon(painterResource(R.drawable.close_action), prefs.tr("关闭"))
             }
         }
-        Box(Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.s)) {
+        Box(Modifier.pageSearchPadding()) {
             ParkSearchInput(
                 value = query,
                 onValueChange = { query = it },

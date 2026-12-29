@@ -28,6 +28,7 @@ public sealed class AppHost
     public WebViewJsEngine JsEngine { get; private set; } = null!;
     public SourceManager Sources { get; private set; } = null!;
     public SubscriptionChecks Subscriptions { get; private set; } = null!;
+    internal LibraryChecks LibraryUpdates { get; private set; } = null!;
     public WindowsNotifications Notifications { get; private set; } = null!;
     internal Park.Native.Bindings.SourceService? TextService { get; private set; }
     public TavernModelService TavernModels { get; private set; } = null!;
@@ -48,6 +49,7 @@ public sealed class AppHost
         await Database.InitializeAsync();
         await AppLog.Instance.InitializeAsync();
         await AppSettings.Instance.LoadAsync();
+        HttpProxy.InitializeDoh();
         L.Initialize(AppSettings.Instance.Language);
         RebuildBlockEngine();
 
@@ -88,19 +90,21 @@ public sealed class AppHost
         }
         catch { TextService = null; }
         TavernModels = new TavernModelService(TextService);
+        LibraryUpdates = new LibraryChecks(Library, Sources, Downloads);
         Subscriptions = new SubscriptionChecks(Database, Sources);
         Subscriptions.ExplicitChanged += Notifications.ShowSubscriptionUpdate;
         Subscriptions.Start();
         Backups = new BackupService(Library,Sources.BackupRegistry,
             async () => {
                 await LiveCaptures.SuspendAsync();
-                await Subscriptions.StopAsync();
+                await Task.WhenAll(Subscriptions.StopAsync(), LibraryUpdates.StopAsync());
                 await JsEngine.SuspendAsync();
                 await Sources.WaitForWritesAsync();
             }, () => {
                 JsEngine.Resume();
                 LiveCaptures.Resume();
                 Subscriptions.Start();
+                LibraryUpdates.Start();
             },async () => {
                 await Cookies.LoadAllAsync();
                 await Sources.ReloadStateAsync();
@@ -122,6 +126,7 @@ public sealed class AppHost
             return await Sources.ResolveGameAsync(menu,key.Edition,key.Channel,null,token);
         };
         await Downloads.LoadFromDatabaseAsync();
+        LibraryUpdates.Start();
 
         Shutdown = new DesktopShutdown(
             prepare: async () =>
@@ -129,10 +134,9 @@ public sealed class AppHost
                 await LiveCaptures.SuspendAsync();
                 await Downloads.SuspendAllAsync();
                 await Backups.SuspendAsync();
-                await Subscriptions.StopAsync();
+                await Task.WhenAll(Subscriptions.StopAsync(), LibraryUpdates.StopAsync());
                 await JsEngine.SuspendAsync();
             },
-            detach: () => Task.CompletedTask,
             flush: async () =>
             {
                 await Library.FlushAsync();
@@ -151,6 +155,7 @@ public sealed class AppHost
             {
                 JsEngine.Resume();
                 Subscriptions.Start();
+                LibraryUpdates.Start();
                 LiveCaptures.Resume();
                 Backups.Resume();
                 Downloads.ResumeAll();
@@ -187,7 +192,7 @@ public sealed class AppHost
         var missing = pages.Where(page => ImagePipeline.NeedsComicPageTransform(page) || extensions[page.Index] == null).ToArray();
         task.TotalUnits = pages.Count;
         task.CompletedUnits = pages.Count - missing.Length;
-        Downloads.NotifyProgress();
+        Downloads.NotifyProgress(task);
 
         // Atomic pending.json before page downloads, published to pages.json upon full completion per DEVELOPMENT.md
         var pendingPath = Path.Combine(task.DirectoryPath, "pending.json");
@@ -208,7 +213,7 @@ public sealed class AppHost
                 await AppPaths.WriteFileAtomicAsync(path, bytes, linkedCts.Token);
                 extensions[page.Index] = extension;
                 task.MarkUnitCompleted();
-                Downloads.NotifyProgress();
+                Downloads.NotifyProgress(task);
             }
             catch
             {

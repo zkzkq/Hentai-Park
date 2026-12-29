@@ -1,8 +1,8 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, SegmentedTabs, StatusMessage, confirmAction } from '@hentai-park/design-system';
 import { workIdentityKey } from '@hentai-park/domain-model';
 import { allPages, api, historyScopeKey, request, type ApiWork, type LibraryEntry } from '../api.js';
-import { CategoryCatalog, SourceNames, identityMatches, navigateClick } from '../app/app-context.js';
+import { ActiveRoot, CategoryCatalog, CollectionCatalog, SourceCatalog, SourceNames, navigateClick } from '../app/app-context.js';
 import { categoryLabels, domainOrder } from '../browse-ui.js';
 import { CategoryEditor } from '../collection-controls.js';
 import { CoverImage } from '../cover-image.js';
@@ -15,6 +15,8 @@ import { useSharedState } from '../native.js';
 import { PageHeader, StateView, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
 import { PreferenceFields } from '../preference-fields.js';
 import { usePreferences } from '../preferences.js';
+import { useHistoryRead } from '../progress-index.js';
+import { SelectionExit, ShelfTools, useSelectionCancel } from '../shared/shelf-tools.js';
 import { WorkGrid } from '../shared/work-card.js';
 
 export function LibraryPage({
@@ -22,7 +24,7 @@ export function LibraryPage({
   view,
   category,
 }: {
-  navigate: (to: string) => void;
+  navigate: (to: string, replace?: boolean) => void;
   view: 'favorites' | 'history' | 'continue' | 'recent';
   category: string;
 }) {
@@ -31,9 +33,16 @@ export function LibraryPage({
   const shared = useSharedState();
   const categoryNames = useContext(CategoryCatalog).names;
   const sourceNames = useContext(SourceNames);
-  const historyCategories = new URLSearchParams(window.location.search).get('categories') ?? undefined;
   const historyMode = view === 'history' || view === 'continue';
-  const version = useServerVersion();
+  const historyCategories = historyMode ? new URLSearchParams(window.location.search).get('categories') ?? undefined : undefined;
+  const collection = useContext(CollectionCatalog);
+  const readingVersion = useServerVersion(['chapter.progressed', 'work.updated', 'collection.changed', 'account.updated', 'plugin.installed', 'backup.restored']);
+  const sourceState = useContext(SourceCatalog);
+  const [siteOrigin,setOrigin] = useState('');
+  const origins = (sourceState.data ?? []).filter(site => site.enabled && site.installed !== false &&
+    (site.manifest?.capabilities as Record<string,unknown> | undefined)?.favorites === true);
+  const remote = view === 'favorites' && origins.find(site => site.source === siteOrigin);
+  const accountVersion = useServerVersion(['account.updated','plugin.installed','backup.restored']);
   const [checking, setChecking] = useState(false);
   const [checkMessage, setCheckMessage] = useState('');
   const activeCheck = useRef<AbortController | null>(null);
@@ -46,24 +55,22 @@ export function LibraryPage({
     };
   }, [category, view]);
 
-  const state = useAsync(
-    async (signal) => {
-      const [library, history, works] = await Promise.all([
-        allPages(api.library),
-        allPages((params) => api.history({ ...params, categories: historyCategories })),
+  const active = useContext(ActiveRoot);
+  const takeHistory = useHistoryRead(active && historyCategories === undefined);
+  const reading = useAsync(
+    async signal => {
+      const [history, works] = await Promise.all([
+        takeHistory() ?? allPages(params => api.history({ ...params, categories: historyCategories }, signal), signal),
         request<{ items: ApiWork[] }>('/api/v1/library/works', { signal }),
       ]);
-      return { library, history, works: works.items, failures: 0 };
+      return { history, works: works.items };
     },
-    [historyCategories],
-    undefined,
-    { refreshKey: version },
+    [historyCategories], undefined, { refreshKey: readingVersion },
   );
   const updatesFeed = useAsync(
     (signal) => (view === 'recent' ? api.libraryUpdates({ limit: 100 }, signal) : Promise.resolve(undefined)),
-    [view, version],
+    [view, view === 'recent' ? readingVersion : 0],
   );
-  const sourceState = useAsync(() => allPages(api.sources), [version]);
 
   const checkUpdates = async () => {
     if (activeCheck.current) {
@@ -93,9 +100,9 @@ export function LibraryPage({
     }
   };
 
-  const data = state.data;
+  const data = collection.data && reading.data ? { library: collection.data, ...reading.data } : undefined;
 
-  const emptyShelf = view === 'favorites' && data?.library.length === 0;
+  const emptyShelf = view === 'favorites' && data?.library.some(item => item.favorite) === false;
   const emptyHistory = historyMode && data?.history.length === 0 && !historyCategories;
   const params = new URLSearchParams(window.location.search);
   const display = params.get('display') ?? String(p[view === 'history' || view === 'continue' ? 'historyDisplay' : 'libraryDisplay']);
@@ -104,7 +111,6 @@ export function LibraryPage({
   const filter = params.get('q') ?? '';
   const historySource = params.get('source') ?? '';
   const requestedPage = Number(params.get('page'));
-  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const pageSize = 24;
 
   const url = (patch: Record<string, string>) => {
@@ -208,23 +214,6 @@ export function LibraryPage({
     ascending,
   ]);
 
-  const rows = useMemo(() => allRows.slice((page - 1) * pageSize, page * pageSize), [allRows, page, pageSize]);
-  const works = useMemo(
-    () =>
-      rows
-        .map((item) => byKey.get(workIdentityKey({ source: item.source, id: item.workId })))
-        .filter((item): item is ApiWork => Boolean(item)),
-    [rows, byKey],
-  );
-  const unavailable = useMemo(
-    () => rows.filter((item) => !byKey.has(workIdentityKey({ source: item.source, id: item.workId }))),
-    [rows, byKey],
-  );
-  const categories = useMemo(
-    () => [...new Set((data?.library ?? []).flatMap((item) => item.categoryIds))].sort(),
-    [data?.library],
-  );
-
   const history = useMemo(() => {
     if (!historyMode) return [];
     return (data?.history ?? [])
@@ -243,30 +232,94 @@ export function LibraryPage({
 
   const total = historyMode ? history.length : view === 'recent' ? updatesFeed.data?.items.length ?? 0 : allRows.length;
 
-  const [selected, setSelected] = useState<string[]>([]);
+  // A deletion or a filter may remove the last page. Clamp before deriving the
+  // selected rows, then correct the active URL once the data has settled.
+  const last = Math.max(1, Math.ceil(total / pageSize));
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? Math.min(last, requestedPage) : 1;
+  const correctedPage = active && view !== 'recent' && requestedPage > page && data && prefs.ready &&
+    !collection.loading && !collection.error && !reading.refreshing && !reading.error
+    ? url({ page: page > 1 ? String(page) : '' }) + window.location.hash : undefined;
+  useEffect(() => {
+    if (correctedPage) navigate(correctedPage, true);
+  }, [correctedPage, navigate]);
+
+  const rows = useMemo(() => allRows.slice((page - 1) * pageSize, page * pageSize), [allRows, page, pageSize]);
+  const works = useMemo(
+    () =>
+      rows
+        .map((item) => byKey.get(workIdentityKey({ source: item.source, id: item.workId })))
+        .filter((item): item is ApiWork => Boolean(item)),
+    [rows, byKey],
+  );
+  const unavailable = useMemo(
+    () => rows.filter((item) => !byKey.has(workIdentityKey({ source: item.source, id: item.workId }))),
+    [rows, byKey],
+  );
+  const categories = useMemo(
+    () => [...new Set((data?.library ?? []).flatMap((item) => item.categoryIds))].sort(),
+    [data?.library],
+  );
+
+  const [checked, setSelected] = useState<string[]>([]);
+  const [selecting, setSelecting] = useState(false);
+  const [showBlocked, setShowBlocked] = useState(false);
+  const visibleHistory = useMemo(() => history.slice((page - 1) * pageSize, page * pageSize), [history, page]);
+  const selectable = useMemo(() => {
+    if (historyMode) return new Set(visibleHistory.map(historyScopeKey));
+    return new Set(works.filter(work => showBlocked || !work.blocked)
+      .map(work => workIdentityKey({ source: work.source, id: work.workId })));
+  }, [historyMode, visibleHistory, works, showBlocked]);
+  // A preference change can hide rows before an effect has pruned old checkmarks.
+  const selected = checked.filter(key => selectable.has(key));
+  const selectedRows = rows.filter(item => selected.includes(workIdentityKey({ source: item.source, id: item.workId })));
+  const selectedHistory = visibleHistory.filter(row => selected.includes(historyScopeKey(row)));
+  const selectionVersion = JSON.stringify(historyMode
+    ? selectedHistory.map(row => [historyScopeKey(row), row.updatedAt])
+    : selectedRows.map(row => [row.source, row.workId, row.version]));
+  const liveSelection = useRef('');
+  useLayoutEffect(() => {
+    liveSelection.current = selectionVersion;
+    return () => { liveSelection.current = ''; };
+  }, [selectionVersion]);
+  useEffect(() => {
+    setSelected(keys => keys.every(key => selectable.has(key)) ? keys : keys.filter(key => selectable.has(key)));
+  }, [selectable]);
   const [selectionBusy, setSelectionBusy] = useState(false);
   const [selectionError, setSelectionError] = useState('');
-  const toggleSelected = (key: string) =>
-    setSelected((value) => (value.includes(key) ? value.filter((item) => item !== key) : [...value, key]));
+  const exitSelection = useCallback(() => {
+    setSelected([]);
+    setSelecting(false);
+  }, []);
+  const { origin, cancelSelection } = useSelectionCancel(active && (selecting || selected.length > 0) && !selectionBusy, exitSelection);
+  const toggleSelected = (key: string) => {
+    if (selectionBusy || !selectable.has(key)) return;
+    if (document.activeElement instanceof HTMLInputElement) origin.current = document.activeElement;
+    setSelected(value => value.includes(key) ? value.filter(item => item !== key) : [...value, key]);
+  };
 
   const removeSelected = async () => {
-    if (!selected.length) return;
+    if (!selected.length || selectionBusy) return;
     const ok = await confirmAction({
       title: t(historyMode ? '删除选中的历史记录？' : '取消收藏选中的作品？'),
+      description: t('已选 {value0}', { value0: selected.length }),
       confirmLabel: historyMode ? t('删除历史') : t('移除收藏'),
       danger: true,
     });
     if (!ok) return;
+    if (liveSelection.current !== selectionVersion) {
+      setSelectionError(t('内容已发生变化，请刷新后重试。'));
+      return;
+    }
     setSelectionBusy(true);
     setSelectionError('');
     try {
       if (historyMode) {
-        await api.deleteHistoryEntries(selected);
+        await api.deleteHistoryEntries(selectedHistory);
         setSelected([]);
       } else {
         const results = await Promise.allSettled(
           selected.map((key) => {
-            const item = (data?.library ?? []).find((row) => workIdentityKey({ source: row.source, id: row.workId }) === key);
+            const item = selectedRows.find((row) => workIdentityKey({ source: row.source, id: row.workId }) === key);
             return item
               ? api.setLibrary({
                   source: item.source,
@@ -282,7 +335,6 @@ export function LibraryPage({
         setSelected(failed);
         if (failed.length) setSelectionError(t('部分操作失败，失败项仍处于选中状态。'));
       }
-      window.dispatchEvent(new Event('hp:invalidate'));
     } catch (error) {
       setSelectionError(errorMessage(error));
     } finally {
@@ -292,37 +344,30 @@ export function LibraryPage({
 
   useEffect(() => {
     setSelected([]);
-    setSelectionError('');
-  }, [view, historySource, historyCategories, category, filter]);
-
-  const historySelectionActive = historyMode && selected.length > 0 && !selectionBusy;
+  }, [view, page, active]);
   useEffect(() => {
-    if (!historySelectionActive) return;
-    const cancelSelection = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
-      event.preventDefault();
-      setSelected([]);
-    };
-    window.addEventListener('keydown', cancelSelection);
-    return () => window.removeEventListener('keydown', cancelSelection);
-  }, [historySelectionActive]);
+    setSelectionError('');
+    setShowBlocked(false);
+  }, [view, historySource, historyCategories, category, filter, page]);
 
+  const clearRows = data?.history.filter(row => !historySource || row.source === historySource) ?? [];
+  const clearCount = clearRows.length;
   const clearHistoryScope = async () => {
+    if (!clearCount || selectionBusy) return;
     const scope = [historySource && (sourceNames[historySource] ?? historySource),
       historyCategories?.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ')]
       .filter(Boolean).join(' · ');
     if (!await confirmAction({
       title: scope ? t('清空此范围的访问历史？') : t('清空全部访问历史？此操作不删除收藏或下载。'),
-      description: scope || undefined,
+      description: [scope, t('将清空 {count} 条访问历史，不受文字搜索或未读筛选限制。', { count: clearCount })].filter(Boolean).join(' · '),
       confirmLabel: t('清空历史'),
       danger: true,
     })) return;
     setSelectionBusy(true);
     setSelectionError('');
     try {
-      await api.clearHistoryScope(historySource || undefined, historyCategories);
+      await api.clearHistoryScope(clearRows, historySource || undefined, historyCategories);
       setSelected([]);
-      window.dispatchEvent(new Event('hp:invalidate'));
     } catch (error) {
       setSelectionError(errorMessage(error));
     } finally {
@@ -337,12 +382,38 @@ export function LibraryPage({
       {selectionError ? (
         <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>
           {selectionError}
+          <button className="chip" disabled={selectionBusy} onClick={() => {
+            setSelectionError('');
+            window.dispatchEvent(new Event('hp:retry-read'));
+          }}>{t('刷新')}</button>
         </StatusMessage>
       ) : null}
       {prefs.busy ? <p role="status">{t('正在保存…')}</p> : null}
       {prefs.error ? <p role="status">{prefs.error}</p> : null}
 
       <PageHeader title={t(historyMode ? '历史' : '收藏')}>
+        {(!emptyShelf || !!updatesFeed.data?.items.length) && !historyMode ? (
+          <SegmentedTabs
+            ariaLabel={t('书架视图')}
+            value={view === 'recent' ? 'recent' : 'favorites'}
+            onChange={(next) => navigate(next === 'recent' ? '/library?view=recent' : '/library')}
+            items={[
+              { value: 'favorites', label: t('收藏') },
+              { value: 'recent', label: t('更新'), badge: updatesFeed.data?.items.length || undefined },
+            ]}
+          />
+        ) : null}
+        {!remote && !historyMode && !emptyShelf && view !== 'recent' ? (
+          <button type="button" className="chip" disabled={selectionBusy} aria-pressed={selecting}
+            onClick={() => { if (selecting) exitSelection(); else setSelecting(true); }}>
+            {t(selecting ? '取消选择' : '批量选择')}
+          </button>
+        ) : null}
+        {!remote && !historyMode && !emptyShelf ? (
+          <button type="button" className="chip" onClick={() => void checkUpdates()}>
+            {checking ? t('取消') : t('检查收藏更新')}
+          </button>
+        ) : null}
         <a
           className="chip"
           href={historyMode ? '/library' : '/history'}
@@ -358,29 +429,34 @@ export function LibraryPage({
           {t('酒馆')}
         </a>
         {historyMode ? (
-          <button className="chip danger-action" disabled={selectionBusy || !state.data || !data?.history.some((row) => !historySource || row.source === historySource)}
+          <button className="chip danger-action" disabled={selectionBusy || !clearCount || !!selected.length}
             onClick={() => void clearHistoryScope()}>
             {t('清空历史')}
           </button>
         ) : null}
       </PageHeader>
+      {view === 'favorites' && !selecting && !selected.length && !!origins.length && <div className="action-row">
+        <button className="chip" aria-pressed={!remote} onClick={() => setOrigin('')}>{t('本地收藏')}</button>
+        {origins.map(site => <button key={site.source} className="chip" aria-pressed={siteOrigin===site.source}
+          onClick={() => setOrigin(site.source)}>{String(site.manifest?.name ?? site.source)}</button>)}
+      </div>}
+      {remote ? <SiteFavorites key={siteOrigin + ':' + accountVersion} source={siteOrigin}
+        folders={(remote.manifest?.capabilities as Record<string,unknown>)?.favoriteFolders === true}
+        list={display === 'list'} navigate={navigate} /> : <>
 
-      {selected.length ? (
-        <div className="selection-toolbar action-row" role="toolbar">
-          <strong>{t('已选 {value0}', { value0: selected.length })}</strong>
-          {!historyMode ? (
+      {selecting || selected.length ? (
+        <div className="selection-toolbar action-row" role="group" aria-label={t('批量选择')} aria-busy={selectionBusy}>
+          <strong aria-live="polite">{t('已选 {value0}', { value0: selected.length })}</strong>
+          {!historyMode && selected.length > 0 ? (
             <>
               <LibraryBatch
-                items={(data?.library ?? []).filter((item) =>
-                  selected.includes(workIdentityKey({ source: item.source, id: item.workId })),
-                )}
-                categories={categoryNames}
+                items={selectedRows}
+                incognito={p.incognito === true || !prefs.ready}
+                busy={selectionBusy} setBusy={setSelectionBusy}
                 onComplete={(failed) => setSelected(failed.map((item) => workIdentityKey({ source: item.source, id: item.workId })))}
               />
               <LibraryMigration
-                items={(data?.library ?? []).filter((item) =>
-                  selected.includes(workIdentityKey({ source: item.source, id: item.workId })),
-                )}
+                disabled={selectionBusy} items={selectedRows}
                 works={data?.works ?? []}
                 sources={sourceState.data ?? []}
                 incognito={p.incognito === true}
@@ -388,12 +464,12 @@ export function LibraryPage({
               />
             </>
           ) : null}
-          <button className="chip danger-action" disabled={selectionBusy} onClick={() => void removeSelected()}>
-            {historyMode ? t('删除历史') : t('移除收藏')}
-          </button>
-          <button className="chip" onClick={() => setSelected([])}>
-            {t('取消选择')}
-          </button>
+          {selected.length > 0 ? (
+            <button className="chip danger-action" disabled={selectionBusy} onClick={() => void removeSelected()}>
+              {historyMode ? t('删除历史') : t('移除收藏')}
+            </button>
+          ) : null}
+          <SelectionExit busy={selectionBusy} cancel={cancelSelection} />
         </div>
       ) : null}
 
@@ -405,32 +481,8 @@ export function LibraryPage({
           </a>
         </>
       )}
-      {!historyMode && (
-        <div className="shelf-management">
-          <AuthorShelf />
-          <details className="browse-tools">
-            <summary>{t('分类与历史管理')}</summary>
-            <LibraryManagement />
-          </details>
-        </div>
-      )}
 
-      {(!emptyShelf || !!updatesFeed.data?.items.length) && !historyMode ? (
-        <div className="action-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-          <SegmentedTabs
-            ariaLabel={t('书架视图')}
-            value={view === 'recent' ? 'recent' : 'favorites'}
-            onChange={(next) => navigate(next === 'recent' ? '/library?view=recent' : '/library')}
-            items={[
-              { value: 'favorites', label: t('收藏') },
-              { value: 'recent', label: t('更新'), badge: updatesFeed.data?.items.length || undefined },
-            ]}
-          />
-          <button className="chip" onClick={() => void checkUpdates()}>
-            {checking ? t('取消') : t('检查收藏更新')}
-          </button>
-        </div>
-      ) : historyMode && !emptyHistory && (
+      {historyMode && !emptyHistory && (
         <label className="history-mode-switch">
           <input
             type="checkbox"
@@ -442,107 +494,118 @@ export function LibraryPage({
       )}
       {checkMessage ? <p role="status">{checkMessage}</p> : null}
 
-      {!emptyShelf && !emptyHistory && view !== 'recent' && (
-        <div className="history-toolbar">
-          <div className="history-primary-filters">
-            <label>
-              {t(historyMode ? '搜索' : '查找收藏')}
-              <input value={filter} onChange={(event) => navigate(url({ q: event.target.value, page: '' }))} />
-            </label>
-            {historyMode && <label>
-              {t('内容范围')}
-              <select value={historyCategories ?? 'all'} onChange={(event) => navigate(url({
-                categories: event.target.value === 'all' ? '' : event.target.value, source: '', page: '',
-              }))}>
-                <option value="all">{t('全部')}</option>
-                {historyCategories !== undefined && !domainOrder.some(key => key === historyCategories) &&
-                  <option value={historyCategories}>{historyCategories.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ') || t('没有结果')}</option>}
-                {domainOrder.map(key => <option key={key} value={key}>{t(categoryLabels[key] ?? key)}</option>)}
-              </select>
-            </label>}
-            {historyMode && <label>
-              {t('筛选站点')}
-              <select value={historySource} onChange={(event) => navigate(url({ source: event.target.value, page: '' }))}>
-                <option value="">{t('全部站点')}</option>
-                {[...new Set([historySource, ...(data?.history ?? []).map((entry) => entry.source)].filter(Boolean))].sort().map((source) =>
-                  <option key={source} value={source}>{sourceNames[source] ?? source}</option>)}
-              </select>
-            </label>}
-            <label>
-              {t('排序')}
-              <select
-                aria-label={t(historyMode ? '排序' : '收藏排序')}
-                value={sort}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (historyMode) navigate(url({ sort: value, page: '' }));
-                  else void prefs.save({ librarySort: value }).then(() => navigate(url({ sort: value, page: '' })));
-                }}
-              >
-                {!historyMode && <option value="added">{t('收藏时间')}</option>}
-                <option value="read">{t('阅读时间')}</option>
-                {!historyMode && <option value="updated">{t('最近更新')}</option>}
-                <option value="title">{t('标题')}</option>
-              </select>
-            </label>
-            <label>
-              {t('视图')}
-              <select
-                aria-label={t(historyMode ? '历史视图' : '收藏视图')}
-                value={display}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  void prefs
-                    .save({ [historyMode ? 'historyDisplay' : 'libraryDisplay']: value })
-                    .then(() => navigate(url({ display: value })));
-                }}
-              >
-                <option value="grid">{t('网格')}</option>
-                <option value="list">{t('列表')}</option>
-              </select>
-            </label>
+      <ShelfTools title={t(historyMode ? '搜索' : '查找收藏')} value={filter}
+        onChange={value => navigate(url({ q: value, page: '' }), true)} total={total}
+        lookup={!emptyShelf && !emptyHistory && view !== 'recent'}
+        filtered={historyMode ? Boolean(historySource || historyCategories) :
+          !!(sourceFilter.length || p.libraryFilterKind !== 'all' || p.libraryFilterDownloaded || p.libraryFilterUnread)}>
+        {!historyMode && (
+          <div className="shelf-management">
+            <AuthorShelf />
+            <details className="browse-tools">
+              <summary>{t('分类与历史管理')}</summary>
+              <LibraryManagement history={reading.data?.history} />
+            </details>
           </div>
-          {!historyMode && <details className="history-advanced">
-            <summary>{t('筛选与显示')}</summary>
-            <div className="history-advanced-fields">
-              <PreferenceFields
-                keys={['librarySortAsc', 'libraryFilterKind', 'libraryFilterDownloaded', 'libraryFilterUnread']}
-                disabled={!prefs.ready}
-                settings={p}
-                onChange={(patch) => void prefs.save(patch)}
-              />
-              {distinctLibrarySources.length > 0 ? (
-                <div style={{ gridColumn: '1 / -1' }}>
-                  <small className="muted">{t('站点筛选')}</small>
-                  <div className="multi-pill-group">
-                    {distinctLibrarySources.map((src) => {
-                      const active = sourceFilter.includes(src);
-                      return (
-                        <button
-                          key={src}
-                          type="button"
-                          className={`chip ${active ? 'active' : ''}`}
-                          aria-pressed={active}
-                          onClick={() =>
-                            void prefs.save({
-                              libraryFilterSources: active ? sourceFilter.filter((s) => s !== src) : [...sourceFilter, src],
-                            })
-                          }
-                        >
-                          {sourceNames[src] ?? src}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
+        )}
+        {!emptyShelf && !emptyHistory && view !== 'recent' && (
+          <div className="history-toolbar">
+            <div className="history-primary-filters">
+              {historyMode && <label>
+                {t('内容范围')}
+                <select value={historyCategories ?? 'all'} onChange={(event) => navigate(url({
+                  categories: event.target.value === 'all' ? '' : event.target.value, source: '', page: '',
+                }))}>
+                  <option value="all">{t('全部')}</option>
+                  {historyCategories !== undefined && !domainOrder.some(key => key === historyCategories) &&
+                    <option value={historyCategories}>{historyCategories.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ') || t('没有结果')}</option>}
+                  {domainOrder.map(key => <option key={key} value={key}>{t(categoryLabels[key] ?? key)}</option>)}
+                </select>
+              </label>}
+              {historyMode && <label>
+                {t('筛选站点')}
+                <select value={historySource} onChange={(event) => navigate(url({ source: event.target.value, page: '' }))}>
+                  <option value="">{t('全部站点')}</option>
+                  {[...new Set([historySource, ...(data?.history ?? []).map((entry) => entry.source)].filter(Boolean))].sort().map((source) =>
+                    <option key={source} value={source}>{sourceNames[source] ?? source}</option>)}
+                </select>
+              </label>}
+              <label>
+                {t('排序')}
+                <select
+                  aria-label={t(historyMode ? '排序' : '收藏排序')}
+                  value={sort}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (historyMode) navigate(url({ sort: value, page: '' }));
+                    else void prefs.save({ librarySort: value }).then(() => navigate(url({ sort: value, page: '' })));
+                  }}
+                >
+                  {!historyMode && <option value="added">{t('收藏时间')}</option>}
+                  <option value="read">{t('阅读时间')}</option>
+                  {!historyMode && <option value="updated">{t('最近更新')}</option>}
+                  <option value="title">{t('标题')}</option>
+                </select>
+              </label>
+              <label>
+                {t('视图')}
+                <select
+                  aria-label={t(historyMode ? '历史视图' : '收藏视图')}
+                  value={display}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    void prefs
+                      .save({ [historyMode ? 'historyDisplay' : 'libraryDisplay']: value })
+                      .then(() => navigate(url({ display: value })));
+                  }}
+                >
+                  <option value="grid">{t('网格')}</option>
+                  <option value="list">{t('列表')}</option>
+                </select>
+              </label>
             </div>
-          </details>}
-        </div>
-      )}
+            {!historyMode && <details className="history-advanced">
+              <summary>{t('筛选与显示')}</summary>
+              <div className="history-advanced-fields">
+                <PreferenceFields
+                  keys={['librarySortAsc', 'libraryFilterKind', 'libraryFilterDownloaded', 'libraryFilterUnread']}
+                  disabled={!prefs.ready}
+                  settings={p}
+                  onChange={(patch) => void prefs.save(patch)}
+                />
+                {distinctLibrarySources.length > 0 ? (
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <small className="muted">{t('站点筛选')}</small>
+                    <div className="multi-pill-group">
+                      {distinctLibrarySources.map((src) => {
+                        const active = sourceFilter.includes(src);
+                        return (
+                          <button
+                            key={src}
+                            type="button"
+                            className={`chip ${active ? 'active' : ''}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              void prefs.save({
+                                libraryFilterSources: active ? sourceFilter.filter((s) => s !== src) : [...sourceFilter, src],
+                              })
+                            }
+                          >
+                            {sourceNames[src] ?? src}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </details>}
+          </div>
+        )}
+      </ShelfTools>
 
-      {!emptyShelf && !historyMode && view !== 'recent' ? (
-        <div className="filter-row">
+      {!emptyShelf && !historyMode && view !== 'recent' && (categories.length > 0 || category) ? (
+        <div className="filter-row shelf-categories">
           <button
             type="button"
             className={`chip ${!category ? 'active' : ''}`}
@@ -563,11 +626,11 @@ export function LibraryPage({
         </div>
       ) : null}
 
-      <StateView loading={state.loading && !data} error={data ? undefined : state.error} empty={false}>
+      <StateView loading={(collection.loading || reading.loading) && !data} error={data ? undefined : collection.error ?? reading.error} empty={false}>
         {historyMode ? (
           history.length ? (
             <ul className={'chapter-list ' + (display === 'grid' ? 'history-grid' : '')}>
-              {history.slice((page - 1) * pageSize, page * pageSize).map((entry) => {
+              {visibleHistory.map((entry) => {
                 const work = byKey.get(workIdentityKey({ source: entry.source, id: entry.workId }));
                 const workHref = '/work/' + [entry.source, entry.workId].map(encodeURIComponent).join('/');
                 const play = entry.nodeType
@@ -580,7 +643,7 @@ export function LibraryPage({
                 return (
                   <li key={rowKey}>
                     <label>
-                      <input type="checkbox" checked={selected.includes(rowKey)} onChange={() => toggleSelected(rowKey)} />
+                      <input type="checkbox" disabled={selectionBusy} checked={selected.includes(rowKey)} onChange={() => toggleSelected(rowKey)} />
                       <span>
                         <a href={workHref} onClick={(event) => navigateClick(event, navigate, workHref)}>
                           {entry.workTitle ?? work?.title ?? entry.workId}
@@ -646,11 +709,10 @@ export function LibraryPage({
           <>
             {works.length ? (
               <WorkGrid
-                selection={{ keys: selected, toggle: toggleSelected }}
+                selection={selecting ? { keys: selected, toggle: toggleSelected, disabled: selectionBusy, showBlocked, setShowBlocked } : undefined}
                 items={works}
                 view={display === 'list' ? 'list' : 'grid'}
                 navigate={navigate}
-                manageCollections
               />
             ) : null}
             {unavailable.length ? (
@@ -682,7 +744,7 @@ export function LibraryPage({
       </StateView>
 
       {view !== 'recent' && total > 0 ? (
-        <nav className="action-row" aria-label={t('收藏分页')}>
+        <nav className="action-row" aria-label={t(historyMode ? '列表分页' : '收藏分页')}>
           <span>
             {total}
             {t(' 项 · 第 ')}
@@ -701,6 +763,63 @@ export function LibraryPage({
           ) : null}
         </nav>
       ) : null}
+      </>}
     </>
   );
+}
+
+function SiteFavorites({source,folders,list,navigate}: {
+  source:string; folders:boolean; list:boolean; navigate:(to:string)=>void;
+}) {
+  const base = '/api/v1/sources/' + encodeURIComponent(source);
+  const [folder,setFolder] = useState('');
+  const [filter,setFilter] = useState('');
+  const [revision,reload] = useState(0);
+  const [groups,setGroups] = useState<{id:string;name:string}[]>([]);
+  const [items,setItems] = useState<ApiWork[]>([]);
+  const [next,setNext] = useState<{page:number;cursor?:string}>();
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+
+  const load = useCallback(async (more?:{page:number;cursor?:string}) => {
+    pending.current?.abort();
+    const controller = new AbortController(), signal = controller.signal;
+    pending.current = controller;
+    setBusy(true);
+    setError('');
+    if (!more) { setItems([]); setNext(undefined); }
+    try {
+      if (folders && !more) {
+        const result = await request<{items:{id:string;name:string}[]}>(base + '/favorite-folders',{signal});
+        signal.throwIfAborted();
+        setGroups(result.items);
+        if (folder && !result.items.some(row => row.id === folder)) { setFolder(''); return; }
+      }
+      const page = more?.page ?? 1, params = new URLSearchParams({page:String(page)});
+      if (folder) params.set('folder',folder);
+      if (more?.cursor) params.set('cursor',more.cursor);
+      const result = await request<{items:ApiWork[];hasNext:boolean;cursor?:string}>(base+'/favorites?'+params,{signal});
+      signal.throwIfAborted();
+      setItems(rows => [...new Map([...(more ? rows : []), ...result.items].map(row => [row.workId,row])).values()]);
+      setNext(result.hasNext && (!result.cursor || result.cursor !== more?.cursor) ? {page:page+1,cursor:result.cursor} : undefined);
+    } catch (e) { if (!signal.aborted) setError(errorMessage(e)); }
+    finally { if (!signal.aborted) setBusy(false); }
+  },[base,folder,folders]);
+  useEffect(() => { void load(); return () => pending.current?.abort(); },[load,revision]);
+  const visible = items.filter(row => row.title.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
+  return <section>
+    <div className="action-row">
+      {folders && <select aria-label={t('原站收藏')} value={folder} onChange={e => setFolder(e.target.value)}>
+        <option value="">{t('全部收藏')}</option>
+        {groups.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+      </select>}
+      <input type="search" aria-label={t('搜索已加载的收藏')} placeholder={t('搜索已加载的收藏')}
+        value={filter} onChange={e => setFilter(e.target.value)} />
+      <button className="chip" disabled={busy} onClick={() => reload(n => n+1)}>{t('刷新')}</button>
+    </div>
+    <WorkGrid items={visible} view={list ? 'list' : 'grid'} navigate={navigate}/>
+    {busy ? <progress/> : error ? <p role="alert">{error}<button className="chip" onClick={() => void load(next)}>{t('重试')}</button></p>
+      : <>{!visible.length && <p>{t('暂无内容')}</p>}{next && <button className="chip" onClick={() => void load(next)}>{t('加载更多')}</button>}</>}
+  </section>;
 }

@@ -41,6 +41,7 @@ public static partial class LibraryAndSettingsViews
             Choice("每行封面数", Enumerable.Range(0, 11), prefs.GridColumns, n => prefs.GridColumns = n,
                 n => n == 0 ? L.Tr("自动") : n.ToString()),
             Choice("每行预览数", Enumerable.Range(2, 7), prefs.PreviewColumns, n => prefs.PreviewColumns = n),
+            Switch("优先最新", prefs.HomePreferLatest, b => prefs.HomePreferLatest = b),
             Choice("相册列数", Enumerable.Range(1, 6), prefs.AlbumColumns, n => prefs.AlbumColumns = n),
             Switch("收起同一作品的媒体", prefs.AlbumCollapsed, b => prefs.AlbumCollapsed = b),
             Switch("关闭主窗口时最小化到系统托盘", prefs.CloseToTray, b => prefs.CloseToTray = b),
@@ -51,12 +52,12 @@ public static partial class LibraryAndSettingsViews
         flyout.Opening += (_, _) =>
         {
             var fields = new StackPanel { Spacing = 10, MinWidth = 220 };
-            WorkDetailAndReadersViews.AddComicPreferences(fields, prefs.ReaderMode == ReaderPageMode.Vertical, flyout.Hide);
+            ComicReaderView.AddComicPreferences(fields, prefs.ReaderMode == ReaderPageMode.Vertical, flyout.Hide);
             flyout.Content = new ScrollViewer { Content = fields, MaxHeight = Math.Max(180, body.XamlRoot.Size.Height - 110) };
         };
         comic.Flyout = flyout;
         var novel = ParkKit.TonalButton(L.Tr("小说"));
-        novel.Click += async (_, _) => await WorkDetailAndReadersViews.ShowNovelTypographyAsync(novel, () => { });
+        novel.Click += async (_, _) => await NovelReaderView.ShowNovelTypographyAsync(novel, () => { });
         addSection("阅读", ParkKit.RowGroupCard(L.Tr("阅读"),
         [
             Choice("默认阅读模式", Enum.GetValues<ReaderPageMode>(), prefs.ReaderMode, m => prefs.ReaderMode = m,

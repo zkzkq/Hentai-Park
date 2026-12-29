@@ -37,6 +37,10 @@ public sealed class WebViewJsEngine : IAsyncDisposable
     private readonly Func<string, JsonObject, bool, Task>? _onPersist;
     private readonly SemaphoreSlim _envLock = new(1, 1);
     private CoreWebView2Environment? _environment;
+    private bool _environmentFailed;
+    /// <summary>Raised on the UI thread with the failure reason and whether the runtime is not installed.
+    /// The reason is null once the environment works again.</summary>
+    public event Action<string?, bool>? BrowserStatus;
     private string? _runtimeJs;
     private string? _runtimeSha256;
     private bool _suspended;
@@ -178,14 +182,38 @@ public sealed class WebViewJsEngine : IAsyncDisposable
         {
             if (_environment is not null) return _environment;
             AppPaths.EnsureDirectories();
-            var opts = new CoreWebView2EnvironmentOptions
+            try
             {
-                AreBrowserExtensionsEnabled = false,
-            };
-            _environment = await CoreWebView2Environment.CreateAsync(
-                browserExecutableFolder: null,
-                userDataFolder: AppPaths.WebViewProfilesDir,
-                options: opts);
+                var opts = new CoreWebView2EnvironmentOptions
+                {
+                    AreBrowserExtensionsEnabled = false,
+                };
+                if (HttpProxy.Override is { } proxy)
+                    opts.AdditionalBrowserArguments = $"--proxy-server=\"{proxy.GetLeftPart(UriPartial.Authority)}\"";
+                _environment = await CoreWebView2Environment.CreateAsync(
+                    browserExecutableFolder: null,
+                    userDataFolder: AppPaths.WebViewProfilesDir,
+                    options: opts);
+            }
+            catch (Exception error)
+            {
+                // 所有插件都依赖这个环境。不缓存失败，用户装好组件后重试即可恢复。
+                var missing = error is WebView2RuntimeNotFoundException;
+                var message = missing
+                    ? "电脑缺少 Microsoft Edge WebView2 组件，所有站点都无法加载。安装后点“重试”即可"
+                    : "Microsoft Edge WebView2 组件启动失败，所有站点都无法加载。请重启电脑后再试";
+                // 界面提示不含异常类型，权限或磁盘错误另记一条便于排查。
+                if (!missing) AppLog.Instance.Error(error);
+                _environmentFailed = true;
+                BrowserStatus?.Invoke(message, missing);
+                throw new SourceError("CONFIG", message,
+                    diagnostics: new Dictionary<string, string> { ["reason"] = "INITIALIZATION_FAILURE" });
+            }
+            if (_environmentFailed)
+            {
+                _environmentFailed = false;
+                BrowserStatus?.Invoke(null, false);
+            }
             return _environment;
         }
         finally
@@ -664,7 +692,7 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
                 resume.Operation != method || _scriptDigest == null || resume.ScriptIdentity != Convert.ToHexStringLower(_scriptDigest) ||
                 resume.ArgumentIdentity != ArgumentIdentity() || resume.RequestIdentity == null))
                 throw new SourceError("BLOCKED", "访问受限");
-            var expr = $"Park.invoke({JsonSerializer.Serialize(_sourceKey)}, {JsonSerializer.Serialize(method)}, {argsJson}, {JsonSerializer.Serialize(invocation)})";
+            var expr = $"Park.__invokeEncoded({JsonSerializer.Serialize(_sourceKey)}, {JsonSerializer.Serialize(method)}, {argsJson}, {JsonSerializer.Serialize(invocation)})";
             async Task<JsonNode?> Evaluate()
             {
                 var envelope = await EvaluateAsyncPromiseAsync(expr, operation.Token) as JsonObject
@@ -673,7 +701,10 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
                 {
                     operation.Token.ThrowIfCancellationRequested();
                     if (resume != null && scope.Requests != 1) throw new SourceError("BLOCKED", "访问受限");
-                    return envelope["value"];
+                    if (envelope["json"]?.GetValue<string>() is not { } encoded)
+                        throw new SourceError("PARSE", "站点返回了无效结果");
+                    try { return JsonNode.Parse(encoded); }
+                    catch (JsonException) { throw new SourceError("PARSE", "站点返回了无效结果"); }
                 }
                 using var errDoc = JsonDocument.Parse(envelope["error"]?.ToJsonString() ?? "{}");
                 throw SourceError.FromJson(errDoc.RootElement);
@@ -795,7 +826,7 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
                 {
                     JsonNode? valueNode = payload.TryGetProperty("value", out var valEl) &&
                         valEl.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
-                        ? JsonNode.Parse(valEl.GetRawText())
+                        ? valEl.Deserialize<JsonNode>()
                         : null;
                     evalTcs.TrySetResult(valueNode);
                 }
@@ -850,10 +881,16 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            var storage = name == "park_persist" || ex is Park.Native.Bindings.StorageException;
             var errReply = JsonSerializer.Serialize(new
             {
                 id,
-                __error = new { code = "NETWORK", message = ex.Message },
+                __error = new
+                {
+                    code = storage ? "STORAGE" : "NETWORK",
+                    message = storage ? Park.Core.Localization.L.Tr("无法打开本地数据。请检查磁盘空间和数据目录的读写权限，再重试。")
+                        : Park.Core.Localization.L.Tr("站点加载失败，请重试"),
+                },
             });
             TryPostMessage(sender, errReply);
         }
@@ -1149,7 +1186,7 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
         if (_onPersist is null) return null;
         var flush = payload.TryGetProperty("flush", out var f) && f.ValueKind == JsonValueKind.True;
         var dataNode = payload.TryGetProperty("data", out var d)
-            ? JsonNode.Parse(d.GetRawText()) as JsonObject ?? []
+            ? d.Deserialize<JsonObject>() ?? []
             : [];
         await _onPersist(_sourceKey, dataNode, flush);
         return null;

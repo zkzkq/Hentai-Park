@@ -26,6 +26,8 @@ public sealed class InstalledSourceRecord
     public required string ScriptPath { get; set; }
     public required string ScriptSha256 { get; set; }
     public required SourceManifest Manifest { get; set; }
+    internal string? DeclaredCategory { get; set; }
+    public string? CategoryOverride { get; internal set; }
     public bool Enabled { get; set; } = true;
     public bool IsBuiltIn { get; init; }
     public string ReverseSearchCategory { get; init; } = "general";
@@ -58,6 +60,7 @@ public sealed partial class SourceManager
     public nint HostWindowHandle { get; set; }
 
     public event Action? SourcesChanged;
+    public event Action<string>? AccountChanged;
 
     public SourceManager(WebViewJsEngine js, ParkHttpService http, SourceCookieStore cookies)
     {
@@ -68,15 +71,15 @@ public sealed partial class SourceManager
         _cookies = cookies;
     }
 
-    public IReadOnlyList<InstalledSourceRecord> AllSources
+    public IReadOnlyList<InstalledSourceRecord> AllSources => OrderedSources(_speedSortedKeys ?? []);
+    public IReadOnlyList<InstalledSourceRecord> ManualOrder => OrderedSources([]);
+
+    private IReadOnlyList<InstalledSourceRecord> OrderedSources(IEnumerable<string> first)
     {
-        get
-        {
-            var order = (_speedSortedKeys ?? []).Concat(AppSettings.Instance.SourceOrder).Concat(_bundledOrder)
-                .Distinct(StringComparer.Ordinal).Select((key, i) => (key, i)).ToDictionary(x => x.key, x => x.i);
-            return _records.Values.OrderBy(r => order.GetValueOrDefault(r.Key, int.MaxValue))
-                .ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
-        }
+        var order = first.Concat(AppSettings.Instance.SourceOrder).Concat(_bundledOrder)
+            .Distinct(StringComparer.Ordinal).Select((key, i) => (key, i)).ToDictionary(x => x.key, x => x.i);
+        return _records.Values.OrderBy(r => order.GetValueOrDefault(r.Key, int.MaxValue))
+            .ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
     }
 
     public InstalledSourceRecord? GetSource(string key) =>
@@ -304,13 +307,43 @@ public sealed partial class SourceManager
         return choices;
     }
 
+    public async Task<WorkPage> SiteFavoritesAsync(string source, string? folder, int page, string? cursor, CancellationToken ct)
+    {
+        var rec = RequireSource(source);
+        var request = new JsonObject { ["page"] = page };
+        if (folder != null) request["folder"] = folder;
+        if (cursor != null) request["cursor"] = cursor;
+        var raw = await InvokeRawAsync(rec, "favorites", [request], ct) as JsonObject;
+        if (raw?["items"] is not JsonArray) throw new SourceError("PARSE", "原站互动数据无效");
+        return ParseWorkPage(source, rec.Manifest.Type, raw);
+    }
+
+    public async Task<List<(string Id, string Name)>> SiteFoldersAsync(string source, CancellationToken ct)
+    {
+        var rec = RequireSource(source);
+        if (rec.Manifest.RawManifest["capabilities"]?["favoriteFolders"]?.GetValue<bool>() != true) return [];
+        var rows = await InvokeRawAsync(rec, "favoriteFolders", [], ct) as JsonArray;
+        if (rows == null) throw new SourceError("PARSE", "原站互动数据无效");
+        return rows.OfType<JsonObject>().Select(row => (row["id"]!.GetValue<string>(),row["name"]!.GetValue<string>())).ToList();
+    }
+
+    public async Task<List<(double Time, int Lane, string Text)>> TimedMessagesAsync(string source, string work, string episode, CancellationToken ct)
+    {
+        var rec = RequireSource(source);
+        var options = new JsonObject { ["episodeId"] = episode, ["context"] = new JsonObject() };
+        var result = await InvokeRawAsync(rec, "danmaku", [work, options], ct);
+        if (result?["items"] is not JsonArray items) throw new SourceError("PARSE", "原站互动数据无效");
+        return items.OfType<JsonObject>().Select(row => (row["time"]!.GetValue<double>(),
+            row["lane"]!.GetValue<int>(),row["text"]!.GetValue<string>())).ToList();
+    }
+
     public async Task<WorkPage> FetchFeedAsync(
         string sourceKey,
         string? feedKey = null,
         int page = 1,
         string? cursor = null,
         JsonObject? options = null,
-        CancellationToken ct = default, SiteVerification? resume = null)
+        CancellationToken ct = default, SiteVerification? resume = null, JsonObject? common = null)
     {
         var rec = RequireSource(sourceKey);
         var effectiveFeed = feedKey
@@ -321,17 +354,19 @@ public sealed partial class SourceManager
         var req = new JsonObject { ["page"] = page };
         if (!string.IsNullOrEmpty(cursor)) req["cursor"] = cursor;
         if (options is not null) req["options"] = options.DeepClone();
+        if (common is { Count: > 0 }) req["common"] = common.DeepClone();
 
         var res = await InvokeRawAsync(rec, "feed", [effectiveFeed, req], ct, resume: resume, manualVerification: true);
         return ParseWorkPage(sourceKey, rec.Manifest.Type, res as JsonObject);
     }
 
     public async Task<IReadOnlyList<JsonObject>> SearchSuggestionsAsync(string sourceKey, string keyword,
-        CancellationToken ct = default, ReviewSitePage? review = null)
+        CancellationToken ct = default, ReviewSitePage? review = null, JsonArray? dictionary = null)
     {
         var rec = RequireSource(sourceKey);
         if (!rec.Manifest.Capabilities.SearchSuggestions || string.IsNullOrWhiteSpace(keyword)) return [];
-        var result = await InvokeRawAsync(rec, "searchSuggestions", [keyword.Trim(), new JsonObject()], ct, review: review) as JsonArray
+        var context = new JsonObject { ["dictionary"] = dictionary ?? new JsonArray() };
+        var result = await InvokeRawAsync(rec, "searchSuggestions", [keyword.Trim(), context], ct, review: review) as JsonArray
             ?? throw new SourceError("PARSE", "站点联想数据无效");
         if (result.Count > 20) throw new SourceError("PARSE", "站点联想数据无效");
         var rows = new List<JsonObject>(result.Count);
@@ -424,7 +459,7 @@ public sealed partial class SourceManager
         string? cursor = null,
         JsonObject? filters = null,
         CancellationToken ct = default, ReviewSitePage? review = null, string? category = null,
-        SiteVerification? resume = null, bool manualVerification = false)
+        SiteVerification? resume = null, bool manualVerification = false, JsonObject? common = null)
     {
         var rec = RequireSource(sourceKey);
         if (rec.Manifest.Capabilities.MetadataSearch && !rec.Manifest.Capabilities.Search)
@@ -444,6 +479,7 @@ public sealed partial class SourceManager
         };
         if (!string.IsNullOrEmpty(cursor)) req["cursor"] = cursor;
         if (filters is not null) req["filters"] = filters.DeepClone();
+        if (common is { Count: > 0 }) req["common"] = common.DeepClone();
 
         var res = await InvokeRawAsync(rec, "search", [req], ct, review: review,
             resume: resume, manualVerification: manualVerification);
@@ -668,8 +704,9 @@ public sealed partial class SourceManager
                     bType,
                     b["text"]?.GetValue<string>(),
                     b["url"]?.GetValue<string>(),
-                    b["id"]?.ToString(),
-                    b["preview"]?.GetValue<string>()));
+                    b["id"]?.ToString() ?? b["episodeId"]?.ToString(),
+                    b["preview"]?.GetValue<string>(),
+                    b["blurred"]?.GetValue<bool>() == true));
             }
         }
 
@@ -786,6 +823,7 @@ public sealed partial class SourceManager
                     transform) { Origin = p["token"] is null ? null : origin });
             }
         }
+        if (pages.Count == 0) throw new SourceError("PARSE", "章节数据无效");
         return pages;
     }
 
@@ -1061,6 +1099,7 @@ public sealed partial class SourceManager
         await InvokeRawAsync(source, fields is null ? "account.logout" : "account.login",
             fields is null ? [] : [fields], ct, expectedScript: hash);
         await WaitForWritesAsync();
+        AccountChanged?.Invoke(source.Key);
         return await AccountStatusAsync(source, hash, ct);
     }
 
@@ -1091,10 +1130,15 @@ public sealed partial class SourceManager
 
     private void UpdateSettingsCache(string key, JsonObject changes)
     {
-        _sourceSettings.AddOrUpdate(key, _ => (JsonObject)changes.DeepClone(), (_, old) =>
+        _sourceSettings.AddOrUpdate(key, _ =>
+        {
+            var initial = new JsonObject();
+            ApplySourceFields(initial, changes);
+            return initial;
+        }, (_, old) =>
         {
             var next = (JsonObject)old.DeepClone();
-            foreach (var (name, value) in changes) next[name] = value?.DeepClone();
+            ApplySourceFields(next, changes);
             return next;
         });
     }
@@ -1328,6 +1372,10 @@ public sealed partial class SourceManager
             ["gameResources"] = HasMethod("gameResources"),
             ["resolveGameResource"] = HasMethod("resolveGameResource"),
             ["comments"] = HasMethod("comments"),
+            ["interaction"] = HasMethod("interaction"),
+            ["favorites"] = HasMethod("favorites"),
+            ["favoriteFolders"] = HasMethod("favoriteFolders"),
+            ["danmaku"] = HasMethod("danmaku"),
             ["subscription"] = script.Contains("subscription:", StringComparison.Ordinal),
         };
 
@@ -1374,6 +1422,15 @@ public sealed partial class SourceManager
         }
     }
 
+    private static void ApplySourceFields(JsonObject target, JsonObject changes)
+    {
+        foreach (var (name, value) in changes)
+        {
+            if (name == "__categoryOverride" && value is null) target.Remove(name);
+            else target[name] = value?.DeepClone();
+        }
+    }
+
     private Task SaveSourceFieldsAsync(string key, JsonObject? changes, JsonObject? store, bool updateCache = false)
     {
         var path = Path.Combine(AppPaths.SourceStateDir, $"{key}.json");
@@ -1384,7 +1441,7 @@ public sealed partial class SourceManager
             saved["settings"] ??= new JsonObject();
             saved["store"] ??= new JsonObject();
             if (changes != null)
-                foreach (var (name, value) in changes) saved["settings"]![name] = value?.DeepClone();
+                ApplySourceFields(saved["settings"]!.AsObject(), changes);
             if (store != null) saved["store"] = store.DeepClone();
             var encrypted = Park.Native.Bindings.ParkFfiMethods.ProtectSiteData(path, Encoding.UTF8.GetBytes(saved.ToJsonString()));
             await AppPaths.WriteFileAtomicAsync(path, encrypted);

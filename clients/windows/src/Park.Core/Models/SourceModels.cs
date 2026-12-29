@@ -84,7 +84,9 @@ public sealed record FilterOptionDef(
     double? Maximum = null,
     bool KeywordDependent = false)
 {
+    public bool Sensitive { get; init; }
     public JsonArray? DefaultSelections { get; init; }
+    public JsonValue? DefaultChoice { get; init; }
 
     public void RestoreSelection(JsonObject filters)
     {
@@ -97,7 +99,9 @@ public sealed record FilterOptionDef(
 public sealed record FeedDefinition(
     string Key,
     string Label,
-    IReadOnlyList<FilterOptionDef> Options);
+    IReadOnlyList<FilterOptionDef> Options,
+    string? DirectoryOption = null,
+    bool DirectoryFirst = false);
 
 public sealed record SourceCapabilities(
     bool Feed = false,
@@ -131,7 +135,7 @@ public sealed record SourceCapabilities(
 
 public sealed record SiteInteraction(string Type, bool? Enabled, double? Rating, bool CanUnset);
 
-public sealed record ImageDecryptSpec(string Type, string Key, string Iv);
+public sealed record ImageDecryptSpec(string Type, string Key, string Iv, int? Bytes = null, string? Padding = null);
 
 public sealed record SourceManifest(
     string Key,
@@ -170,6 +174,15 @@ public sealed record SourceManifest(
         (Capabilities.MetadataOnly || Capabilities.RankingOnly && Capabilities.MetadataDetail) &&
         (Category == category || RawManifest["rankings"] is JsonArray boards &&
             boards.OfType<JsonObject>().Any(board => board["category"]?.ToString() == category));
+
+    /// <summary>The feed to open first. Sites without a latest feed keep their default.</summary>
+    public string? OpeningFeed(bool preferLatest)
+    {
+        if (preferLatest)
+            foreach (var key in (string[])["latest", "recent", "new"])
+                if (Feeds.Any(f => f.Key == key)) return key;
+        return DefaultFeed ?? Feeds.FirstOrDefault()?.Key;
+    }
 
     public static SourceManifest FromJson(JsonObject obj)
     {
@@ -215,9 +228,20 @@ public sealed record SourceManifest(
             var dt = decObj["type"]?.GetValue<string>() ?? string.Empty;
             var dk = decObj["key"]?.GetValue<string>() ?? string.Empty;
             var div = decObj["iv"]?.GetValue<string>() ?? string.Empty;
+            int? dbytes = null;
+            if (string.Equals(dt, "xor", StringComparison.OrdinalIgnoreCase) && decObj.TryGetPropertyValue("bytes", out var bytesNode))
+            {
+                if (bytesNode is JsonValue bytesValue && bytesValue.TryGetValue<int>(out var parsedBytes) && parsedBytes is >= 1 and <= 20971520)
+                    dbytes = parsedBytes;
+                else
+                    throw new JsonException("Invalid imageDecrypt.bytes");
+            }
+            var padding = decObj["padding"]?.GetValue<string>();
+            if (padding is not (null or "pkcs7" or "none")) throw new JsonException("Invalid imageDecrypt.padding");
             if (string.Equals(dt, "base-envelope", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(dt, "aes-cbc-file", StringComparison.OrdinalIgnoreCase)
                 || (!string.IsNullOrEmpty(dt) && !string.IsNullOrEmpty(dk)))
-                decrypt = new ImageDecryptSpec(dt, dk, div);
+                decrypt = new ImageDecryptSpec(dt, dk, div, dbytes, padding);
         }
 
         var feeds = new List<FeedDefinition>();
@@ -225,10 +249,14 @@ public sealed record SourceManifest(
         {
             foreach (var node in feedsArr.OfType<JsonObject>())
             {
+                var directory = node["directory"] as JsonObject;
+                var mode = directory?["mode"]?.ToString();
                 feeds.Add(new FeedDefinition(
                     node["key"]?.GetValue<string>() ?? string.Empty,
                     node["label"]?.GetValue<string>() ?? string.Empty,
-                    ReadFilterOptions(node["options"] as JsonArray)));
+                    ReadFilterOptions(node["options"] as JsonArray),
+                    mode is "page" or "shortcut" ? directory?["option"]?.ToString() : null,
+                    mode == "page"));
             }
         }
 
@@ -328,7 +356,10 @@ public sealed record SourceManifest(
                 ReadStringList(item["dependsOn"]), item["step"]?.GetValue<double>() ?? 1,
                 item["min"]?.GetValue<double>(), item["max"]?.GetValue<double>(),
                 item["keywordDependent"]?.GetValue<bool>() ?? false)
-                { DefaultSelections = item["default"] as JsonArray });
+                {
+                    Sensitive = item["type"]?.ToString() == "password" || item["secret"]?.ToString() == "true",
+                    DefaultSelections = item["default"] as JsonArray, DefaultChoice = item["default"] as JsonValue,
+                });
         }
         return result;
     }
@@ -448,7 +479,7 @@ public sealed record ChapterInfo(string Id, string Title)
 }
 public sealed record PageThumbnail(int? Index, string Url, int X, int Y, int Width, int Height);
 
-public sealed record ArticleBlock(string Type, string? Text = null, string? Url = null, string? VideoId = null, string? Preview = null);
+public sealed record ArticleBlock(string Type, string? Text = null, string? Url = null, string? VideoId = null, string? Preview = null, bool Blurred = false);
 
 public sealed record WorkDetail(
     WorkItem Item,
@@ -471,8 +502,11 @@ public sealed record WorkDetail(
     public IReadOnlyList<WorkItem> Series { get; init; } = [];
     public IReadOnlyList<WorkSection> RelatedSections { get; init; } = [];
 
-    public IReadOnlyList<ChapterInfo> EffectiveChapters =>
-        Chapters ?? [new ChapterInfo(string.IsNullOrEmpty(SingleChapterId) ? "_" : SingleChapterId, Item.Title)];
+    public bool HasChapterConsumption => Item.MediaKind is "comic" or "novel" or "video" or "voice";
+
+    public IReadOnlyList<ChapterInfo> EffectiveChapters => HasChapterConsumption
+        ? Chapters ?? [new ChapterInfo(string.IsNullOrEmpty(SingleChapterId) ? "_" : SingleChapterId, Item.Title)]
+        : [];
 }
 
 public sealed record PageTransform(string Type, int Segments);

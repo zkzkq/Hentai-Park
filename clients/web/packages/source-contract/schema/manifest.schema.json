@@ -228,6 +228,9 @@
           "metadataDetail",
           "metadataMagnets",
           "comments",
+          "favoriteFolders",
+          "favorites",
+          "danmaku",
           "interaction",
           "related",
           "resolveLink",
@@ -674,6 +677,25 @@
         },
         {
           "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {"const": "aes-cbc-file"},
+            "padding": {"enum": ["pkcs7", "none"]}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "key"],
+          "properties": {
+            "type": {"const": "aes-ecb"},
+            "key": {"type": "string", "minLength": 1, "maxLength": 32},
+            "padding": {"enum": ["pkcs7", "none"]}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
           "required": [
             "type",
             "key"
@@ -686,6 +708,11 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 256
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20971520
             }
           },
           "additionalProperties": false
@@ -911,6 +938,15 @@
         "label": {
           "type": "string",
           "maxLength": 256
+        },
+        "directory": {
+          "type": "object",
+          "required": ["option", "mode"],
+          "properties": {
+            "option": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "mode": { "enum": ["page", "shortcut"] }
+          },
+          "additionalProperties": false
         },
         "options": {
           "type": "array",

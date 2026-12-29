@@ -11,6 +11,7 @@ pub(super) fn open(shell: Rc<Shell>, work: Option<Identity>) {
     bar.append(&name);
     let list = column(8);
     let (s, p, out, selection) = (shell.clone(), page.clone(), list.clone(), work.clone());
+    let input = name.clone();
     let create_btn = button(&shell.tr("新建"), move || {
         let (s, p, out, selection, name) = (
             s.clone(),
@@ -40,6 +41,19 @@ pub(super) fn open(shell: Rc<Shell>, work: Option<Identity>) {
                 render(s, p, out, selection);
             },
         );
+    });
+    create_btn.set_sensitive(false);
+    let create = create_btn.downgrade();
+    input.connect_changed(move |field| {
+        if let Some(create) = create.upgrade() {
+            create.set_sensitive(!field.text().trim().is_empty());
+        }
+    });
+    let create = create_btn.downgrade();
+    input.connect_activate(move |_| {
+        if let Some(create) = create.upgrade().filter(|b| b.is_sensitive()) {
+            create.emit_clicked();
+        }
     });
     create_btn.add_css_class("suggested-action");
     bar.append(&create_btn);
@@ -105,7 +119,10 @@ fn render(shell: Rc<Shell>, page: Page, list: gtk::Box, work: Option<Identity>) 
                             move |result| {
                                 b.set_sensitive(true);
                                 match result {
-                                    Ok(()) => s.toast(&s.tr("已保存")),
+                                    Ok(()) => {
+                    if let Some(library) = s.library.borrow().upgrade() {library.reload();}
+                    s.toast(&s.tr("已保存"));
+                },
                                     Err(k) => s.toast(&s.tr(k)),
                                 }
                             },

@@ -1,34 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { DiscoveryTitle } from '../discovery-translation.js';
 import { t } from '../i18n.js';
 
-export function WorkHeading({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
-  const heading = useRef<HTMLHeadingElement>(null);
+export function WorkHeading({ source, title, subtitle, children }: { source: string; title: string; subtitle?: string; children: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const origin = useRef({ x: 0, y: 0 });
   const cancel = () => clearTimeout(hold.current);
   useEffect(() => cancel, [title]);
-
-  useLayoutEffect(() => {
-    const text = heading.current!;
-    const summary = text.closest<HTMLElement>('.work-heading')!;
-    const column = summary.parentElement!;
-    const cover = column.parentElement!.querySelector<HTMLElement>('.detail-cover')!;
-    const measure = () => {
-      const image = cover.getBoundingClientRect();
-      const info = summary.getBoundingClientRect();
-      const paired = image.width > 0 && (image.right <= info.left || info.right <= image.left);
-      const block = getComputedStyle(column).display === 'contents' ? summary : column;
-      const other = block.getBoundingClientRect().height - text.getBoundingClientRect().height;
-      const line = parseFloat(getComputedStyle(text).lineHeight);
-      const count = paired && line ? Math.floor((image.height - other) / line) : 3;
-      text.style.webkitLineClamp = String(Math.max(1, Math.min(count, 6)));
-    };
-    const observer = new ResizeObserver(measure);
-    for (const element of [cover, column, summary, text]) observer.observe(element);
-    measure();
-    return () => observer.disconnect();
-  }, [title, subtitle]);
 
   const full = subtitle && subtitle !== title ? title + '\n' + subtitle : title;
   return (
@@ -47,7 +26,7 @@ export function WorkHeading({ title, subtitle, children }: { title: string; subt
           if (Math.hypot(event.clientX - origin.current.x, event.clientY - origin.current.y) > 10) cancel();
         }}
         onPointerCancel={cancel} onPointerUp={cancel} onPointerLeave={cancel}>
-        <h1 ref={heading}>{title}</h1>
+        <h1><DiscoveryTitle source={source} text={title} /></h1>
         {subtitle && subtitle !== title && <p className="chapter-state">{subtitle}</p>}
       </div>
       {children}

@@ -13,6 +13,29 @@ use std::{
     sync::Arc,
 };
 
+const FILTER_KEYS: [&str; 5] = [
+    "blockedWorks",
+    "blockedAuthors",
+    "blockedTags",
+    "blockedTagAliases",
+    "blockPresets",
+];
+
+fn build_filter(
+    settings: &Value,
+) -> Result<(Arc<ContentFilter>, Rc<str>), park_ffi::PreferenceError> {
+    let inputs: serde_json::Map<_, _> = FILTER_KEYS
+        .iter()
+        .filter_map(|&k| settings.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
+    let raw = Value::Object(inputs).to_string();
+    let revision = Sha256::new()
+        .chain_update(park_ffi::block_vocabulary())
+        .chain_update(&raw)
+        .finalize();
+    Ok((ContentFilter::new(raw)?, format!("{revision:x}").into()))
+}
+
 fn lock_pin_path() -> std::path::PathBuf {
     glib::user_config_dir()
         .join("hentai-park")
@@ -89,6 +112,7 @@ pub struct App {
     pub data: PathBuf,
     pub cache: PathBuf,
     filter: RefCell<Arc<ContentFilter>>,
+    filter_revision: RefCell<Rc<str>>,
     preferences: RefCell<Value>,
     pub exclusions: Rc<RefCell<Vec<Value>>>,
     pub geometry: Value,
@@ -150,6 +174,9 @@ impl App {
     pub fn filter(&self) -> Arc<ContentFilter> {
         self.filter.borrow().clone()
     }
+    pub fn filter_revision(&self) -> Rc<str> {
+        self.filter_revision.borrow().clone()
+    }
     pub fn set_pref_in_memory(&self, key: &str, value: Value) {
         let mut prefs = self.preferences.borrow_mut();
         if !prefs.is_object() {
@@ -158,18 +185,22 @@ impl App {
         prefs[key] = value;
     }
     pub fn apply_preferences(&self, updates: Vec<(String, Value)>) {
-        let raw = {
+        {
             let mut prefs = self.preferences.borrow_mut();
             if !prefs.is_object() {
                 *prefs = serde_json::json!({});
             }
+            let mut dirty = false;
             for (k, v) in updates {
+                dirty |= FILTER_KEYS.contains(&k.as_str()) && prefs[&k] != v;
                 prefs[k] = v;
             }
-            prefs.to_string()
-        };
-        if let Ok(next) = ContentFilter::new(raw) {
-            *self.filter.borrow_mut() = next;
+            if dirty {
+                if let Ok((next, revision)) = build_filter(&prefs) {
+                    *self.filter.borrow_mut() = next;
+                    *self.filter_revision.borrow_mut() = revision;
+                }
+            }
         }
         self.service
             .set_site_dns_fallback(self.pref_bool("siteDnsFallback"));
@@ -258,6 +289,7 @@ async fn initialize() -> Result<App, &'static str> {
     let tmp = cache.clone();
     gio::spawn_blocking(move || {
         install_device_key()?;
+        std::sync::LazyLock::force(&ACTIVE_PROXY);
         for dir in [root, tmp] {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -322,8 +354,9 @@ async fn initialize() -> Result<App, &'static str> {
     .await
     .map_err(|_| COMPONENTS)?
     .map_err(|_: ()| COMPONENTS)?;
+    park_ffi::configure_site_doh(saved_doh());
     service.set_site_dns_fallback(preferences["siteDnsFallback"] == true);
-    let filter = ContentFilter::new(preferences.to_string()).map_err(|_| DATA)?;
+    let (filter, filter_revision) = build_filter(&preferences).map_err(|_| DATA)?;
     let copy = catalog(&preferences);
     let exclusions = Rc::new(RefCell::new(
         preferences["aggregateExcluded"]
@@ -338,6 +371,7 @@ async fn initialize() -> Result<App, &'static str> {
         data,
         cache,
         filter: RefCell::new(filter),
+        filter_revision: RefCell::new(filter_revision),
         preferences: RefCell::new(preferences),
         exclusions,
         geometry,
@@ -445,6 +479,7 @@ pub fn run() -> glib::ExitCode {
             .default_width(650)
             .default_height(450)
             .build();
+        window.set_titlebar(Some(&gtk::HeaderBar::new()));
         window.set_icon_name(Some("io.github.twobirdsfly.HentaiPark"));
         let spinner = gtk::Spinner::new();
         spinner.set_halign(gtk::Align::Center);
@@ -507,11 +542,73 @@ pub fn run() -> glib::ExitCode {
     result
 }
 
+// Keep the route fixed for the lifetime of WebKit sessions and the native pool.
+pub(crate) static ACTIVE_PROXY: std::sync::LazyLock<Option<String>> =
+    std::sync::LazyLock::new(|| parse_proxy(&saved_proxy()).ok().flatten());
+
+fn proxy_path() -> PathBuf {
+    glib::user_config_dir().join("hentai-park/site-proxy")
+}
+
+pub(crate) fn saved_proxy() -> String {
+    fs::read_to_string(proxy_path()).unwrap_or_default()
+}
+
+pub(crate) fn parse_proxy(raw: &str) -> Result<Option<String>, ()> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let full = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("http://{raw}")
+    };
+    let (_, authority) = full.split_once("://").ok_or(())?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (host, port) = authority.rsplit_once(':').ok_or(())?;
+    if host.is_empty()
+        || host.contains(['/', '\\', '@', '?', '#', '%'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().unwrap_or_default() == 0
+    {
+        return Err(());
+    }
+    let url = url::Url::parse(&full).map_err(|_| ())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(());
+    }
+    Ok(Some(full))
+}
+
+pub(crate) fn save_proxy(value: &str) -> io::Result<()> {
+    save_route(proxy_path(), value)
+}
+
+pub(crate) fn saved_doh() -> String {
+    fs::read_to_string(proxy_path().with_file_name("site-doh")).unwrap_or_default()
+}
+pub(crate) fn save_doh(value: &str) -> io::Result<()> {
+    save_route(proxy_path().with_file_name("site-doh"), value)
+}
+
+fn save_route(path: PathBuf, value: &str) -> io::Result<()> {
+    let folder = path.parent().unwrap();
+    fs::create_dir_all(folder)?;
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(value.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
 struct SystemProxy;
 
 impl park_ffi::SystemProxyResolver for SystemProxy {
     fn resolve(&self, origin: String) -> Option<String> {
         use gtk::gio::prelude::ProxyResolverExt;
+        if let Some(proxy) = ACTIVE_PROXY.as_ref() {
+            return Some(proxy.clone());
+        }
         // Use the same desktop resolver (including bypass rules) as WebKitGTK.
         let routes = gio::ProxyResolver::default()
             .lookup(&origin, None::<&gio::Cancellable>)

@@ -89,6 +89,10 @@ pub enum SourceFailure {
     Dns,
     #[error("limit")]
     Limit,
+    #[error("address_rejected")]
+    AddressRejected,
+    #[error("proxy")]
+    Proxy,
     #[error("access_denied")]
     AccessDenied,
     #[error("not_found")]
@@ -100,6 +104,53 @@ type Result<T> = std::result::Result<T, SourceFailure>;
 pub trait SystemProxyResolver: Send + Sync {
     /// Empty string for DIRECT, HTTP(S) proxy URL for a tunnel, None on failure.
     fn resolve(&self, origin: String) -> Option<String>;
+}
+
+#[uniffi::export]
+pub fn valid_site_doh(endpoint: String) -> bool {
+    park_net::valid_doh(&endpoint)
+}
+
+#[uniffi::export]
+pub fn configure_site_doh(endpoint: String) -> bool {
+    park_net::configure_doh(&endpoint)
+}
+
+/// Windows' managed HTTP handler uses the same resolver and public address policy.
+#[uniffi::export]
+pub fn resolve_site_doh(
+    host: String,
+    proxy: Box<dyn crate::SystemProxyResolver>,
+    system_roots: Vec<Vec<u8>>,
+) -> Vec<String> {
+    let Some(endpoint) = park_net::current_doh() else {
+        return vec![];
+    };
+    let Ok(transport) = Transport::with_system_trust(
+        Some(Arc::new(move |origin| proxy.resolve(origin))),
+        system_roots,
+    ) else {
+        return vec![];
+    };
+    let Ok(runtime) = playback_runtime() else {
+        return vec![];
+    };
+    runtime
+        .block_on(transport.resolve_doh(&endpoint, &host))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|addr| addr.ip().to_string())
+        .collect()
+}
+
+#[uniffi::export]
+pub fn set_source_app_foreground(visible: bool) {
+    park_runtime::set_app_foreground(visible);
+}
+
+#[uniffi::export]
+pub fn source_hidden_millis() -> u64 {
+    park_runtime::hidden_time().as_millis() as u64
 }
 
 #[uniffi::export(callback_interface)]
@@ -128,6 +179,8 @@ impl park_runtime::BrowserTransport for BrowserTransportBridge {
             .to_string();
         let mut request = request;
         request["requestId"] = serde_json::Value::String(id.clone());
+        request["foregroundBudget"] = call.uses_foreground_time().into();
+        request["remainingMs"] = (call.remaining().as_millis() as u64).into();
         let browser = self.0.clone();
         let source_owned = source.to_owned();
         let payload = request.to_string();
@@ -196,6 +249,8 @@ impl From<park_runtime::Error> for SourceFailure {
             park_runtime::Error::Timeout => Self::Timeout,
             park_runtime::Error::Network => Self::Network,
             park_runtime::Error::Dns => Self::Dns,
+            park_runtime::Error::AddressRejected => Self::AddressRejected,
+            park_runtime::Error::Proxy => Self::Proxy,
             park_runtime::Error::Limit => Self::Limit,
             park_runtime::Error::Config => Self::Configuration,
             park_runtime::Error::Incompatible => Self::Unsupported,
@@ -206,9 +261,11 @@ impl From<park_runtime::Error> for SourceFailure {
 }
 #[derive(Object)]
 pub struct SourceService {
+    persistent_cache: std::sync::OnceLock<PathBuf>,
     catalog: Arc<SourceCatalog>,
     routes: Arc<RouteHost>,
     translations: std::sync::Mutex<translation::TranslationState>,
+    covers: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<SourceImages>>>,
 }
 
 #[uniffi::export(callback_interface)]
@@ -218,6 +275,12 @@ pub trait TavernOutput: Send + Sync {
 
 #[uniffi::export]
 impl SourceService {
+    /// Configure managed images and discovery metadata before the first read.
+    /// Temporary downloads, image leases and playback stay in the OS cache.
+    pub fn set_persistent_cache_directory(&self, directory: String) {
+        let _ = self.persistent_cache.set(directory.into());
+    }
+
     pub fn set_app_version(&self, version: String) -> Result<()> {
         self.catalog
             .set_compatibility(&version, plugins::api())
@@ -593,9 +656,11 @@ fn open_source_service(
         None => SourceCatalog::new(&root, polyfills, sessions, routes.transport.clone()),
     };
     Ok(Arc::new(SourceService {
+        persistent_cache: Default::default(),
         catalog: Arc::new(catalog),
         routes,
         translations: Default::default(),
+        covers: Default::default(),
     }))
 }
 
@@ -646,7 +711,7 @@ impl SourceService {
         chapter: String,
         request: Arc<Request>,
     ) -> Result<Arc<VideoLines>> {
-        let budget = Invocation::child(Duration::from_secs(45), &request.cancelled);
+        let budget = request.invocation(45);
         let args = [work.as_str().into(), chapter.as_str().into()];
         let trace = Arc::new(park_net::ReadScope::observe_single_get());
         let (manifest, result, digest) = self.catalog.invoke_identified(

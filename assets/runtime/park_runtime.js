@@ -16,6 +16,7 @@
   'use strict';
 
   const API_VERSION = 2;
+  const encodeResult = JSON.stringify;
 
   class ParkError extends Error {
     constructor(code, message, extra) {
@@ -125,7 +126,7 @@
     if (typeof d.host === 'string' && d.host.length <= 253 && /^[a-z0-9.-]+$/i.test(d.host)) safe.host = d.host;
     if (['native', 'browser'].includes(d.transport)) safe.transport = d.transport;
     if (['TLS_CERTIFICATE', 'TLS_HANDSHAKE', 'TLS_HANDSHAKE_TERMINATED', 'DNS', 'CONNECTION', 'CONNECT_TIMEOUT',
-      'RECEIVE_TIMEOUT', 'SEND_TIMEOUT', 'RESPONSE_STREAM', 'NETWORK', 'FIREWALL_BLOCKED'].includes(d.reason)) safe.reason = d.reason;
+      'RECEIVE_TIMEOUT', 'SEND_TIMEOUT', 'RESPONSE_STREAM', 'NETWORK', 'PRIVATE_ADDRESS', 'PROXY', 'FIREWALL_BLOCKED'].includes(d.reason)) safe.reason = d.reason;
     return safe;
   }
 
@@ -842,6 +843,7 @@
         metadataDetail: typeof def.metadataDetail === 'function',
         metadataMagnets: typeof def.metadataMagnets === 'function',
         comments: typeof def.comments === 'function',
+        danmaku: typeof def.danmaku === 'function',
         resolveContentLink: typeof def.resolveContentLink === 'function',
         searchLink: typeof def.searchLink === 'function',
         liveChat: typeof def.liveChat === 'function' && typeof def.liveChatEvent === 'function',
@@ -1082,6 +1084,29 @@
     };
   }
 
+  // Keep one message per lane for its whole six-second trip. The lane depends
+  // only on media time, so a seek produces the same frame on every client.
+  function timelineMessages(value) {
+    const rows = value?.items;
+    if (!Array.isArray(rows) || rows.length > 10000) throw new ParkError(ErrorCode.PARSE, '原站互动数据无效');
+    const seen = new Set(), items = [], free = [0, 0, 0, 0];
+    const sorted = rows.filter(row => row && typeof row.id === 'string' && row.id.length <= 256 &&
+      row.id.trim() && Number.isFinite(row.time) && row.time >= 0 && row.time <= 604800 &&
+      typeof row.text === 'string' && row.text.trim() && row.text.length <= 256)
+      .sort((a,b) => a.time - b.time);
+    for (const row of sorted) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const lane = free.findIndex(next => next <= row.time);
+      if (lane < 0) continue;
+      free[lane] = row.time + 6;
+      const text = row.text.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
+      if (text) items.push({id: row.id, time: row.time, text, lane,
+        ...(Number.isSafeInteger(row.likes) && row.likes >= 0 ? {likes: row.likes} : {})});
+    }
+    return {items};
+  }
+
   const Park = {
     API_VERSION,
     ErrorCode,
@@ -1239,6 +1264,13 @@
      * Resolves to {ok: true, value} or {ok: false, error: {code, message}} so errors survive the bridge.
      */
     async invoke(key, path, args, invocation) {
+      const result = await Park.__invokeEncoded(key, path, args, invocation);
+      return result.ok ? { ok: true, value: JSON.parse(result.json) } : result;
+    },
+
+    // Internal bridges can move a detached JSON snapshot to the host without
+    // materializing a second object graph inside the plugin runtime.
+    async __invokeEncoded(key, path, args, invocation) {
       if (invocation === null) invocation = undefined;
       const entry = sources[key];
       if (!entry) return { ok: false, error: { code: ErrorCode.CONFIG, message: '站点未加载' } };
@@ -1414,14 +1446,28 @@
             property === 'cookies' ? cookies : Reflect.get(def, property, receiver),
           set: (def, property, value) => Reflect.set(def, property, value),
         });
-        const value = await target.apply(receiver, args || []);
+        // Recheck the current account before undoing an interaction. Older sources
+        // that omit canUnset retain their existing toggle semantics.
+        if (path === 'interaction' && args?.[1]?.value === false &&
+            ['like', 'favorite'].includes(args[1].type)) {
+          const current = await target.call(receiver, args[0], {});
+          const row = Array.isArray(current) && current.find(item => item?.type === args[1].type);
+          if (!row || row.canUnset === false) throw new ParkError(ErrorCode.UNSUPPORTED, '本站未提供原站互动');
+          if (row.value === false) return {ok: true, json: encodeResult(current)};
+        }
+        let value = await target.apply(receiver, args || []);
+        if (path === 'danmaku') value = timelineMessages(value);
         if (path === 'metadataDetail' && value && typeof value.description === 'string') {
           const description = html.unescape(value.description);
           if (/<(?:br|p|div|section|article|ul|li|script|style)\b/i.test(description)) {
             value.description = html.paragraphs(html.parse('<html><body>' + description + '</body></html>').body).join('\n');
           }
         }
-        return { ok: true, value: value === undefined ? null : JSON.parse(JSON.stringify(value)) };
+        const json = encodeResult(value === undefined ? null : value);
+        // A function or symbol at the root isn't JSON. Keep the existing
+        // parse error and route it through the same error normalization.
+        if (json === undefined) JSON.parse(json);
+        return { ok: true, json };
       } catch (err) {
         const code = (err && err.code) || ErrorCode.PARSE;
         const message = (err && err.message) || String(err);

@@ -21,6 +21,10 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.toArgb
 
 /** 视频菜单配色：底部弹层随应用主题，横屏全屏的右侧抽屉固定为暗色。 */
 internal class VideoMenuColors(
@@ -33,6 +37,23 @@ internal class VideoMenuColors(
     val selection: Int,
     val onSelection: Int,
 )
+
+@Composable
+internal fun rememberVideoMenuColors(): VideoMenuColors {
+    val scheme = MaterialTheme.colorScheme
+    return remember(scheme) {
+        VideoMenuColors(
+            surface = scheme.surfaceContainerHigh.toArgb(),
+            textPrimary = scheme.onSurface.toArgb(),
+            textSecondary = scheme.onSurfaceVariant.toArgb(),
+            textHint = scheme.onSurfaceVariant.copy(alpha = 0.6f).toArgb(),
+            divider = scheme.outlineVariant.toArgb(),
+            accent = scheme.primary.toArgb(),
+            selection = scheme.secondaryContainer.toArgb(),
+            onSelection = scheme.onSecondaryContainer.toArgb(),
+        )
+    }
+}
 
 /**
  * 视频「更多」菜单：内联与竖屏全屏为底部弹层，横屏全屏为右侧抽屉。
@@ -196,7 +217,7 @@ internal class VideoMenu(
             rows.add(linkRow(pal, R.drawable.video_episodes, label, null) { done(); open() })
         }
         if (actions.danmakuOn != null && actions.onDanmakuToggle != null) {
-            rows.add(toggleRow(pal, R.drawable.video_captions, tr("直播弹幕"), true, actions.danmakuOn, "", actions.onDanmakuToggle))
+            rows.add(toggleRow(pal, R.drawable.video_captions, tr("弹幕"), true, actions.danmakuOn, "", actions.onDanmakuToggle))
         }
         actions.onDanmakuArea?.let { cb ->
             rows.add(linkRow(pal, R.drawable.tune, tr("弹幕显示区域"), actions.danmakuArea) { done(); cb() })

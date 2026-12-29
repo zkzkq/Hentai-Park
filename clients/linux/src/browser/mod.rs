@@ -1,4 +1,6 @@
 mod game;
+mod playback;
+pub use playback::play_web;
 mod site;
 pub use game::open_game;
 pub use site::open_site;
@@ -41,6 +43,7 @@ struct Config {
     cache: PathBuf,
     private: bool,
     jobs: Mutex<Jobs>,
+    steps: Mutex<HashMap<u64, (Instant, &'static str)>>,
 }
 
 #[derive(Clone)]
@@ -57,7 +60,32 @@ thread_local! {
     static PROFILES: RefCell<Profiles> = RefCell::default();
 }
 
+struct VerificationStep(Host, u64);
+
+impl VerificationStep {
+    fn set(&self, stage: &'static str) {
+        if let Ok(mut steps) = self.0.0.steps.lock() {
+            steps.entry(self.1).or_insert_with(|| (Instant::now(), stage)).1 = stage;
+        }
+    }
+}
+
+impl Drop for VerificationStep {
+    fn drop(&mut self) {
+        if let Ok(mut steps) = self.0.0.steps.lock() {
+            steps.remove(&self.1);
+        }
+    }
+}
+
 impl Host {
+    pub fn progress(&self) -> Option<&'static str> {
+        self.0.steps.lock().ok()?.values()
+            .filter(|(start, _)| start.elapsed() >= Duration::from_millis(2500))
+            .min_by_key(|(start, _)| *start)
+            .map(|(_, stage)| *stage)
+    }
+
     pub fn new(data: PathBuf, cache: PathBuf, private: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(Arc::new(Config {
@@ -66,6 +94,7 @@ impl Host {
             cache,
             private,
             jobs: Mutex::default(),
+            steps: Mutex::default(),
         }))
     }
 
@@ -109,6 +138,13 @@ impl Host {
     }
 
     fn view(&self, session: &NetworkSession, user_agent: Option<&str>) -> WebView {
+        if let Some(proxy) = crate::app::ACTIVE_PROXY.as_deref() {
+            let settings = webkit6::NetworkProxySettings::new(
+                Some(proxy),
+                &["localhost", "127.0.0.1", "::1"],
+            );
+            session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&settings));
+        }
         let view = WebView::builder().network_session(session).build();
         if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_user_agent(user_agent);
@@ -227,6 +263,9 @@ impl Host {
             && input["redirect"].as_str() != Some("error")
             && input["allowChallenge"] != false
         {
+            static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
+            let step = VerificationStep(self.clone(), NEXT_STEP.fetch_add(1, Ordering::Relaxed));
+            step.set("正在自动处理人机验证");
             // Execute the normal challenge page in this isolated WebKit profile,
             // then return to the empty document and replay the original GET once.
             // The challenge host is allowed only for subresources and remains
@@ -288,6 +327,7 @@ impl Host {
                 }
                 glib::timeout_future(Duration::from_millis(250)).await;
             }
+            step.set("正在重新请求内容");
             recovering.set(false);
             if !wait_for_load(&view, || {
                 view.load_html("<!doctype html><title></title>", Some(&bootstrap))

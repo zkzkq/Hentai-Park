@@ -422,6 +422,7 @@ export function validateManifest(input: unknown): asserts input is PluginManifes
   if (input.name !== undefined) string(input.name, 'name', 256);
   if (input.description !== undefined) string(input.description, 'description', 4096);
   if (input.searchHint !== undefined) string(input.searchHint, 'searchHint', 1024);
+  if (input.language !== undefined) string(input.language, 'language', 16);
   if (input.color !== undefined) validateColor(input.color, 'color');
   if (input.settings !== undefined) validateSettingList(input.settings, 'settings');
   if (input.i18n !== undefined) validateI18n(input.i18n);
@@ -444,10 +445,27 @@ export function validateManifest(input: unknown): asserts input is PluginManifes
       if (![16, 24, 32].includes(keyBytes) || new TextEncoder().encode(input.imageDecrypt.iv).byteLength !== 16) {
         fail('imageDecrypt key/iv must be AES-CBC lengths');
       }
+    } else if (decryptType === 'aes-cbc-file') {
+      if (input.imageDecrypt.padding !== undefined && input.imageDecrypt.padding !== 'pkcs7' && input.imageDecrypt.padding !== 'none') {
+        fail('imageDecrypt.padding is invalid');
+      }
+    } else if (decryptType === 'aes-ecb') {
+      if (input.imageDecrypt.padding !== undefined && input.imageDecrypt.padding !== 'pkcs7' && input.imageDecrypt.padding !== 'none') {
+        fail('imageDecrypt.padding is invalid');
+      }
+      string(input.imageDecrypt.key, 'imageDecrypt.key', 32);
+      const keyBytes = new TextEncoder().encode(input.imageDecrypt.key).byteLength;
+      if (![16, 24, 32].includes(keyBytes)) fail('imageDecrypt.key must be an AES key');
     } else if (decryptType === 'xor') {
       string(input.imageDecrypt.key, 'imageDecrypt.key', 256);
       const keyBytes = new TextEncoder().encode(input.imageDecrypt.key).byteLength;
       if (keyBytes < 1 || keyBytes > 256) fail('imageDecrypt.key must be 1..=256 UTF-8 bytes');
+      if (input.imageDecrypt.bytes !== undefined) {
+        const bytes = input.imageDecrypt.bytes;
+        if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 20 * 1024 * 1024) {
+          fail('imageDecrypt.bytes must be a positive integer up to 20971520');
+        }
+      }
     } else if (decryptType !== 'base-envelope') {
       fail('imageDecrypt.type is invalid');
     }
@@ -522,6 +540,15 @@ export function validateManifest(input: unknown): asserts input is PluginManifes
       if (feedKeys.has(feed.key)) fail('feeds has duplicate keys');
       feedKeys.add(feed.key);
       if (feed.options !== undefined) validateSettingList(feed.options, `feeds[${index}].options`);
+      if (feed.directory !== undefined) {
+        const directory = feed.directory;
+        const label = `feeds[${index}].directory`;
+        object(directory, label, 2);
+        string(directory.option, label + '.option', 128);
+        if (directory.mode !== 'page' && directory.mode !== 'shortcut') fail(label + '.mode is invalid');
+        const option = Array.isArray(feed.options) && feed.options.find(item => item.key === directory.option);
+        if (!option || !['select', 'multi'].includes(option.type)) fail(label + '.option must reference a choice');
+      }
       if (feed.commonFilters !== undefined) validateFilters(feed.commonFilters, `feeds[${index}].commonFilters`);
     }
   }

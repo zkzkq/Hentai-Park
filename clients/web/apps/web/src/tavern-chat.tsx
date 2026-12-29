@@ -1,11 +1,12 @@
 import { uuid } from './uuid.js';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { confirmAction, showToast } from '@hentai-park/design-system';
-import { api, request } from './api.js';
+import { api, request, ApiError } from './api.js';
 import { t, useLanguage } from './i18n.js';
-import { useConversationInput } from './conversation-input.js';
+import { TavernMessages } from './tavern-messages.js';
+import { TavernComposer, type ComposerHandle } from './tavern-composer.js';
 // 读取实例的无痕状态，切换模式时销毁临时会话。
-import { useSharedState } from './native.js';
+import { useBackDismissable, useSharedState } from './native.js';
 import { TavernConnectionEditor, type TavernConnection } from './tavern-connections.js';
 import { TavernLoreTranslations } from './worldbook-controls.js';
 
@@ -57,7 +58,14 @@ const textAreaStyle = {
   borderRadius: 12,
 };
 const defaults: Settings = { userName: 'User', persona: '', worldbookIds: [], contextTokens: 32768, maxTokens: 1024, temperature: 0.8 };
+const comparableSettings = (value: Partial<Settings> = {}) => ({
+  ...defaults, memory: '', notes: '', tags: '', speakerId: '', title: '', parentId: '', castIds: [], ...value,
+});
 const API_BASE = (((import.meta as ImportMeta & { env?: Record<string, string> }).env?.VITE_API_BASE_URL) ?? '').replace(/\/$/, '');
+const stableStringify = (value: unknown): string => JSON.stringify(value, (_key, item) => {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+  return Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)));
+});
 
 /** Safe lightweight Markdown/RP formatter (no dangerouslySetInnerHTML, zero XSS risk). */
 function renderSafeRpMessage(raw: string): ReactNode {
@@ -170,6 +178,10 @@ async function generate(path: string, body: unknown, signal: AbortSignal, onDelt
   }
 }
 
+const MessageText = memo(function MessageText({text}: {text: string}) {
+  return <div style={{ marginTop: 6 }}>{renderSafeRpMessage(text)}</div>;
+});
+
 type ChatProps = {
   assetId: string;
   initialGreeting: string;
@@ -201,11 +213,11 @@ function ChatSession({
   const [inspection,setInspection]=useState<Result['inspection']>();
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [pendingSave, setPendingSave] = useState<{ submitted?: string }>();
   const [connection, setConnection] = useState<TavernConnection>();
   const [useTranslated, setUseTranslated] = useState(false);
   const [settings, setSettings] = useState<Settings>({...defaults, ...conversation.settings});
-  const input = useConversationInput(assetId, conversation.conversationId);
-  const draft = input.value;
+  const composer = useRef<ComposerHandle>(null);
   const [history, setHistory] = useState<Conversation[]>([]);
   const [characters,setCharacters]=useState<Array<{assetId:string;name:string}>>([]);
   const [sessionQuery,setSessionQuery]=useState('');
@@ -261,10 +273,11 @@ function ChatSession({
   }, [path]);
 
   const save = async (messages = rows, submitted?: string) => {
+    const owner = composer.current;
     if (!active.current) return;
     if (privateSession) {
       // 临时会话只清空已发送的输入，沿用输入框本身的无痕隔离。
-      input.afterSave(undefined, submitted);
+      owner?.afterSave(undefined, submitted);
       return;
     }
     const value = await request<Conversation>(path + '/conversations', {
@@ -272,10 +285,27 @@ function ChatSession({
       body: JSON.stringify({ ...conversation, messages, settings }),
     });
     if (active.current) {
-      input.afterSave(value.conversationId, submitted);
+      setPendingSave(undefined);
+      owner?.afterSave(value.conversationId, submitted);
       setConversation(value);
-      await refresh();
+      // The write has committed. A failed history refresh must not replay the POST.
+      await refresh().catch(() => { if (active.current) showToast(t('加载失败'), 'warning'); });
       return value;
+    }
+  };
+
+  const saveCurrent = async () => {
+    if (busy || privateSession) return;
+    setBusy(true);
+    try {
+      if (await save(rows, pendingSave?.submitted)) setNote(t('会话已保存。'));
+    } catch (error) {
+      if (active.current) {
+        setPendingSave(pendingSave ?? {});
+        setNote(t('保存失败：') + String((error as Error).message));
+      }
+    } finally {
+      if (active.current) setBusy(false);
     }
   };
 
@@ -284,7 +314,10 @@ function ChatSession({
     setBusy(true);
     setNote('');
     try {
-      const saved = await save();
+      const saved = await save(rows, pendingSave?.submitted).catch((error) => {
+        if (active.current) setPendingSave(pendingSave ?? {});
+        throw error;
+      });
       if (!active.current || !saved?.conversationId) return;
       const data = await request(path + '/conversations/' + encodeURIComponent(saved.conversationId) + '/export', {
         method: 'POST',
@@ -307,8 +340,8 @@ function ChatSession({
     }
   };
 
-  const start = async (continuation = false, regenerate = false) => {
-    if (!continuation && !regenerate && !draft.trim()) return;
+  const start = async (draft: string, continuation = false, regenerate = false) => {
+    if (busy || pendingSave || (!continuation && !regenerate && !draft.trim())) return;
     if (regenerate && (rows.at(-1)?.alternatives?.length??0)>=maxReplyVariants) return;
     const lastName=rows.at(-1)?.name;
     const replyId=(continuation||regenerate)&&lastName?characters.find(row=>row.name===lastName)?.assetId??'':settings.speakerId;
@@ -325,7 +358,7 @@ function ChatSession({
     let generated = false;
     const updated = (text: string) =>
       continuation && next.at(-1)?.role === 'assistant'
-        ? [...next.slice(0, -1), { ...next.at(-1)!, content: next.at(-1)!.content + text }]
+        ? [...next.slice(0, -1), { ...next.at(-1)!, content: next.at(-1)!.content + text, status: 'complete' }]
         : [...next, { role: 'assistant', name:replyName, content: text, status: 'complete' }];
     try {
       const result = await generate(
@@ -372,10 +405,20 @@ function ChatSession({
     } catch (error) {
       if (active.current) {
         if (generated) {
+          setPendingSave({submitted: !continuation && !regenerate ? sent : undefined});
           setNote(t('保存失败：') + String((error as Error).message));
         } else {
           if (!partial) {
             setRows(original);
+          } else if (regenerate) {
+            // Keep the selected answer and all its variants. The failed draft is optional.
+            const prior = original.at(-1)!;
+            const draftReply: ReplyVariant = { role: 'assistant', name: replyName, content: partial, status: 'incomplete' };
+            setRows([...original.slice(0, -1), { ...prior, alternatives: [...(prior.alternatives ?? []), draftReply] }]);
+          } else {
+            const interrupted = updated(partial);
+            interrupted[interrupted.length - 1] = { ...interrupted.at(-1)!, status: 'incomplete' };
+            setRows(interrupted);
           }
           setNote(
             controller.signal.aborted
@@ -395,26 +438,50 @@ function ChatSession({
 
   const [editing, setEditing] = useState<number>();
   const [editText, setEditText] = useState('');
+  const [conflict, setConflict] = useState(false);
+  const [latest, setLatest] = useState<Conversation>();
+  const newDefaults = useRef(defaults);
+  const checkLatest = async () => {
+    if (busy || !conversation.conversationId || privateSession) return;
+    setBusy(true);
+    try {
+      const result = await request<{items: Conversation[]}>(path + '/conversations');
+      if (!active.current) return;
+      setHistory(result.items);
+      setLatest(result.items.find(item => item.conversationId === conversation.conversationId) ?? {});
+    } catch (error) {
+      setNote(String((error as Error).message));
+    } finally {
+      if (active.current) setBusy(false);
+    }
+  };
 
-  const hasUnsaved = () => input.failed ||
+  const hasUnsaved = () => !!pendingSave || composer.current?.flush() === false ||
     (editing !== undefined && editText !== rows[editing]?.content) ||
-    JSON.stringify(rows) !==
-      JSON.stringify(conversation.messages ?? (initialGreeting ? [{ role: 'assistant', content: initialGreeting }] : [])) ||
-    JSON.stringify(settings) !== JSON.stringify(conversation.settings ?? defaults);
+    stableStringify(rows) !==
+      stableStringify(conversation.messages ?? (initialGreeting ? [{ role: 'assistant', content: initialGreeting }] : [])) ||
+    stableStringify(comparableSettings(settings)) !==
+      stableStringify(comparableSettings(conversation.conversationId ? conversation.settings : newDefaults.current));
 
   const confirmSwitch = async () => !hasUnsaved() || (await confirmAction(t('切换会话将丢弃未保存的内容，继续？')));
 
-  const updateMessages = async (next: Message[]) => {
+  const updateMessages = async (next: Message[]): Promise<boolean> => {
     if (privateSession) {
       setRows(next);
-      return;
+      return true;
     }
     setBusy(true);
     try {
-      if (await save(next)) setRows(next);
+      if (!(await save(next))) return false;
+      setRows(next);
+      setConflict(false);
+      setLatest(undefined);
       setNote(t('会话已保存。'));
+      return true;
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && editing !== undefined) setConflict(true);
       setNote(t('保存失败：') + String((error as Error).message));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -431,10 +498,11 @@ function ChatSession({
   };
 
   const branch = async (index: number) => {
-    if (privateSession || !(await confirmSwitch()) || !active.current) return;
+    if (privateSession || pendingSave || !(await confirmSwitch()) || !active.current) return;
     setBusy(true);
     try {
       const next = rows.slice(0, index + 1);
+      followTail.current = true;
       const value = await request<Conversation>(path + '/conversations', {
         method: 'POST',
         body: JSON.stringify({ messages: next, settings:{...settings,parentId:conversation.conversationId} }),
@@ -456,14 +524,17 @@ function ChatSession({
   };
 
   const resetToNewConversation = () => {
+    followTail.current = true;
     setEditing(undefined);
     setEditText('');
     setSuggestedMemory('');
     setInspection(undefined);
+    setPendingSave(undefined);
     setConversation({});
-    setSettings(connection ? {
+    newDefaults.current = connection ? {
       ...defaults, temperature: connection.temperature, maxTokens: connection.maxTokens, contextTokens: connection.contextTokens,
-    } : defaults);
+    } : defaults;
+    setSettings(newDefaults.current);
     setRows(options[greeting] ? [{ role: 'assistant', content: options[greeting]! }] : []);
     setNote('');
   };
@@ -479,7 +550,7 @@ function ChatSession({
     setBusy(true);
     try {
       await api.tavernDeleteConversation(assetId, conversation.conversationId);
-      input.change('');
+      composer.current?.discard();
       resetToNewConversation();
       await refresh();
       showToast(t('会话已删除'), 'success');
@@ -498,41 +569,84 @@ function ChatSession({
     return () => window.removeEventListener('beforeunload', handler);
   });
 
+  // Keep the conversation mounted on SPA navigation, including repeated browser backs.
+  const warnPending = () => showToast(t('进度尚未保存'), 'warning');
+  useBackDismissable(!!pendingSave, warnPending, true);
+  useEffect(() => {
+    if (!pendingSave) return;
+    const block = (event: Event) => {
+      event.preventDefault();
+      warnPending();
+    };
+    window.addEventListener('hp:before-navigate', block);
+    return () => window.removeEventListener('hp:before-navigate', block);
+  }, [pendingSave]);
+
+  const container = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const element = container.current;
+    const visual = window.visualViewport;
+    if (!element) return;
+    const compact = matchMedia('(max-width: 839px)');
+    const update = () => {
+      if (!compact.matches || !visual) {
+        element.style.removeProperty('--chat-height');
+        return;
+      }
+      element.style.setProperty('--chat-height', visual.height + 'px');
+      const input = element.querySelector<HTMLElement>('.tavern-composer textarea:focus');
+      if (input) {
+        const bottom = input.getBoundingClientRect().bottom - (visual.offsetTop + visual.height);
+        if (bottom > -8) window.scrollBy({top: bottom + 8, behavior: 'instant'});
+      }
+    };
+    update();
+    if (compact.matches) element.scrollIntoView({block: 'start', behavior: 'instant'});
+    compact.addEventListener('change', update);
+    visual?.addEventListener('resize', update);
+    return () => {
+      compact.removeEventListener('change', update);
+      visual?.removeEventListener('resize', update);
+    };
+  }, []);
+
+  const focusConnection = useRef(false);
   const connectionPanel = useRef<HTMLDetailsElement>(null);
-  const messages = useRef<HTMLOListElement>(null);
   const followTail = useRef(true);
   const [toolsOpen, setToolsOpen] = useState(false);
-  useEffect(() => {
-    if (followTail.current && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
-  }, [rows]);
+  useLayoutEffect(() => {
+    const details = connectionPanel.current;
+    if (!toolsOpen || !details || !focusConnection.current) return;
+    focusConnection.current = false;
+    details.open = true;
+    const tools = details.closest<HTMLElement>('.tavern-tools');
+    details.querySelector('summary')?.focus({preventScroll: true});
+    if (tools) tools.scrollTop += details.getBoundingClientRect().top - tools.getBoundingClientRect().top - 12;
+  }, [toolsOpen]);
 
   return (
-    <section className="section-block tavern-conversation">
+    <section ref={container} className="section-block tavern-conversation">
       <header className="tavern-chat-header">
         <div>
           <h3>{name || t('会话')}</h3>
-          <span role="status">{busy ? t('正在生成') : connection?.usable ? t('可以开始对话') : t('尚未配置服务')}</span>
+          <span role="status">{pendingSave ? t('进度尚未保存') : busy ? t('正在生成') : connection?.usable ? t('可以开始对话') : t('尚未配置服务')}</span>
+        </div>
+        {pendingSave && <button className="chip" disabled={busy} onClick={() => void saveCurrent()}>{t('重试保存')}</button>}
+        <button className="chip" aria-expanded={toolsOpen} onClick={() => setToolsOpen((value) => !value)}>
+          {t(toolsOpen ? '关闭会话设置' : '会话设置')}
+        </button>
+        <div className="tavern-disclosure">
           <p>{t('生成时，消息、对话历史、角色、人设、记忆和匹配的世界书内容可能发送给 {host}。', {
             host: connection ? new URL(connection.endpoint).host : t('你配置的 AI 服务'),
           })}</p>
           {privateSession && <p>{t('无痕模式下此会话不会保存。')}</p>}
         </div>
-        <button className="chip" aria-expanded={toolsOpen} onClick={() => setToolsOpen((value) => !value)}>
-          {t(toolsOpen ? '关闭会话设置' : '会话设置')}
-        </button>
       </header>
 
-      <ol
-        ref={messages}
-        className="tavern-messages"
-        aria-live="polite"
-        onScroll={() => {
-          const node = messages.current;
-          if (node) followTail.current = node.scrollHeight - node.clientHeight - node.scrollTop < 64;
-        }}
-      >
-        {rows.map((message, index) => (
-          <li key={index} data-role={message.role}>
+      <TavernMessages key={conversation.conversationId} rows={rows} followTail={followTail} editing={editing !== undefined}>
+        {(message, index) => (
+          <li key={index} data-role={message.role} data-message-index={index}
+            aria-setsize={rows.length} aria-posinset={index + 1}>
             <div className="tavern-identity">
               {message.role === 'assistant' && avatar ? (
                 <img src={avatar} alt="" />
@@ -548,15 +662,21 @@ function ChatSession({
               <form
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (editText.trim()) {
-                    setEditing(undefined);
-                    void updateMessages(rows.map((row, i) => (i === index ? { ...row, content: editText } : row)));
+                  if (!busy && editText.trim()) {
+                    void (async () => {
+                      const ok = await updateMessages(rows.map((row, i) => (i === index ? { ...row, content: editText } : row)));
+                      if (ok && active.current) {
+                        setEditing(undefined);
+                        setEditText('');
+                      }
+                    })();
                   }
                 }}
               >
                 <textarea
                   style={textAreaStyle}
                   value={editText}
+                  readOnly={busy}
                   onChange={(event) => setEditText(event.target.value)}
                   aria-label={t('编辑消息')}
                   maxLength={100000}
@@ -565,40 +685,54 @@ function ChatSession({
                   <button type="submit" disabled={busy || !editText.trim()}>
                     {t('保存')}
                   </button>
-                  <button type="button" onClick={() => setEditing(undefined)}>
+                  <button type="button" disabled={busy} onClick={() => { setEditing(undefined); setEditText(''); }}>
                     {t('取消')}
                   </button>
+                  <button type="button" onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(editText);
+                      showToast(t('已复制文字'), 'success');
+                    } catch { showToast(t('复制失败，请重试'), 'danger'); }
+                  }}>{t('复制')}</button>
+                  {conflict && <button type="button" disabled={busy} onClick={() => void checkLatest()}>{t('查看新版')}</button>}
                 </div>
+                {conflict && latest && <div role="status">
+                  <strong>{t('服务端版本')}</strong>
+                  <p style={{whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'}}>{latest.messages?.[index]?.content ?? t('暂无内容')}</p>
+                </div>}
               </form>
             ) : (
               <>
-                <div style={{ marginTop: 6 }}>{renderSafeRpMessage(replace(message.content))}</div>
+                <MessageText text={replace(message.content)} />
+                {message.status === 'incomplete' && <small className="chapter-state">{t('操作未完成，请重试。')}</small>}
                 {message.status === 'length' ? (
                   <small className="chapter-state">{t('回复达到输出上限，可继续生成。')}</small>
                 ) : null}
               </>
             )}
-            <details>
-              <summary>{t('消息操作')}</summary>
-              <div className="action-row">
+            <div className="tavern-message-actions" role="group" aria-label={t('消息操作')}>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !!pendingSave || editing !== undefined}
                   onClick={() => {
+                    setConflict(false);
+                    setLatest(undefined);
                     setEditing(index);
                     setEditText(message.content);
                   }}
                 >
                   {t('编辑消息')}
                 </button>
-                {!privateSession && <button type="button" disabled={busy} onClick={() => void branch(index)}>
+                {!privateSession && <button type="button" disabled={busy || !!pendingSave || editing !== undefined} onClick={() => void branch(index)}>
                   {t('从此处分支')}
                 </button>}
-                <button type="button" disabled={busy || !message.alternatives?.length} onClick={() => void switchAlternative(index)}>
-                  {t('切换候选回复')}
-                </button>
+                {message.alternatives?.length ? (
+                  <button type="button" disabled={busy || !!pendingSave || editing !== undefined} onClick={() => void switchAlternative(index)}>
+                    {t('切换候选回复')}
+                  </button>
+                ) : null}
                 {index + 1 < rows.length && (
-                  <button type="button" className="chip danger-action" disabled={busy} onClick={async () => {
+                  <button type="button" className="danger-action" disabled={busy || !!pendingSave || editing !== undefined} onClick={async () => {
                     if (await confirmAction({
                       title: t('回滚到此处？'),
                       description: t('保留此条消息，删除后续消息。若要保留原对话，请选择从此处分支。'),
@@ -611,8 +745,8 @@ function ChatSession({
                 )}
                 <button
                   type="button"
-                  className="chip danger-action"
-                  disabled={busy}
+                  className="danger-action"
+                  disabled={busy || !!pendingSave || editing !== undefined}
                   onClick={async () => {
                     if (await confirmAction({ title: t('将删除此条及后续消息，继续？'), danger: true })) {
                       void updateMessages(rows.slice(0, index));
@@ -621,74 +755,19 @@ function ChatSession({
                 >
                   {t('删除')}
                 </button>
-              </div>
-            </details>
+            </div>
           </li>
-        ))}
-      </ol>
+        )}
+      </TavernMessages>
 
-      <div className="tavern-composer">
-        <label className="tavern-message-field">
-          <span className="sr-only">{t('消息')}</span>
-          <textarea
-            rows={2}
-            placeholder={t('输入消息…')}
-            aria-label={t('消息')}
-            onKeyDown={(event) => {
-              if (
-                (event.ctrlKey || event.metaKey) &&
-                event.key === 'Enter' &&
-                !event.nativeEvent.isComposing &&
-                !busy &&
-                connection?.usable &&
-                draft.trim()
-              ) {
-                event.preventDefault();
-                followTail.current = true;
-                void start();
-              }
-            }}
-            style={textAreaStyle}
-            disabled={busy || !input.ready}
-            value={draft}
-            maxLength={100000}
-            onChange={(e) => input.change(e.target.value)}
-          />
-        </label>
-        {input.failed && <p role="alert">{t('操作失败，请重试')} <button className="chip" onClick={() => input.change(draft)}>{t('重试保存')}</button></p>}
-        <div className="action-row">
-          <button
-            className="primary-link"
-            disabled={busy || !draft.trim() || !connection?.usable}
-            onClick={() => {
-              followTail.current = true;
-              void start();
-            }}
-          >
-            {t('发送')}
-          </button>
-          <button
-            className="chip"
-            disabled={busy || rows.at(-1)?.role !== 'assistant' || !connection?.usable}
-            onClick={() => void start(true)}
-          >
-            {t('续写')}
-          </button>
-          <button
-            className="chip"
-            disabled={busy || rows.at(-1)?.role !== 'assistant' || rows.length < 2 || (rows.at(-1)?.alternatives?.length??0)>=maxReplyVariants || !connection?.usable}
-            onClick={() => void start(false, true)}
-          >
-            {t('重新生成')}{(rows.at(-1)?.alternatives?.length??0)>=maxReplyVariants?' (8/8)':''}
-          </button>
-          {busy ? (
-            <button className="chip" onClick={() => abort.current?.abort()}>
-              {t('取消生成')}
-            </button>
-          ) : null}
-        </div>
-        {note ? <p role="status">{note}</p> : null}
-      </div>
+      <TavernComposer ref={composer} asset={assetId} conversation={conversation.conversationId}
+        connected={!!connection?.usable && !pendingSave} busy={busy || editing !== undefined} note={note} assistant={rows.at(-1)?.role === 'assistant'}
+        hasHistory={rows.length > 1} variantsFull={(rows.at(-1)?.alternatives?.length ?? 0) >= maxReplyVariants}
+        onStart={(text, continuation, regenerate) => {
+          followTail.current = true;
+          void start(text, continuation, regenerate);
+        }}
+        onCancel={() => abort.current?.abort()} />
 
       {!connection?.usable ? (
         <div className="action-row tavern-connection-hint">
@@ -696,11 +775,8 @@ function ChatSession({
           <button
             className="chip"
             onClick={() => {
+              focusConnection.current = true;
               setToolsOpen(true);
-              if (connectionPanel.current) {
-                connectionPanel.current.open = true;
-                connectionPanel.current.querySelector<HTMLElement>('input,select,button')?.focus();
-              }
             }}
           >
             {t('AI连接设置')}
@@ -713,11 +789,7 @@ function ChatSession({
           <button
             className="chip"
             disabled={busy}
-            onClick={() =>
-              void save()
-                .then(() => setNote(t('会话已保存。')))
-                .catch((error) => setNote(String(error.message)))
-            }
+            onClick={() => void saveCurrent()}
           >
             {t('保存会话')}
           </button>
@@ -741,9 +813,13 @@ function ChatSession({
           <TavernConnectionEditor
             settings={settings}
             disabled={busy}
-            onSelect={(value) => {
+            onSelect={(value, initial) => {
               setConnection(value);
+              if (initial && conversation.conversationId) return;
               if (value) {
+                if (initial) newDefaults.current = {
+                  ...defaults, temperature: value.temperature, maxTokens: value.maxTokens, contextTokens: value.contextTokens,
+                };
                 setSettings((prior) => ({
                   ...prior,
                   temperature: value.temperature,
@@ -796,7 +872,7 @@ function ChatSession({
           <label className="form-row">{t('标签')}<input maxLength={1024} value={settings.tags??''} onChange={e=>change('tags',e.target.value)}/></label>
           <label className="form-row">{t('会话笔记')}<textarea maxLength={16000} value={settings.notes??''} onChange={e=>change('notes',e.target.value)}/></label>
           <label className="form-row">{t('会话记忆')}<textarea value={settings.memory??''} onChange={e=>change('memory',e.target.value)}/></label>
-          <button className="chip" disabled={busy||!connection?.usable||!rows.length} onClick={async()=>{
+          <button className="chip" disabled={busy||!!pendingSave||!connection?.usable||!rows.length} onClick={async()=>{
             setBusy(true);
             const controller=new AbortController();abort.current=controller;
             try {const result=await request<{text:string}>('/api/v1/tavern/revise',{method:'POST',signal:controller.signal,body:JSON.stringify({connectionId:connection?.connectionId,summary:true,text:[settings.memory,...rows.map(m=>(m.name??m.role)+': '+m.content)].filter(Boolean).join('\n')})});setSuggestedMemory(result.text);}
@@ -858,7 +934,7 @@ function ChatSession({
             <label className="form-row" style={field}>
               {t('开场白 ')}
               <select
-                disabled={busy || !!conversation.conversationId}
+                disabled={busy || !!pendingSave || !!conversation.conversationId}
                 value={greeting}
                 onChange={(e) => {
                   const index = Number(e.target.value);
@@ -892,6 +968,7 @@ function ChatSession({
                   setEditing(undefined);
                   setEditText('');
                   followTail.current = true;
+                  setPendingSave(undefined);
                   setConversation(item);
                   setRows(item.messages ?? []);
                   setSettings({ ...defaults, ...item.settings });

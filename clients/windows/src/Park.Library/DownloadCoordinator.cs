@@ -54,7 +54,7 @@ public sealed partial class DownloadCoordinator
     private readonly List<DownloadTaskItem> _tasks = [];
     private readonly Dictionary<string, string> _invalid = new(StringComparer.Ordinal);
     private IReadOnlyList<StoredMovie> _movies = [];
-    public sealed record StoredMovie(WorkItem Work, DownloadStatus Status, IReadOnlyList<ChapterInfo> Available, ChapterInfo? Next);
+    public sealed record StoredMovie(WorkItem Work, DownloadStatus Status, IReadOnlyList<ChapterInfo> Available, ChapterInfo? Next, long? PendingDeletion = null);
     public IReadOnlyList<StoredMovie> StoredMovies { get { lock (_lock) return _movies; } }
     private readonly SemaphoreSlim _recovering = new(1, 1);
     private readonly HashSet<string> _activeSites = new(StringComparer.Ordinal);
@@ -63,6 +63,7 @@ public sealed partial class DownloadCoordinator
     private readonly HashSet<string> _interrupted = new(StringComparer.Ordinal);
 
     public event Action? TasksChanged;
+    public event Action<string>? ProgressChanged;
 
     public Func<DownloadTaskItem, int, CancellationToken, Task>? ExecuteAdapter { get; set; }
 
@@ -75,6 +76,10 @@ public sealed partial class DownloadCoordinator
     {
         lock (_lock) return [.. _tasks];
     }
+
+    public bool HasNovelChapter(string source, string work, string chapter) =>
+        StoredMovies.Any(movie => movie.Work.MediaKind == "novel" && movie.Work.Source == source &&
+            movie.Work.Id == work && movie.Available.Any(item => item.Id == chapter));
 
     public Task<string> ExportEpisodeAsync(WorkItem work, ChapterInfo chapter, string directory, CancellationToken cancellation) =>
         _db.Progress.ExportVideoEpisodeAsync(new(work.Source, work.Id, chapter.Id), directory, cancellation);
@@ -129,7 +134,8 @@ public sealed partial class DownloadCoordinator
                     else completed.ExceptWith(removed);
                 }
                 var next = removing || movieStatus == (int)DownloadStatus.Completed ? null : chapters.FirstOrDefault(c => !completed.Contains(c.Id));
-                movie = new StoredMovie(stored, (DownloadStatus)movieStatus, chapters.Where(c => completed.Contains(c.Id)).ToArray(), next);
+                movie = new StoredMovie(stored, (DownloadStatus)movieStatus, chapters.Where(c => completed.Contains(c.Id)).ToArray(), next,
+                    removing ? row.GetInt64(4) : null);
                 return null;
             }
             if (root.GetProperty("work").Deserialize<System.Text.Json.Nodes.JsonObject>() is not { } workData) return null;
@@ -179,6 +185,13 @@ public sealed partial class DownloadCoordinator
             _tasks.AddRange(loaded);
             _invalid.Clear();
             foreach (var entry in invalid) _invalid.Add(entry.Key, entry.Value);
+        }
+        foreach (var movie in movies.Where(m => m.PendingDeletion.HasValue))
+        {
+            ct.ThrowIfCancellationRequested();
+            try { await RetryDeletionAsync(movie).ConfigureAwait(false); }
+            catch (Park.Native.Bindings.StorageException) { /* Keep the exact pending scope for retry. */ }
+            catch (IOException) { /* The download volume may be offline. */ }
         }
         foreach (var pending in loaded.Where(t => t.Status == DownloadStatus.Cancelling))
         {
@@ -573,7 +586,7 @@ public sealed partial class DownloadCoordinator
         }
     }
 
-    public void NotifyProgress() => TasksChanged?.Invoke();
+    public void NotifyProgress(DownloadTaskItem task) => ProgressChanged?.Invoke(task.Uid);
 
     private Task PersistTaskAsync(DownloadTaskItem item, CancellationToken ct = default)
     {

@@ -29,7 +29,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -157,14 +156,15 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     var selected by rememberSaveable {mutableStateOf<Int?>(null)}
     var favorite by remember {mutableStateOf(false)}
     // 收藏按钮所在的列表项可能已经滚出屏幕，撤销后在页面级重新核对状态。
-    val undoRevision = workUndoRevision()
+    val undo = LocalWorkUndo.current
+    val undoRevision = undo.revision
     val initialRevision = remember(source, id) { undoRevision }
     LaunchedEffect(undoRevision) {
         if (undoRevision != initialRevision && !metadata && state.detail != null) {
             try {
                 favorite = withContext(Dispatchers.IO) { store.isFavorite(source, id) }
             } catch (_: StorageException) {
-                android.widget.Toast.makeText(context, prefs.tr("加载失败"), android.widget.Toast.LENGTH_SHORT).show()
+                undo.notice("加载失败")
             }
         }
     }
@@ -225,9 +225,8 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                     json.optString("singleChapterId") == chapter
                 if (found) withContext(Dispatchers.IO) { store.readSubscriptionEvent(subscriptionRead.key) }
             }
-            if (!prefs.hasBlockRules && !json.optBoolean("coverBlurred") &&
-                json.optString("cover").ifBlank { preview?.optString("cover") } == coverOrigin?.key?.url) {
-                coverOrigin?.awaitArrival()
+            if (coverOrigin != null && !prefs.hasBlockRules && !json.optBoolean("coverBlurred")) {
+                coverOrigin.awaitArrival()
             }
             state.related = DetailPageState()
             state.detail=json
@@ -248,7 +247,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     fun reveal(value: Boolean) {
         revealed = value
         showBlocked = value
-        android.widget.Toast.makeText(context,prefs.tr(if(value) "已显示屏蔽内容" else "已隐藏屏蔽内容"),android.widget.Toast.LENGTH_SHORT).show()
+        undo.notice(if(value) "已显示屏蔽内容" else "已隐藏屏蔽内容")
     }
     val visibilityAction: @Composable () -> Unit = {
         IconButton(onClick={ reveal(!revealed) }) {
@@ -466,9 +465,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
             }) { Text(prefs.tr("查看游戏资源")) }
         }
         if(isGame)Button(onClick={playingGame=true}){Text(prefs.tr("开始游戏"))}
-        Row(Modifier.widthIn(max=560.dp).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),
-            verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-            if(episodes.isNotEmpty()) {
+        DetailActions(primary = if (episodes.isEmpty()) null else { modifier ->
                 val resume=episodes.find{it.id==lastChapter?.getOrNull()?.chapterId}
                 val saved=lastChapter?.getOrNull()
                 val label=when {
@@ -482,12 +479,13 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                         "chapter" to saved.chapterTitle?.takeIf { directory != null }?.let { "$it · " }.orEmpty(),
                         "page" to (saved.page.coerceIn(0,saved.pageCount-1)+1).toString(),"total" to saved.pageCount.toString()))
                 }
-                Button(modifier=Modifier.weight(1f).heightIn(min=48.dp),contentPadding=if(phoneLayout) PaddingValues(horizontal=24.dp) else ButtonDefaults.ContentPadding,enabled=lastChapter?.isSuccess==true,onClick={watching=(resume ?: episodes.first()).id}) {
-                    Icon(androidx.compose.ui.res.painterResource(if(isVideo) R.drawable.play_action else R.drawable.read_action),null,Modifier.size(18.dp))
+            Button(modifier = modifier.heightIn(min = 48.dp), contentPadding = ButtonDefaults.ContentPadding,
+                enabled = lastChapter?.isSuccess == true, onClick = { watching = (resume ?: episodes.first()).id }) {
+                    Icon(androidx.compose.ui.res.painterResource(if(isVideo) R.drawable.play_action else R.drawable.auto_stories),null,Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(label,maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                Text(label, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 }
-            }
+        }) {
             if(!metadata){
                 summary?.let { snapshot ->
                     var editingCategories by rememberSaveable(source,id) { mutableStateOf(false) }
@@ -520,7 +518,12 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                 } else if (episodes.isNotEmpty() && (isComic || isNovel || isVideo && capabilities?.optBoolean("videos") == true)) {
                     DetailDownload(store,book,episodes,prefs)
                 }
-                DetailMoreActions(source,id,item,prefs,favorite,capabilities?.optBoolean("interaction")==true,
+                if (capabilities?.optBoolean("favorites") == true && capabilities.optBoolean("interaction")) {
+                    var original by remember(source,id) { mutableStateOf(false) }
+                    FilledTonalButton(onClick = { original = true }) { Text(prefs.tr("原站收藏")) }
+                    if (original) SiteInteractionDialog(source,id,prefs) { original = false }
+                }
+                DetailMoreActions(source,id,item,prefs,favorite,capabilities?.optBoolean("interaction")==true && !capabilities.optBoolean("favorites"),
                     search={keyword->navigate(JSONObject().put("type","allSites").put("keyword",keyword))},migrate={migrating=true})
             }
         }
@@ -562,6 +565,9 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
         } }
         if (metadata && capabilities?.optBoolean("metadataMagnets")==true) item(key="metadata-magnets") {
             MetadataMagnets(source,id,prefs,siteReader)
+        }
+        if (metadata && item.optJSONArray("tags").strings().isNotEmpty()) item {
+            MetadataTags(source, item, prefs, translationOverride.pageOverride)
         }
         if (!metadata) item {
             DetailTags(store, source, site, item, prefs, translationOverride.pageOverride, navigate)
@@ -626,7 +632,10 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
                     Row(Modifier.fillMaxWidth().combinedClickable(enabled=!updating,onLongClick={toggle(ep.id)},onClick={
                         if(selection.isEmpty())watching=ep.id else toggle(ep.id)
                     }).semantics { semanticsSelected=chosen }.heightIn(min=48.dp).padding(horizontal=12.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                        Text(ep.title,Modifier.weight(1f))
+                        Box(Modifier.weight(1f)) {
+                            RemoteText(ep.title, translating && ep.title != ep.id && ep.title.any(Char::isLetter),
+                                prefs, silentFailure = true)
+                        }
                         if(ep.id==lastChapter?.getOrNull()?.chapterId)Text(prefs.tr("上次看到这里"))
                         if(ep.id in readIds?.getOrNull().orEmpty())Text(prefs.tr("已读"))
                     }
@@ -1177,19 +1186,7 @@ private fun ArticleVideo(
             val actual = streamVolume()
             if (actual > 0) { unmutedVolume = actual; changeVolume(0f) } else changeVolume(unmutedVolume)
         }
-        val scheme = MaterialTheme.colorScheme
-        val menuColors = remember(scheme) {
-            VideoMenuColors(
-                surface = scheme.surfaceContainerHigh.toArgb(),
-                textPrimary = scheme.onSurface.toArgb(),
-                textSecondary = scheme.onSurfaceVariant.toArgb(),
-                textHint = scheme.onSurfaceVariant.copy(alpha = 0.6f).toArgb(),
-                divider = scheme.outlineVariant.toArgb(),
-                accent = scheme.primary.toArgb(),
-                selection = scheme.secondaryContainer.toArgb(),
-                onSelection = scheme.onSecondaryContainer.toArgb(),
-            )
-        }
+        val menuColors = rememberVideoMenuColors()
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             if (hostActivity != null) {
                 AndroidView(

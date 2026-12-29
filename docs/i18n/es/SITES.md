@@ -16,7 +16,7 @@ En la ficha de una obra de E-Hentai, nhentai, JM o WNACG, pulsa **Seleccionar et
 
 En Categorías de JM puedes combinar varias etiquetas y ordenar los resultados. Las etiquetas normales se buscan en el campo de etiquetas. Al añadir una palabra popular o una categoría especial se busca en todos los campos, incluidos el título y el autor.
 
-En Android, puedes expandir o contraer las etiquetas originales de un artículo de MRDS y tocar una para ver artículos relacionados. Los comentarios y las respuestas son de solo lectura.
+En Android, puedes expandir o contraer las etiquetas originales de un artículo de MRDS. Toca una etiqueta para ver artículos relacionados o mantenla pulsada para copiarla, traducirla, suscribirte a sus actualizaciones o bloquearla. Los comentarios y las respuestas son de solo lectura.
 
 En dispositivos Apple, inicia sesión y abre los favoritos del sitio en la biblioteca para consultar los favoritos de E-Hentai, JM y PicACG. E-Hentai y JM permiten filtrar por carpeta. PicACG muestra primero las obras añadidas más recientemente. JM permite guardar obras en la ubicación predeterminada o en una carpeta personalizada existente. Los favoritos locales se guardan por separado. Para volver a iniciar sesión automáticamente cuando caduque la sesión de JM, activa esta opción en los ajustes del sitio y vuelve a iniciar sesión. El usuario y la contraseña se guardan en este dispositivo y se borran al cerrar sesión.
 
@@ -47,6 +47,18 @@ Al iniciar sesión manualmente en PicACG (哔咔漫画), la aplicación conserva
 | Juegos en línea | itch.io · Gamcore |
 
 Rule34Video muestra primero los vídeos mejor valorados. También puedes ver los más recientes, los más populares o explorar por categoría.
+
+CamwhoresBay incluye novedades, más vistos, mejor valorados, categorías, etiquetas y listas. Los rankings abarcan hoy, esta semana, este mes o todo el historial.
+
+MissAV muestra recomendaciones en la primera página y después la clasificación mensual. Hay secciones de subtítulos en chino y filtraciones sin censura. Si fallan las recomendaciones, se buscan obras de la misma serie o del mismo intérprete.
+
+En las búsquedas y categorías de Hanime1 se pueden combinar etiquetas y filtrar por fecha y duración. Iwara ofrece novedades, tendencias, clasificación por edades y suscripciones al iniciar sesión. El filtro usa la clasificación del sitio y puede reducir los resultados por página.
+
+Eporner y Rule34Video permiten ordenar por duración. Pornhub y PornPics ofrecen rankings por período, XVideos muestra novedades y EroASMR ofrece un top 100. Book18 ordena por visitas o me gusta. Gamcore incluye novedades y rankings por período. El ranking HTML5 de itch.io también incluye juegos para todos los públicos.
+
+Los dramas cortos de 91, Huangdou y Huangguo usan primero el sitio principal y prueban sitios alternativos ante ciertos errores de red.
+
+SpankBang muestra primero los vídeos en tendencia. Si el sitio deniega el acceso a las recomendaciones en tu red, puedes probar las tendencias, el directorio de etiquetas o la búsqueda por separado.
 
 xHamster y las grabaciones de KoreanBJ.club usan primero el reproductor nativo. Para formatos exclusivos del sitio, la aplicación abre la página de reproducción. La reproducción web no permite descargas en la aplicación.
 
@@ -83,7 +95,7 @@ La imagen elegida solo se sube al servicio cuando inicias la búsqueda. Los resu
 | --- | --- |
 | JavBus · JavDB | Información de obras, vistas previas, magnets |
 
-Usa Buscar información de obras en una categoría para acceder a sus proveedores de rankings de mercado y a sitios adicionales como JavBus y JavDB. Los proveedores de información comercial ofrecen búsqueda, filtros y detalles en la aplicación. Las obras conservan su sitio de origen; las búsquedas en catálogos públicos pueden ser más lentas. Los detalles del ranking priorizan la fuente original y permiten elegir otra. La búsqueda admite todos los sitios, el preferido de la categoría o uno concreto. Los detalles JAV permiten copiar el código y copiar o abrir magnets. Elige los sitios de detalles y búsqueda en la configuración del ranking, arriba a la derecha, separada de los filtros de contenido. La búsqueda y los detalles en FC2 pueden requerir iniciar sesión.
+Usa Buscar información de obras en una categoría para acceder a sus proveedores de rankings de mercado y a sitios adicionales como JavBus y JavDB. Los proveedores de información comercial ofrecen búsqueda, filtros y detalles en la aplicación. Las obras conservan su sitio de origen; las búsquedas en catálogos públicos pueden ser más lentas. Los detalles del ranking priorizan la fuente original y permiten elegir otra. La búsqueda admite todos los sitios, el preferido de la categoría o uno concreto. Los detalles JAV permiten copiar el código y copiar o abrir magnets. Elige los sitios de detalles y búsqueda en la configuración del ranking, arriba a la derecha, separada de los filtros de contenido. La búsqueda y los detalles en FC2 pueden requerir iniciar sesión. El formulario de búsqueda público de FC2 ya no ofrece un filtro por tipo.
 
 Solo se muestran datos proporcionados por la fuente; puede no haber imágenes o magnets. Los magnets requieren una app externa compatible; esta app no descarga el contenido torrent. JavBus puede requerir VPN o proxy y verificación regional de edad dentro de la app.
 

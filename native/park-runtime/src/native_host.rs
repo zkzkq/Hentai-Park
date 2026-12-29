@@ -129,6 +129,8 @@ impl From<park_net::Error> for Error {
             park_net::Error::Storage => Self::Storage,
             park_net::Error::Connection => Self::Connection,
             park_net::Error::Dns => Self::Dns,
+            park_net::Error::AddressRejected => Self::AddressRejected,
+            park_net::Error::Proxy => Self::Proxy,
             park_net::Error::Limit => Self::Limit,
             park_net::Error::Tls | park_net::Error::Network => Self::Network,
         }
@@ -462,7 +464,7 @@ impl NativeHost {
         if has_site_headers {
             payload["hasSiteHeaders"] = json!(true);
         }
-        if let Some(ua) = self.session.user_agent_string() {
+        if let Some(ua) = self.session.browser_user_agent(&url)? {
             payload["userAgent"] = Value::String(ua);
         }
         if !self.confirmation.is_null() && read_adult_confirmed(&self.root) {
@@ -491,7 +493,7 @@ impl NativeHost {
             }
             // Only the first ordinary read may recover once after crossing the app lifecycle.
             payload["foregroundRecovery"] =
-                json!(attempt == 0 && replayable && !replay && !has_site_headers);
+                json!(call.uses_foreground_time() && attempt == 0 && replayable && !replay && !has_site_headers);
             match browser.request(&self.owner, payload.clone(), call) {
                 Ok(value) if value["recoveryAttempted"] == true && value["error"].is_string() => {
                     return Err(match value["error"].as_str() {
@@ -988,6 +990,7 @@ mod browser_tests {
         assert_eq!(res["status"], 200);
         let calls = browser.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["userAgent"], "UA");
         assert_eq!(calls[0]["cookies"].as_array().unwrap().len(), 1);
         assert_eq!(calls[1]["resetContext"], true);
         assert_eq!(calls[1]["cookies"].as_array().unwrap().len(), 0);

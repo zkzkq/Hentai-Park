@@ -1,6 +1,10 @@
+import { openingFeed } from '../opening-feed.js';
 // 按站点、分区与筛选条件加载列表，验证后的重试保留已读页及滚动位置。
+import { useSearchSuggestions } from '../shared/search-suggestions.js';
+import { SuggestionList } from '../shared/suggestion-list.js';
+import { resetDependents } from '../shared/filter-dependencies.js';
 import { useResultFilters } from '../result-filters.js';
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdaptiveSheet, StatusMessage, confirmAction, showToast } from '@hentai-park/design-system';
 import { useSourceFeed } from '../source-feed.js';
 import { allPages, api, type ApiWork, type Source } from '../api.js';
@@ -20,58 +24,21 @@ import {
 } from '../search-tools.js';
 import ShortVideoPage from '../short-video.js';
 import {CollectAuthorQueue} from '../author-playlists.js';
-import { SourceManagement } from '../source-management.js';
+import { canUninstall, SourceManagement, sourceMoves, SourceSelectionBar } from '../source-management.js';
 // 仅为当前目录请求失败的分页提供原地验证与恢复。
 import { ReadVerification } from '../source-login-controls.js';
 import { categoryTitle, useSiteFilters } from '../site-filters.js';
 import { SourcePackageControls } from '../source-packages-controls.js';
+import { SourceAccountSheet, useSiteAccount } from '../shared/source-account-sheet.js';
+import { DirectoryLabel, FilterCheckStatus, isChoice, SourceChoices, SourceDirectory, useOptionValidity } from '../source-directory.js';
+import {
+  activeFilterCount, directoryFields, filterPreset, parseFilters, useVerifiedFilters,
+  type DirectoryFeed, type SourceFilterDeclaration,
+} from '../shared/source-options.js';
+import { defaultLayout, useBrowseView, useCardReturn } from '../shared/browse-view.js';
 import { WorkCard, WorkGrid } from '../shared/work-card.js';
 
-/** Parses pasted Cookie strings (`k=v; k2=v2`), `Cookie:` HTTP headers, Netscape cookies, or JSON into a clean Record. */
-export function parsePastedCredentials(raw: string): Record<string, string> | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (Array.isArray(parsed)) {
-      const out: Record<string, string> = {};
-      for (const item of parsed) {
-        if (item && typeof item === 'object' && typeof item.name === 'string' && typeof item.value === 'string') {
-          out[item.name] = item.value;
-        }
-      }
-      if (Object.keys(out).length) return out;
-    } else if (parsed && typeof parsed === 'object') {
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === 'string' || typeof v === 'number') out[k] = String(v);
-      }
-      if (Object.keys(out).length) return out;
-    }
-  } catch {
-    /* Not JSON — try Netscape or header format */
-  }
-  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.some((l) => l.split('\t').length >= 7)) {
-    const out: Record<string, string> = {};
-    for (const line of lines) {
-      if (line.startsWith('#')) continue;
-      const cols = line.split('\t');
-      if (cols.length >= 7 && cols[5]) out[cols[5]] = cols[6] ?? '';
-    }
-    if (Object.keys(out).length) return out;
-  }
-  const cleaned = trimmed.replace(/^cookie\s*:\s*/i, '');
-  const out: Record<string, string> = {};
-  for (const part of cleaned.split(';')) {
-    const eq = part.indexOf('=');
-    if (eq <= 0) continue;
-    const k = part.slice(0, eq).trim();
-    const v = part.slice(eq + 1).trim();
-    if (k) out[k] = v;
-  }
-  return Object.keys(out).length ? out : null;
-}
+export { parsePastedCredentials } from '../shared/source-account-sheet.js';
 
 export type ReviewSource = Source & {
   candidate?: {
@@ -228,153 +195,6 @@ export function SourcePackageReview({
   );
 }
 
-type SourceFilterDeclaration = {
-  key: string;
-  label: string;
-  type: string;
-  step?: number;
-  min?: number;
-  max?: number;
-  dynamic?: boolean;
-  dependsOn?: string[];
-  keywordDependent?: boolean;
-  default?: unknown;
-  values?: Array<{ value: string | number | boolean; label: string }>;
-  options?: Array<{ value: string | number | boolean; label: string }>;
-};
-
-function MultiSourceFilter({ label, options, value, onChange }: {
-  label: string;
-  options: NonNullable<SourceFilterDeclaration['values']>;
-  value: unknown;
-  onChange: (next: unknown[]) => void;
-}) {
-  const [search, setSearch] = useState('');
-  const selected = Array.isArray(value) ? value : [];
-  const term = search.trim().toLowerCase();
-  const visible = options.filter(o => o.label.toLowerCase().includes(term));
-  return (
-    <fieldset className="source-multi-filter">
-      <legend>{label}</legend>
-      {options.length > 8 && (
-        <input type="search" aria-label={t('搜索') + ' · ' + label} placeholder={t('搜索')}
-          value={search} onChange={event => setSearch(event.currentTarget.value)} />
-      )}
-      <div className="multi-pill-group">
-        {visible.length === 0 && <span>{t('暂无内容')}</span>}
-        {visible.map(option => {
-          const active = selected.includes(option.value);
-          return (
-            <button key={JSON.stringify(option.value)} type="button" className={`chip ${active ? 'active' : ''}`}
-              aria-pressed={active} onClick={() => onChange(active
-                ? selected.filter(v => v !== option.value)
-                : [...selected, option.value])}>
-              {option.label}
-            </button>
-          );
-        })}
-      </div>
-    </fieldset>
-  );
-}
-
-function DynamicSourceFilter({
-  source,
-  scope,
-  feed,
-  item,
-  values,
-  keyword,
-  value,
-  onChange,
-}: {
-  source: string;
-  scope: 'feed' | 'search';
-  feed?: string;
-  item: SourceFilterDeclaration;
-  values: Record<string, unknown>;
-  keyword?: string;
-  value: unknown;
-  onChange: (value: unknown) => void;
-}) {
-  const [options, setOptions] = useState<Array<{ value: string | number | boolean; label: string }>>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  const dependencies = Object.fromEntries((item.dependsOn ?? []).map((key) => [key, values[key]]));
-  const ready =
-    Object.values(dependencies).every(
-      (val) =>
-        typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val)) || (typeof val === 'string' && Boolean(val)),
-    ) &&
-    (!item.keywordDependent || Boolean(keyword?.trim()));
-  const identity = JSON.stringify([source, scope, feed, item.key, keyword, dependencies, ready]);
-
-  useEffect(() => {
-    const control = new AbortController();
-    setOptions([]);
-    setError('');
-    if (!ready) {
-      setLoading(false);
-      return () => control.abort();
-    }
-    setLoading(true);
-    void api
-      .sourceFilterOptions(
-        source,
-        { scope, filter: item.key, values: dependencies, ...(scope === 'feed' ? { feed } : { keyword: keyword ?? '' }) },
-        control.signal,
-      )
-      .then((result) => {
-        if (!control.signal.aborted) setOptions(result.items);
-      })
-      .catch((err) => {
-        if (!control.signal.aborted) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!control.signal.aborted) setLoading(false);
-      });
-    return () => control.abort();
-  }, [identity, attempt]);
-
-  if (item.type === 'multi' && ready && !loading && !error) {
-    return <MultiSourceFilter key={identity} label={item.label} options={options} value={value} onChange={onChange} />;
-  }
-
-  return (
-    <div>
-      <label>
-        {item.label}
-        <select
-          aria-label={(scope === 'feed' ? t('目录筛选：') : t('搜索筛选：')) + item.label}
-          disabled={!ready || loading || Boolean(error)}
-          value={value === undefined ? '' : JSON.stringify(value)}
-          onChange={(event) =>
-            onChange(options.find((option) => JSON.stringify(option.value) === event.target.value)?.value)
-          }
-        >
-          <option value="">
-            {loading ? t('正在加载选项') : !ready ? t('请先选择上级条件或输入关键词') : t('不限制')}
-          </option>
-          {options.map((option) => (
-            <option key={JSON.stringify(option.value)} value={JSON.stringify(option.value)}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {error ? (
-        <StatusMessage tone="danger" title={item.label + t('选项加载失败')}>
-          {error}
-          <button className="chip" type="button" onClick={() => setAttempt((v) => v + 1)}>
-            {t('重试')}
-          </button>
-        </StatusMessage>
-      ) : null}
-    </div>
-  );
-}
-
 export function withinWorkDates(work: ApiWork, from: string, to: string) {
   if (!from && !to) return true;
   const uploaded = work.uploaded ?? '';
@@ -388,12 +208,11 @@ export function withinWorkDates(work: ApiWork, from: string, to: string) {
 
 export function SourceSearchForm(props: SourceFormProps) {
   const params = new URLSearchParams(window.location.search);
-  const feeds = Array.isArray(props.manifest.feeds) ? props.manifest.feeds : [];
-  const [feed, setFeed] = useState(params.get('feed') ?? String(props.manifest.defaultFeed ?? feeds[0]?.key ?? ''));
   const prefs = usePreferences();
+  const feed = params.get('feed') ?? openingFeed(props.manifest, prefs.settings.homePreferLatest);
   if (!prefs.ready) return null;
   return <SourceFilterFields key={JSON.stringify([props.source, feed, params.get('filters'), params.get('q'), params.get('from'), params.get('to')])}
-    {...props} feedKey={feed} setFeedKey={setFeed} />;
+    {...props} feedKey={feed} />;
 }
 
 type SourceFormProps = {
@@ -403,6 +222,8 @@ type SourceFormProps = {
   browse?: boolean;
   results?: boolean;
   onApplied?: () => void;
+  onReapply?: () => void;
+  view?: 'grid' | 'list';
 };
 
 function SourceFilterFields({
@@ -411,37 +232,31 @@ function SourceFilterFields({
   navigate,
   browse = false,
   results = false,
-  onApplied,
-  feedKey, setFeedKey,
-}: SourceFormProps & { feedKey: string; setFeedKey: (key: string) => void }) {
+  onApplied, onReapply,
+  feedKey, view = defaultLayout(manifest),
+}: SourceFormProps & { feedKey: string }) {
   const params = new URLSearchParams(window.location.search);
   const prefs = usePreferences();
   const scope = JSON.stringify([source, browse ? feedKey : null]);
   const presets = (prefs.settings.rememberedFilters ?? {}) as Record<string,string>;
-  const routeApplies = (browse && (params.get('feed') ?? String(manifest.defaultFeed ?? '')) === feedKey) || !browse && params.get('source') === source;
-  const routeFilters = routeApplies ? params.get('filters') : null;
-  const savedParams = new URLSearchParams(presets[scope]);
-  const initial = routeApplies && (routeFilters !== null || params.has('from') || params.has('to')) ? params : savedParams;
-  const [from, setFrom] = useState(initial.get('from') ?? '');
-  const [to, setTo] = useState(initial.get('to') ?? '');
-  const [remember, setRemember] = useState(Boolean(presets[scope]));
-  const feeds = Array.isArray(manifest.feeds)
-    ? (manifest.feeds as Array<{
-        key: string;
-        label: string;
-        options?: SourceFilterDeclaration[];
-        commonFilters?: Record<string, { range?: true | string[]; sort?: true | string[] }>;
-      }>)
-    : [];
-  const selectedFeed = feeds.find((item) => item.key === feedKey);
-  const [query, setQuery] = useState(!browse && routeApplies ? params.get('q') ?? '' : '');
-  const [filterKeyword, setFilterKeyword] = useState(query);
-  const { allowSuggestions, recordInput } = useSearchInputPrivacy();
+  const feeds: DirectoryFeed[] = Array.isArray(manifest.feeds) ? manifest.feeds : [];
+  const selectedFeed = feeds.find(item => item.key === feedKey);
+  const directory = browse ? directoryFields(selectedFeed) : undefined;
   const declarations = browse
     ? selectedFeed?.options ?? []
     : Array.isArray(manifest.searchFilters)
       ? (manifest.searchFilters as SourceFilterDeclaration[])
       : [];
+  const routeApplies = browse || params.get('source') === source;
+  const routeFilters = routeApplies ? params.get('filters') : null;
+  const savedParams = filterPreset(new URLSearchParams(presets[scope]), declarations, directory?.keys);
+  const initial = routeApplies && (routeFilters !== null || params.has('from') || params.has('to')) ? params : savedParams;
+  const [from, setFrom] = useState(initial.get('from') ?? '');
+  const [to, setTo] = useState(initial.get('to') ?? '');
+  const [remember, setRemember] = useState(Boolean(presets[scope]));
+  const [query, setQuery] = useState(!browse && routeApplies ? params.get('q') ?? '' : '');
+  const [filterKeyword, setFilterKeyword] = useState(query);
+  const { allowSuggestions, recordInput } = useSearchInputPrivacy();
   const [filters, setFilters] = useState<Record<string, unknown>>(() => {
     try {
       const value = JSON.parse(initial.get('filters') ?? '{}');
@@ -457,6 +272,8 @@ function SourceFilterFields({
       return {};
     }
   });
+  const [startFilters] = useState(filters);
+  const initialServerFilters = filters === startFilters && from === (initial.get('from') ?? '') && to === (initial.get('to') ?? '');
   const common = browse
     ? selectedFeed?.commonFilters ?? {}
     : manifest.searchCommonFilters && typeof manifest.searchCommonFilters === 'object'
@@ -484,22 +301,37 @@ function SourceFilterFields({
       const next = { ...current };
       if (value === undefined) delete next[key];
       else next[key] = value;
-      const pending = [key];
-      while (pending.length) {
-        const parent = pending.pop()!;
-        for (const child of declarations) {
-          if (child.dependsOn?.includes(parent)) {
-            delete next[child.key];
-            pending.push(child.key);
-          }
-        }
-      }
-      return next;
+      return resetDependents(next, declarations, key);
     });
+  const [composing, setComposing] = useState(false);
+  const [suggestedKeyword, setSuggestedKeyword] = useState('');
+  const eligibleKeyword = !composing && allowSuggestions && query.trim() && !/\s$/.test(query) ? query : '';
   useEffect(() => {
-    for (const item of declarations) if (item.keywordDependent) updateValue(item.key, undefined);
-  }, [query]);
+    if (!eligibleKeyword) {
+      setSuggestedKeyword('');
+      return;
+    }
+    const timer = setTimeout(() => setSuggestedKeyword(eligibleKeyword), 300);
+    return () => clearTimeout(timer);
+  }, [eligibleKeyword]);
+  const editKeyword = (value: string) => {
+    recordInput();
+    if (value === query) return;
+    setQuery(value);
+    setFilters(current => resetDependents({...current}, declarations));
+  };
+  // Share the same keyword permission gate between the request and its dependents.
+  const allowedKeyword = !browse && !composing && (query === filterKeyword || eligibleKeyword && query === suggestedKeyword)
+    ? query : undefined;
+  const { invalid, validation } = useOptionValidity(
+    declarations.filter(item => isChoice(item) && !directory?.keys.has(item.key)), effectiveValues, allowedKeyword,
+  );
+  const [keywordFocused, setKeywordFocused] = useState(false);
   const caps = (manifest.capabilities ?? {}) as Record<string, unknown>;
+  const { suggestions } = useSearchSuggestions({
+    term: keywordFocused && caps.searchSuggestions === true ? eligibleKeyword : '',
+    source, excluded: '', resolve: false,
+  });
   if (browse ? !feeds.length || caps.feed !== true : caps.search !== true && caps.metadataSearch !== true) return null;
   const dimensions: Record<string, string> = {
     pages: t('页数'),
@@ -513,102 +345,124 @@ function SourceFilterFields({
   const orders = selected?.sort === true ? ['asc', 'desc'] : selected?.sort ?? [];
   const prefix = browse ? t('目录筛选：') : t('搜索筛选：');
 
-  return (
-    <form
-      className="source-search-form"
-      aria-label={browse ? t('目录筛选与排序') : t('站内搜索与筛选')}
-      onSubmit={(event) => {
-        event.preventDefault();
-        const values = { ...filters };
-        for (const item of declarations) {
-          if (!item.dynamic && values[item.key] === undefined && item.default !== undefined) values[item.key] = item.default;
-        }
-        if (dimension && (sort || minimum || maximum)) {
-          values.common = {
-            [dimension]: {
-              ...(sort ? { order: sort } : {}),
-              ...(minimum ? { min: Number(minimum) } : {}),
-              ...(maximum ? { max: Number(maximum) } : {}),
-            },
-          };
-        }
-        const applied = new URLSearchParams();
-        if (Object.keys(values).length) applied.set('filters', JSON.stringify(values));
-        if (from) applied.set('from', from);
-        if (to) applied.set('to', to);
-        const filterQuery = applied.size ? '&' + applied.toString() : '';
-        const next = {...presets};
-        if (remember) next[scope] = applied.toString();
-        else delete next[scope];
-        if (remember || scope in presets) void prefs.save({rememberedFilters: next});
+  const canSubmit = !invalid && (browse ? !!feedKey : !!query.trim() || Object.keys(filters).length > 0);
+  const submit = (term: string, keywords?: string[], album = false) => {
+    if (composing || !canSubmit) return;
+    const values = term === query ? {...filters} : resetDependents({...filters}, declarations);
+    for (const item of declarations) {
+      if (!directory?.keys.has(item.key) && item.type === 'multi' && Array.isArray(values[item.key]) && !(values[item.key] as unknown[]).length) delete values[item.key];
+      if (!directory?.keys.has(item.key) && !item.dynamic && values[item.key] === undefined && item.default !== undefined
+        && item.default !== '') values[item.key] = item.default;
+    }
+    if (dimension && (sort || minimum || maximum)) {
+      values.common = {
+        [dimension]: {
+          ...(sort ? { order: sort } : {}),
+          ...(minimum ? { min: Number(minimum) } : {}),
+          ...(maximum ? { max: Number(maximum) } : {}),
+        },
+      };
+    }
+    const applied = new URLSearchParams();
+    if (Object.keys(values).length) applied.set('filters', JSON.stringify(values));
+    if (from) applied.set('from', from);
+    if (to) applied.set('to', to);
+    const next = {...presets};
+    const saved = remember && filterPreset(applied, declarations, directory?.keys).toString();
+    if (saved) next[scope] = saved;
+    else delete next[scope];
+    if (next[scope] !== presets[scope]) void prefs.save({rememberedFilters: next});
+    onApplied?.();
+    if (album) {
+      navigate(
+        '/album/' +
+          encodeURIComponent(source) +
+          '?scope=' +
+          encodeURIComponent(
+            JSON.stringify(
+              browse
+                ? {
+                    feed: feedKey,
+                    options: Object.fromEntries(Object.entries(values).filter(([key]) => key !== 'common')),
+                    ...(values.common ? { common: values.common } : {}),
+                  }
+                : {
+                    search: {
+                      keyword: term.trim(),
+                      filters: Object.fromEntries(Object.entries(values).filter(([key]) => key !== 'common')),
+                      ...(values.common ? { common: values.common } : {}),
+                    },
+                  },
+            ),
+          ),
+      );
+      return;
+    }
+    if (initialServerFilters && (browse || results) && dimension === initialDimension
+      && sort === (initialCommon[dimension]?.order ?? '') && minimum === String(initialCommon[dimension]?.min ?? '')
+      && maximum === String(initialCommon[dimension]?.max ?? '') && remember === Boolean(presets[scope])) {
+      onReapply?.();
+      return;
+    }
+    if (results) {
+      const destination = new URLSearchParams(params);
+      for (const key of ['cursor', 'filters', 'from', 'to']) destination.delete(key);
+      applied.forEach((value,key) => destination.set(key,value));
+      if (!applied.has('filters')) destination.set('filters','');
+      if ((applied.get('filters') ?? '') !== (initial.get('filters') ?? '')
+        || from !== (initial.get('from') ?? '') || to !== (initial.get('to') ?? '')) navigate('/search?' + destination.toString());
+      return;
+    }
+    if (browse) {
+      const destination = new URLSearchParams(params);
+      for (const key of ['cursor', 'filters', 'from', 'to', 'directory']) destination.delete(key);
+      destination.set('feed', feedKey);
+      destination.set('view', view);
+      destination.set('filters', '');
+      applied.forEach((value, key) => destination.set(key, value));
+      navigate('/source/' + encodeURIComponent(source) + '?' + destination);
+    } else {
+      navigate('/search?' + new URLSearchParams({
+        q: term.trim(), scope: caps.search === true ? 'all' : 'metadata', source, view,
+        ...Object.fromEntries(applied),
+        ...(keywords ? { keywords: JSON.stringify(keywords) } : {}),
+      }));
+    }
+  };
 
-        onApplied?.();
-        if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'album') {
-          navigate(
-            '/album/' +
-              encodeURIComponent(source) +
-              '?scope=' +
-              encodeURIComponent(
-                JSON.stringify(
-                  browse
-                    ? {
-                        feed: feedKey,
-                        options: Object.fromEntries(Object.entries(values).filter(([key]) => key !== 'common')),
-                        ...(values.common ? { common: values.common } : {}),
-                      }
-                    : {
-                        search: {
-                          keyword: query.trim(),
-                          filters: Object.fromEntries(Object.entries(values).filter(([key]) => key !== 'common')),
-                          ...(values.common ? { common: values.common } : {}),
-                        },
-                      },
-                ),
-              ),
-          );
-          return;
-        }
-        if (results) {
-          const destination = new URLSearchParams(params);
-          for (const key of ['cursor', 'filters', 'from', 'to']) destination.delete(key);
-          applied.forEach((value,key) => destination.set(key,value));
-          navigate('/search?' + destination.toString());
-          return;
-        }
-        navigate(
-          browse
-            ? '/source/' + encodeURIComponent(source) + '?feed=' + encodeURIComponent(feedKey) + filterQuery
-            : '/search?q=' +
-                encodeURIComponent(query.trim()) +
-                '&scope=' +
-                (caps.search === true ? 'all' : 'metadata') +
-                '&source=' +
-                encodeURIComponent(source) +
-                '&view=grid' +
-                filterQuery,
-        );
+  return (
+    <form className="source-search-form"
+      aria-label={browse ? t('目录筛选与排序') : t('站内搜索与筛选')}
+      onSubmit={event => {
+        event.preventDefault();
+        submit(query, undefined, (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'album');
       }}
     >
-      {browse ? (
-        <label>
-          {t('站点目录')}
-          <select
-            aria-label={t('站点目录')}
-            value={feedKey}
-            onChange={(event) => setFeedKey(event.target.value)}
-          >
-            {feeds.map((item) => (
-              <option key={item.key} value={item.key}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : results ? null : (
-        <label>
-          {t('站内关键词')}
-          <input aria-label={t('站内关键词')} required value={query} onChange={(event) => { recordInput(); setQuery(event.target.value); }} />
-        </label>
+      {browse || results ? null : (
+        <div className="site-keyword"
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setKeywordFocused(false);
+          }}
+          onKeyDown={event => {
+            if (!composing && event.key === 'Escape' && suggestions.length) {
+              event.preventDefault();
+              setKeywordFocused(false);
+            }
+          }}>
+          <label>
+            {t('站内关键词')}
+            <input aria-label={t('站内关键词')} required={!Object.keys(filters).length} value={query}
+              onFocus={() => setKeywordFocused(true)}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={() => setComposing(false)}
+              onChange={event => { setKeywordFocused(true); editKeyword(event.target.value); }} />
+          </label>
+          {suggestions.length > 0 && (
+            <div className="search-combobox-dropdown" role="group" aria-label={t('搜索建议')}>
+              <SuggestionList items={suggestions} choose={keyword => submit(keyword)} />
+            </div>
+          )}
+        </div>
       )}
       {!browse && !results && !allowSuggestions && query.trim() && query !== filterKeyword &&
         declarations.some((item) => item.dynamic && item.keywordDependent) ? (
@@ -617,19 +471,21 @@ function SourceFilterFields({
         </button>
       ) : null}
       {declarations.map((item) => {
-        const options = item.values ?? item.options ?? [];
-        const value = filters[item.key] ?? item.default;
-        if (item.dynamic) {
+        if (directory?.keys.has(item.key)) return null;
+        const value = effectiveValues[item.key];
+        if (isChoice(item)) {
           return (
-            <DynamicSourceFilter
+            <SourceChoices
+              manifest={manifest}
+              {...validation(item)}
+              implicit={!Object.hasOwn(filters, item.key)}
               key={item.key}
               source={source}
               scope={browse ? 'feed' : 'search'}
               feed={browse ? feedKey : undefined}
               item={item}
               values={effectiveValues}
-              // 非关键词筛选不需要搜索框内容，关键词筛选须等提交或明确授权。
-              keyword={!browse && item.keywordDependent && (allowSuggestions || query === filterKeyword) ? query : undefined}
+              keyword={item.keywordDependent ? allowedKeyword : undefined}
               value={value}
               onChange={(next) => updateValue(item.key, next)}
             />
@@ -645,30 +501,10 @@ function SourceFilterFields({
               onChange={event => updateValue(item.key, event.currentTarget.valueAsNumber)} />
           </label>;
         }
-        if (item.type === 'multi') {
-          return <MultiSourceFilter key={item.key} label={pluginText(manifest, item.label)}
-            options={options.map(o => ({ ...o, label: pluginText(manifest, o.label) }))} value={value}
-            onChange={next => updateValue(item.key, next)} />;
-        }
         return (
           <label key={item.key}>
-            {item.label}
-            {item.type === 'select' || (!item.type && options.length > 0) ? (
-              <select
-                aria-label={prefix + item.label}
-                value={value === undefined ? '' : JSON.stringify(value)}
-                onChange={(event) =>
-                  updateValue(item.key, options.find((option) => JSON.stringify(option.value) === event.target.value)?.value)
-                }
-              >
-                <option value="">{t('不限制')}</option>
-                {options.map((option) => (
-                  <option key={JSON.stringify(option.value)} value={JSON.stringify(option.value)}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            ) : item.type === 'switch' ? (
+            {pluginText(manifest, item.label)}
+            {item.type === 'switch' ? (
               <input
                 type="checkbox"
                 role="switch"
@@ -760,7 +596,7 @@ function SourceFilterFields({
       <label>{t('结束日期')}<input type="date" value={to} min={from || undefined} onChange={e => setTo(e.target.value)} /></label>
       <div className="action-row" style={{ flexBasis: '100%', margin: 0 }}>
         <label className="remember-filters"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} />{t('记住筛选项')}</label>
-        <button className="primary-link" disabled={browse ? !feedKey : !query.trim()}>
+        <button className="primary-link" disabled={!canSubmit}>
           {results ? t('应用筛选') : browse ? t('应用目录条件') : t('搜索此站')}
         </button>
         {browse || results ? (
@@ -769,7 +605,7 @@ function SourceFilterFields({
             className="chip"
             onClick={() => {
               setFrom(''); setTo('');
-              setFilters({});
+              setFilters(current => Object.fromEntries(Object.entries(current).filter(([key]) => directory?.keys.has(key))));
               setDimension('');
               setSort('');
               setMinimum('');
@@ -780,44 +616,13 @@ function SourceFilterFields({
           </button>
         ) : null}
         {caps.album === true ? (
-          <button className="chip" value="album" disabled={browse ? !feedKey : !query.trim()}>
+          <button className="chip" value="album" disabled={!canSubmit}>
             {t('浏览相册')}
           </button>
         ) : null}
       </div>
       {!browse && !results ? (
-        <SearchTools
-          requestSuggestions={allowSuggestions}
-          keyword={query}
-          source={source}
-          navigate={navigate}
-          search={(keyword, keywords) => {
-            onApplied?.();
-            navigate(
-              '/search?' +
-                new URLSearchParams({
-                  q: keyword,
-                  scope: caps.search === true ? 'all' : 'metadata',
-                  source,
-                  filters: JSON.stringify({
-                    ...filters,
-                    ...(dimension && (sort || minimum || maximum)
-                      ? {
-                          common: {
-                            [dimension]: {
-                              ...(sort ? { order: sort } : {}),
-                              ...(minimum ? { min: Number(minimum) } : {}),
-                              ...(maximum ? { max: Number(maximum) } : {}),
-                            },
-                          },
-                        }
-                      : {}),
-                  }),
-                  ...(keywords ? { keywords: JSON.stringify(keywords) } : {}),
-                }),
-            );
-          }}
-        />
+        <SearchTools keyword={composing ? '' : query} source={source} navigate={navigate} search={submit} />
       ) : null}
     </form>
   );
@@ -825,7 +630,7 @@ function SourceFilterFields({
 
 export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
   const version = useServerVersion();
-  const state = useAsync(() => allPages(api.sources), [version], undefined, { cacheKey: 'source-catalog' });
+  const state = useAsync(() => allPages(api.sources), [], undefined, { cacheKey: 'source-catalog', refreshKey: version });
   const [source, setSource] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -844,52 +649,104 @@ export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
     [item.source, item.manifest?.name, item.manifest?.description], busy, () => setChosen([]));
   const visibleInstalled = filters.visible.filter(item => item.installed !== false);
   const selected = visibleInstalled.filter(item => chosen.includes(item.source));
-  const [domain, setDomain] = useState('');
-  const organize = async (action: 'first' | 'last' | 'category') => {
-    if (!selected.length || busy) return;
+  const moves = sourceMoves(installed, selected, prefs.settings.homeSourceOrder);
+  // A preferences refresh while the panel is open must not silently approve a new order.
+  const reviewed = useRef<{ moves: typeof moves; grouping: typeof grouping; selected: Source[] } | null>(null);
+  const reviewBatch = () => {
+    reviewed.current = { moves, grouping, selected };
+    setMessage('');
+  };
+  const startSelection = useRef<HTMLButtonElement>(null);
+  const lastRow = useRef<HTMLLIElement | null>(null);
+  const returnFocus = useRef(false);
+  const current = useRef<Source[]>([]);
+  useLayoutEffect(() => {
+    current.current = state.error ? [] : visibleInstalled;
+    if (selecting && state.data && chosen.length !== selected.length) {
+      setChosen(selected.map(item => item.source));
+    }
+    if (!selecting && returnFocus.current) {
+      returnFocus.current = false;
+      const row = lastRow.current?.isConnected ? lastRow.current : null;
+      const target = row?.querySelector('a') ?? startSelection.current;
+      target?.focus({ preventScroll: true });
+      (row ?? target)?.scrollIntoView({ block: 'nearest' });
+    }
+    return () => { current.current = []; };
+  });
+  const cancelSelection = () => {
+    returnFocus.current = true;
+    setSelecting(false);
+    setChosen([]);
+  };
+  const unchanged = (items: Source[]) => items.every(before => current.current.some(now =>
+    before.source === now.source && before.enabled === now.enabled && before.custom === now.custom &&
+    before.version === now.version && before.installedSha256 === now.installedSha256));
+  const notify = (value: string, failed = false) => {
+    setMessage(value);
+    showToast(value, failed ? 'warning' : 'success');
+  };
+  const organize = async (action: 'first' | 'last' | 'category', domain = '') => {
+    const preview = reviewed.current;
+    if (!preview || !selected.length || busy || (action !== 'category' && !moves[action])) return;
+    if (selected.length !== preview.selected.length || preview.selected.some(item => !chosen.includes(item.source))
+      || !unchanged(preview.selected)) {
+      reviewBatch();
+      return notify(t('选择已变化，请重新确认。'), true);
+    }
     setBusy(true);
     try {
       const {settings, version} = await api.settings();
+      if (preview !== reviewed.current || !unchanged(selected)) return notify(t('选择已变化，请重新确认。'), true);
+      const latest = sourceMoves(installed, selected, settings.homeSourceOrder);
+      const conflict = (text: string) => {
+        reviewed.current = { moves: latest, grouping: settings.homeSourceDomains as typeof grouping, selected };
+        window.dispatchEvent(new Event('hp:invalidate'));
+        notify(text, true);
+      };
       if (action === 'category') {
         const domains = new Map(Object.entries(settings.homeSourceDomains ?? {}));
+        if (selected.some(item => domains.get(item.source) !== preview.grouping?.[item.source])) {
+          return conflict(t('选择已变化，请重新确认。'));
+        }
         for (const item of selected) {
           if (domain) domains.set(item.source,domain);
           else domains.delete(item.source);
         }
         await api.updateSettings({homeSourceDomains: Object.fromEntries(domains)}, version);
       } else {
-        const before = Array.isArray(settings.homeSourceOrder) ? settings.homeSourceOrder as string[] : [];
-        const order = [...new Set([...before, ...installed.map(item => item.source)])];
-        const picked = new Set(selected.map(item => item.source));
-        const rest = order.filter(id => !picked.has(id));
-        const moved = order.filter(id => picked.has(id));
-        await api.updateSettings({homeSourceOrder: action === 'first' ? [...moved,...rest] : [...rest,...moved]}, version);
+        const next = latest[action];
+        if (!next || JSON.stringify(next) !== JSON.stringify(preview.moves[action])) {
+          return conflict(t('首页偏好已在其他页面变更，请确认后重新保存。'));
+        }
+        await api.updateSettings({homeSourceOrder: next}, version);
         clearSiteResponseTimes();
       }
-      setMessage(t('操作已完成'));
-      setSelecting(false);
-      setChosen([]);
+      notify(t('操作已完成'));
+      cancelSelection();
       window.dispatchEvent(new Event('hp:invalidate'));
     } catch (error) {
-      setMessage(errorMessage(error));
+      notify(errorMessage(error), true);
     } finally { setBusy(false); }
   };
 
-  const removable = selected.filter(item => item.custom === true && /^[a-f0-9]{64}$/.test(item.installedSha256 ?? ''));
-  const changeSelected = async (enabled: boolean | 'uninstall') => {
+  const changeSelected = async (enabled: boolean | 'uninstall', single?: Source) => {
     const removing = enabled === 'uninstall';
-    const targets = removing ? removable : selected.filter(item => Boolean(item.enabled) !== enabled);
+    const scope = single ? [single] : selected;
+    const targets = removing ? scope.filter(canUninstall) : scope.filter(item => Boolean(item.enabled) !== enabled);
     if (!targets.length || busy) return;
     const label = removing ? t('卸载') : enabled ? t('启用站点') : t('停用站点');
+    const names = targets.map(item => String(item.manifest?.name ?? item.source) + ' (' + item.source + ')').join('\n');
+    const title = removing ? t(single ? '卸载插件' : '卸载所选第三方站点？') : label;
+    if (!await confirmAction({
+      title: single ? title : title + ' · ' + targets.length,
+      confirmLabel: label,
+      danger: removing,
+      description: removing ? t('卸载后已收藏和历史记录保留，插件脚本将被移除。') + '\n' + names : names,
+    })) return;
+    if (!unchanged(targets)) return notify(t('选择已变化，请重新确认。'), true);
     setBusy(true);
     try {
-      const names = targets.map(item => String(item.manifest?.name ?? item.source) + ' (' + item.source + ')').join('、');
-      if (!await confirmAction({
-        title: removing ? t('卸载所选第三方站点？') : label,
-        confirmLabel: label,
-        danger: removing,
-        description: removing ? <>{t('卸载后已收藏和历史记录保留，插件脚本将被移除。')}<p>{names}</p></> : names,
-      })) return;
       const failures: string[] = [];
       const retry: string[] = [];
       for (const item of targets) {
@@ -903,9 +760,13 @@ export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
           retry.push(item.source);
         }
       }
-      setChosen(retry);
-      setSelecting(retry.length > 0);
-      setMessage([label + ' ' + (targets.length - retry.length) + ' / ' + targets.length, ...failures].join(' · '));
+      if (!single) {
+        if (retry.length) setChosen(retry);
+        else cancelSelection();
+      }
+      const summary = label + ' ' + (targets.length - retry.length) + ' / ' + targets.length;
+      setMessage([summary, ...failures].join(' · '));
+      showToast(summary, failures.length ? 'warning' : 'success');
       window.dispatchEvent(new Event('hp:invalidate'));
     } finally {
       setBusy(false);
@@ -954,31 +815,80 @@ export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
     }
   };
 
-  const uninstall = async (key: string, name: string) => {
-    const ok = await confirmAction({
-      title: t('卸载插件'),
-      description: `${name} (${key}) — ${t('卸载后已收藏和历史记录保留，插件脚本将被移除。')}`,
-      confirmLabel: t('卸载'),
-      danger: true,
-    });
-    if (!ok) return;
-    setBusy(true);
-    try {
-      await api.uninstallSource(key);
-      showToast(t('插件已卸载'), 'success');
-      window.dispatchEvent(new Event('hp:invalidate'));
-    } catch (err) {
-      setMessage(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <>
       <PageHeader title={t('站点')} description={t('安装包、权限与版本由服务端索引校验。')} />
       <MaintenanceStatus />
-      <SourcePackageControls installed={state.data ? installed : undefined} onInstalled={() => window.dispatchEvent(new Event('hp:invalidate'))} />
+      {review ? (
+        <SourcePackageReview
+          item={review}
+          action="install"
+          busy={busy}
+          onConfirm={() => void install()}
+          onCancel={() => {
+            setReview(undefined);
+            setMessage(t('已取消安装，未提交安装请求'));
+          }}
+        />
+      ) : null}
+      {message ? <p role="status">{message}</p> : null}
+      <StateView loading={state.loading} error={state.error} empty={!state.loading && !state.error && !state.data?.length}>
+        {filters.controls}
+        {selecting ? (
+          <SourceSelectionBar visible={visibleInstalled} selected={selected} grouping={grouping} busy={busy}
+            onReview={reviewBatch} message={message}
+            moves={moves} cancel={cancelSelection} choose={setChosen} change={changeSelected} organize={organize} />
+        ) : installed.length > 0 && (
+          <div className="action-row">
+            <button ref={startSelection} type="button" className="chip" disabled={busy || !visibleInstalled.length}
+              onClick={() => { lastRow.current = null; setSelecting(true); }}>{t('批量操作')}</button>
+          </div>
+        )}
+        <ul className="chapter-list source-manager-list">
+          {filters.visible.map((item) => {
+            const href = '/source/' + encodeURIComponent(item.source);
+            const name = String(item.manifest?.name ?? item.source);
+            const removable = canUninstall(item);
+            return (
+              <li key={item.source}>
+                {selecting && item.installed !== false ? (
+                  <label className="remember-filters">
+                    <input type="checkbox" disabled={busy} checked={chosen.includes(item.source)}
+                      onChange={event => {
+                        lastRow.current = event.currentTarget.closest('li');
+                        setChosen(event.target.checked ? [...chosen, item.source] : chosen.filter(id => id !== item.source));
+                      }} />
+                    {name}
+                  </label>
+                ) : <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>{name}</a>}
+                <div className="action-row" style={{ margin: 0 }}>
+                  <span className="chapter-state">
+                    {item.installed === false ? t('未安装') : item.enabled ? t('已启用') : t('已停用')} ·{' '}
+                    {categoryTitle(categoryOf(item))} · {String(item.manifest?.version ?? '')}
+                  </span>
+                  {!selecting && item.installed !== false ? (
+                    <button
+                      type="button"
+                      className={removable ? 'chip danger-action' : 'chip'}
+                      disabled={busy}
+                      onClick={event => {
+                        event.currentTarget.focus({ preventScroll: true });
+                        void changeSelected(removable ? 'uninstall' : !item.enabled, item);
+                      }}
+                    >
+                      {t(removable ? '卸载' : item.enabled ? '停用站点' : '启用站点')}
+                    </button>
+                  ) : null}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </StateView>
+      <details className="browse-tools" open={!state.loading && installed.length === 0}>
+        <summary>{t('安装站点')}</summary>
+        <SourcePackageControls installed={state.data ? installed : undefined} onInstalled={() => window.dispatchEvent(new Event('hp:invalidate'))} />
+      </details>
       <details className="browse-tools">
         <summary>{t('安装站点标识')}</summary>
         <form className="form-row" onSubmit={(e) => void prepare(e)}>
@@ -998,85 +908,6 @@ export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
           </button>
         </form>
       </details>
-      {review ? (
-        <SourcePackageReview
-          item={review}
-          action="install"
-          busy={busy}
-          onConfirm={() => void install()}
-          onCancel={() => {
-            setReview(undefined);
-            setMessage(t('已取消安装，未提交安装请求'));
-          }}
-        />
-      ) : null}
-      {message ? <p role="status">{message}</p> : null}
-      <StateView loading={state.loading} error={state.error} empty={!state.loading && !state.error && !state.data?.length}>
-        {filters.controls}
-        {installed.length > 0 && <div className="action-row">
-          <button type="button" className="chip" disabled={busy} onClick={() => {
-            setSelecting(!selecting);
-            setChosen([]);
-          }}>{selecting ? t('取消') : t('批量操作')}</button>
-          {selecting && <>
-            <button type="button" className="chip" disabled={busy} onClick={() =>
-              setChosen(selected.length === visibleInstalled.length ? [] : visibleInstalled.map(item => item.source))
-            }>{selected.length === visibleInstalled.length ? t('取消全选') : t('全选')}</button>
-            <span>{selected.length} / {visibleInstalled.length}</span>
-            <button type="button" className="chip" disabled={busy || !selected.some(item => !item.enabled)}
-              onClick={() => void changeSelected(true)}>{t('启用站点')}</button>
-            <button type="button" className="chip" disabled={busy || !selected.some(item => item.enabled)}
-              onClick={() => void changeSelected(false)}>{t('停用站点')}</button>
-            <button type="button" className="chip" disabled={busy || !selected.length}
-              onClick={() => void organize('first')}>{t('置顶')}</button>
-            <button type="button" className="chip" disabled={busy || !selected.length}
-              onClick={() => void organize('last')}>{t('置底')}</button>
-            <label className="reader-control-group">{t('选择分类')}
-              <select value={domain} disabled={busy} onChange={event => setDomain(event.target.value)}>
-                <option value="">{t('来源默认')}</option>
-                {domainOrder.map(id => <option key={id} value={id}>{t(categoryLabels[id] ?? id)}</option>)}
-              </select>
-            </label>
-            <button type="button" className="chip" disabled={busy || !selected.length}
-              onClick={() => void organize('category')}>{t('应用')}</button>
-            <button type="button" className="chip danger-action" disabled={busy || !removable.length}
-              onClick={() => void changeSelected('uninstall')}>{t('卸载')}</button>
-          </>}
-        </div>}
-        <ul className="chapter-list">
-          {filters.visible.map((item) => {
-            const href = '/source/' + encodeURIComponent(item.source);
-            const name = String(item.manifest?.name ?? item.source);
-            return (
-              <li key={item.source}>
-                {selecting && item.installed !== false ? (
-                  <label className="remember-filters">
-                    <input type="checkbox" disabled={busy} checked={chosen.includes(item.source)}
-                      onChange={event => setChosen(event.target.checked ? [...chosen, item.source] : chosen.filter(id => id !== item.source))} />
-                    {name}
-                  </label>
-                ) : <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>{name}</a>}
-                <div className="action-row" style={{ margin: 0 }}>
-                  <span className="chapter-state">
-                    {item.installed === false ? t('未安装') : item.enabled ? t('已启用') : t('已停用')} ·{' '}
-                    {categoryTitle(categoryOf(item))} · {String(item.manifest?.version ?? '')}
-                  </span>
-                  {!selecting && item.installed !== false ? (
-                    <button
-                      type="button"
-                      className="chip danger-action"
-                      disabled={busy}
-                      onClick={() => void uninstall(item.source, name)}
-                    >
-                      {t('卸载')}
-                    </button>
-                  ) : null}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      </StateView>
     </>
   );
 }
@@ -1107,81 +938,85 @@ export function SourcePage({
   const browseParams = new URLSearchParams(window.location.search);
   const browseLink = browseParams.get('link') ?? undefined;
   const browseCursor = browseParams.get('cursor') ?? undefined;
-  const initialBrowseView = browseParams.get('view');
   const browseFeed = browseParams.get('feed') ?? undefined;
   const state = useAsync(() => api.source(source), [source], undefined, { cacheKey: 'source:' + source, refreshKey: version });
   const presets = (prefs.settings.rememberedFilters ?? {}) as Record<string,string>;
-  const scope = JSON.stringify([source, browseFeed ?? state.data?.manifest?.defaultFeed ?? '']);
-  const applied = browseLink || ['filters','from','to'].some(key => browseParams.has(key)) ? browseParams : new URLSearchParams(presets[scope]);
-  const browseFilters = applied.get('filters') ?? undefined;
-
-  /* Instant client-side Grid/List toggle without network re-fetching! */
-  const [layoutOverride, setLayoutOverride] = useState<'grid' | 'list' | undefined>(
-    initialBrowseView === 'list' ? 'list' : initialBrowseView === 'grid' ? 'grid' : undefined,
-  );
+  const { current: savedView, change: changeView } = useBrowseView();
+  const layoutOverride = savedView === 'list' || savedView === 'grid' ? savedView : undefined;
   const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
+  const [searchOpened, setSearchOpened] = useState(false);
   useBackDismissable(filterDrawerOpen, () => setFilterDrawerOpen(false));
 
-  const isShortVideoList = state.data?.manifest?.category === 'shortvideo' && (initialBrowseView === 'list' || layoutOverride === 'list');
+  const isShortVideoList = state.data?.manifest?.category === 'shortvideo' && layoutOverride === 'list';
   const sourceInfo = state.data;
-  const canLoadFeed = !suppressFeed && sourceInfo?.enabled === true && sourceInfo.installed !== false &&
+  const feedManifest = sourceInfo?.manifest ?? {};
+  const feeds: DirectoryFeed[] = Array.isArray(feedManifest.feeds) ? feedManifest.feeds : [];
+  const activeFeed = browseFeed ?? openingFeed(feedManifest, prefs.settings.homePreferLatest);
+  const selectedFeed = feeds.find(item => item.key === activeFeed);
+  const directory = !browseLink && sourceInfo?.enabled && sourceInfo.installed !== false ? directoryFields(selectedFeed) : undefined;
+  const scope = JSON.stringify([source, activeFeed]);
+  const declarations = selectedFeed?.options ?? [];
+  const applied = browseLink || ['filters', 'from', 'to'].some(key => browseParams.has(key))
+    ? browseParams : filterPreset(new URLSearchParams(presets[scope]), declarations, directory?.keys);
+  const browseFilters = applied.get('filters') ?? undefined;
+  const activeValues = parseFilters(browseFilters);
+  const directoryOpen = Boolean(directory && (browseParams.get('directory') === '1'
+    || (selectedFeed?.directory?.mode === 'page' && !Object.hasOwn(parseFilters(browseParams.get('filters') ?? ''), directory.item.key))));
+  const canLoadFeed = !directoryOpen && !suppressFeed && sourceInfo?.enabled === true && sourceInfo.installed !== false &&
     (sourceInfo.manifest?.capabilities as Record<string, unknown> | undefined)?.feed === true &&
     (sourceInfo.manifest?.category !== 'shortvideo' || isShortVideoList);
 
   const from = applied.get('from') ?? '';
   const to = applied.get('to') ?? '';
+  const check = useVerifiedFilters({
+    enabled: canLoadFeed && !browseLink, source, feed: activeFeed, version: [version, feedManifest.version],
+    values: activeValues, options: declarations,
+  });
   const feed = useSourceFeed(
     { source, link: browseLink, feed: browseFeed, filters: browseFilters, cursor: browseCursor, limit: 24 },
-    canLoadFeed, prefs.settings.dataSavingMode !== 'super', prefs.settings.incognito === true, version,
+    canLoadFeed && check.ready, prefs.settings.dataSavingMode !== 'super', prefs.settings.incognito === true, version,
     JSON.stringify([from, to]), work => withinWorkDates(work, from, to),
   );
   const { cursor, sentinelRef, moreError, loadingMore, loadMore } = feed;
 
-  function changeView(view: 'grid' | 'list') {
-    const anchor = Array.from(document.querySelectorAll<HTMLElement>('[data-site-card]'))
-      .find(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
-    const top = anchor?.getBoundingClientRect().top;
-    setLayoutOverride(view);
-    if (anchor && top !== undefined) requestAnimationFrame(() => {
-      const target = Array.from(document.querySelectorAll<HTMLElement>('[data-site-card]'))
-        .find(card => card.dataset.siteCard === anchor.dataset.siteCard);
-      if (target) window.scrollBy(0, target.getBoundingClientRect().top - top);
-    });
-  }
+  useCardReturn(Boolean(feed.data));
 
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [credentials, setCredentials] = useState<Record<string, string>>({});
-  const [cookieDraft, setCookieDraft] = useState('');
+  const [accountSite, setAccountSite] = useState<string>();
+  const [accountVersion, refreshAccount] = useState(0);
+  const [managedVersion, refreshManaged] = useState(0);
+  const closeAccount = () => setAccountSite(undefined);
+  const openAccount = () => {
+    setAccountSite(source);
+    refreshAccount(v => v + 1);
+  };
+  useEffect(() => {
+    closeAccount();
+    const events = ['hp:app-locked', 'hp:session-rotated', 'hp:unauthorized', 'hp:before-navigate', 'pagehide'];
+    for (const name of events) window.addEventListener(name, closeAccount);
+    return () => { for (const name of events) window.removeEventListener(name, closeAccount); };
+  }, [source]);
   const [review, setReview] = useState<ReviewSource>();
 
   const sourceSnapshot = useRef<Source | undefined>(undefined);
   if (state.data) sourceSnapshot.current = state.data;
-  const details = state.data ?? sourceSnapshot.current;
+  const details = state.data ?? (sourceSnapshot.current?.source === source ? sourceSnapshot.current : undefined);
   const result = details ? ([details, feed.data ?? { items: [] as ApiWork[] }] as const) : undefined;
   const manifest = details?.manifest ?? {};
   const capabilities = (manifest.capabilities ?? {}) as Record<string, unknown>;
-  const account = manifest.account as
-    | {
-        type?: string;
-        loginUrl?: string;
-        fields?: Array<{ key: string; label: string; hint?: string; secret?: boolean; optional?: boolean }>;
-      }
-    | undefined;
+  const hasAccount = Boolean(details?.installed !== false && details?.enabled && manifest.account);
+  const account = useSiteAccount(source, hasAccount, accountVersion);
+  useBackDismissable(accountSite === source && hasAccount, closeAccount);
   const network = manifest.network as { confirmation?: { selector?: string } } | undefined;
 
-  const run = async (operation: 'enable' | 'update' | 'login' | 'verify', body: Record<string, unknown>) => {
+  const run = async (operation: 'enable' | 'update' | 'verify', body: Record<string, unknown>) => {
     setBusy(true);
     setMessage(t('正在提交…'));
     try {
       const value = await api.sourceAction(source, operation, body);
       if (value.status !== 'completed') throw new Error(t('服务端未确认操作完成'));
       setMessage(t('服务端状态：') + String(value.status));
-      if (operation === 'login') {
-        setCredentials({});
-        setCookieDraft('');
-        showToast(t('登录凭据已保存'), 'success');
-      }
     } catch (error) {
       setMessage(errorMessage(error));
     } finally {
@@ -1226,53 +1061,9 @@ export function SourcePage({
     }
   };
 
-  const login = () => {
-    if (account?.type !== 'cookies') {
-      void run('login', { credentials });
-      return;
-    }
-    try {
-      const parsed = parsePastedCredentials(cookieDraft);
-      if (
-        !parsed ||
-        Object.keys(parsed).length < 1 ||
-        Object.keys(parsed).length > 100 ||
-        Object.values(parsed).some((value) => typeof value !== 'string')
-      ) {
-        throw new Error(t('未识别到有效 Cookie，支持粘贴 JSON、Cookie 请求头或 Netscape 格式。'));
-      }
-      void run('login', { credentials: parsed });
-    } catch (error) {
-      setMessage(errorMessage(error));
-    }
-  };
-
-  const pasteFromClipboard = async () => {
-    try {
-      const clip = await navigator.clipboard.readText();
-      const parsed = parsePastedCredentials(clip);
-      if (!parsed) {
-        setMessage(t('剪贴板中未识别到 Cookie 或键值凭据。'));
-        return;
-      }
-      if (account?.type === 'cookies') {
-        setCookieDraft(JSON.stringify(parsed, null, 2));
-      } else {
-        setCredentials((prev) => ({ ...prev, ...parsed }));
-      }
-      showToast(t('已从剪贴板解析凭据'), 'success');
-    } catch {
-      setMessage(t('浏览器拒绝读取剪贴板，请直接在输入框内粘贴。'));
-    }
-  };
-
   const boards = Array.isArray(manifest.rankings) ? (manifest.rankings as Array<{ key: string; label: string }>) : [];
-  const feeds = Array.isArray(manifest.feeds) ? (manifest.feeds as Array<{ key: string; label: string }>) : [];
-  const activeFeed = browseFeed ?? String(manifest.defaultFeed ?? feeds[0]?.key ?? '');
-  const selectedFeed = (Array.isArray(manifest.feeds) ? manifest.feeds : []).find(
-    (item: { key?: string }) => item.key === activeFeed,
-  ) as { options?: unknown[]; commonFilters?: Record<string, unknown> } | undefined;
-  const hasBrowseFilters = Boolean(selectedFeed?.options?.length || Object.keys(selectedFeed?.commonFilters ?? {}).length);
+  const hasBrowseFilters = Boolean(selectedFeed?.options?.some(item => !directory?.keys.has(item.key))
+    || Object.keys(selectedFeed?.commonFilters ?? {}).length);
 
   useEffect(() => {
     document
@@ -1287,7 +1078,24 @@ export function SourcePage({
   const ungrouped = resultFilter.apply(feed.data?.items ?? []);
   const sourceTitle = pluginText(manifest, String(manifest.name ?? source));
   const currentTab = feeds.find((item) => item.key === activeFeed);
-  const effectiveLayout = layoutOverride ?? (manifest.browseLayout === 'list' ? 'list' : 'grid');
+  const effectiveLayout = layoutOverride ?? defaultLayout(manifest);
+  const filterCount = activeFilterCount(activeValues, declarations, directory?.keys)
+    + Number(!!from) + Number(!!to) + resultFilter.count;
+  const locallyEmpty = resultFilter.count > 0 && !sections.length && !ungrouped.length
+    && Boolean(feed.data?.items.length || feed.data?.sections.some(section => section.items.length));
+  const feedHref = (values: Record<string, unknown>, options: { directory?: boolean; clear?: boolean } = {}) => {
+    const params = new URLSearchParams({ feed: activeFeed, view: effectiveLayout, filters: JSON.stringify(values) });
+    if (options.directory) params.set('directory', '1');
+    if (from && !options.clear) params.set('from', from);
+    if (to && !options.clear) params.set('to', to);
+    return '/source/' + encodeURIComponent(source) + '?' + params;
+  };
+  const clearFilters = () => {
+    resultFilter.reset();
+    const kept = Object.fromEntries(Object.entries(activeValues).filter(([key]) => directory?.keys.has(key)));
+    if (from || to || Object.keys(kept).length !== Object.keys(activeValues).length) navigate(feedHref(kept, { clear: true }));
+    setFilterDrawerOpen(false);
+  };
 
   if (!suppressFeed && details?.enabled && manifest.category === 'shortvideo' && !isShortVideoList) {
     return (
@@ -1302,13 +1110,13 @@ export function SourcePage({
 
   return (
     <>
-      <div className={sourceTitle.length > 12 ? 'source-toolbar long-source-title' : 'source-toolbar'}>
+      <div className={!directoryOpen && sourceTitle.length > 12 ? 'source-toolbar long-source-title' : 'source-toolbar'}>
         <PageHeader
           title={sourceTitle}
           description={t(categoryLabels[String(manifest.category ?? '')] ?? '内容站点') + ' · ' + t(manifest.metadataOnly ? '资料站点' : '站点主页')}
         >
           {manifest.category === 'shortvideo' && isShortVideoList ? (
-            <button type="button" className="chip" onClick={() => setLayoutOverride(undefined)}>
+            <button type="button" className="chip" onClick={() => changeView()}>
               {t('短视频')}
             </button>
           ) : null}
@@ -1327,22 +1135,38 @@ export function SourcePage({
           </button>
         </PageHeader>
 
-        <div className="source-quick-actions" role="toolbar" aria-label={t('站点工具')}>
-          {hasBrowseFilters ? (
+        <div className="source-quick-actions" role="group" aria-label={t('站点工具')}>
+          {directory && !directoryOpen && (
+            <a className="chip" href={feedHref(activeValues, { directory: true })}
+              onClick={event => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}>
+              <DirectoryLabel source={source} manifest={manifest} field={directory.item}
+                choices={check.verified?.get(directory.item.key)} value={activeValues[directory.item.key]} />
+            </a>
+          )}
+          {!directoryOpen && (hasBrowseFilters || resultFilter.controls || filterCount > 0) ? (
             <button type="button" className="chip" onClick={() => setFilterDrawerOpen(true)}>
-              <span className="mobile-browse-only"><NavigationIcon name="scope" /></span><span className="browse-action-label">{t('目录筛选与排序')}</span>
+              <span className="mobile-browse-only"><NavigationIcon name="scope" /></span><span className="browse-action-label">{t('目录筛选与排序')}</span>{filterCount > 0 && ' · ' + filterCount}
             </button>
           ) : null}
           {capabilities.search === true || capabilities.metadataSearch === true ? (
             <a
               className="chip"
-              href={'/search?source=' + encodeURIComponent(source)}
+              href={'/search?source=' + encodeURIComponent(source) + '&view=' + effectiveLayout + (capabilities.search === true ? '' : '&scope=metadata')}
               onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
             >
               <span className="mobile-browse-only"><NavigationIcon name="/search" /></span><span className="browse-action-label">{t('站内搜索')}</span>
             </a>
           ) : null}
-          <button
+          {hasAccount ? (
+            <button
+              type="button"
+              className="chip"
+              onClick={openAccount}
+            >
+              {account.loggedIn ? t('管理账号') : t('站点登录')}
+            </button>
+          ) : null}
+          {!directoryOpen && <><button
             type="button"
             className={`chip ${effectiveLayout === 'grid' ? 'active' : ''}`}
             aria-pressed={effectiveLayout === 'grid'}
@@ -1357,7 +1181,7 @@ export function SourcePage({
             onClick={() => changeView('list')}
           >
             <span className="mobile-browse-only"><NavigationIcon name="list" /></span><span className="browse-action-label">{t('列表视图')}</span>
-          </button>
+          </button></>}
         </div>
       </div>
 
@@ -1375,7 +1199,7 @@ export function SourcePage({
           {feeds.length ? (
             <nav className="feed-tabs" aria-label={t('站点分区')}>
               {feeds.map((item) => {
-                const href = '/source/' + encodeURIComponent(source) + '?feed=' + encodeURIComponent(item.key);
+                const href = '/source/' + encodeURIComponent(source) + '?feed=' + encodeURIComponent(item.key) + '&view=' + effectiveLayout;
                 return (
                   <a
                     key={item.key}
@@ -1390,10 +1214,10 @@ export function SourcePage({
               })}
             </nav>
           ) : null}
-          {capabilities.search === true || capabilities.metadataSearch === true ? (
-            <details id="source-search" className="browse-tools">
+          {!directoryOpen && (capabilities.search === true || capabilities.metadataSearch === true) ? (
+            <details id="source-search" className="browse-tools" onToggle={event => { if (event.currentTarget.open) setSearchOpened(true); }}>
               <summary>{t('站内搜索与筛选')}</summary>
-              <SourceSearchForm key={source} source={source} manifest={manifest} navigate={navigate} />
+              {searchOpened && <SourceSearchForm key={source} source={source} manifest={manifest} navigate={navigate} view={effectiveLayout} />}
             </details>
           ) : null}
         </>
@@ -1407,14 +1231,19 @@ export function SourcePage({
           closeLabel={t('关闭')}
           onClose={() => setFilterDrawerOpen(false)}
         >
+          {resultFilter.controls}
+          <h3>{t('站点条件')}</h3>
           <SourceSearchForm
+            view={effectiveLayout}
             key={'browse:' + source + (browseFeed ?? '') + (browseFilters ?? '')}
             source={source}
             manifest={manifest}
             navigate={navigate}
             browse
             onApplied={() => setFilterDrawerOpen(false)}
+            onReapply={check.issue && check.retry}
           />
+          {filterCount > 0 && <button type="button" className="chip" onClick={clearFilters}>{t('清除全部筛选')}</button>}
         </AdaptiveSheet>
       ) : null}
 
@@ -1493,13 +1322,25 @@ export function SourcePage({
                 </form>
               </details>
             )}
-            {capabilities.feed === true && resultFilter.controls}
-            {capabilities.feed === true ? (
+            {locallyEmpty && <p role="status">
+              {t('已加载的作品中没有符合条件的结果。')}{' '}
+              <button type="button" className="chip" onClick={resultFilter.reset}>{t('清除本组')} · {t('当前结果')}</button>
+            </p>}
+            {directoryOpen && selectedFeed ? !suppressFeed && (
+              <SourceDirectory key={JSON.stringify([source, activeFeed, browseFilters])} source={source}
+                manifest={manifest} feed={selectedFeed} initial={activeValues} open={values => navigate(feedHref(values))} />
+            ) : !check.ready ? (
+              <FilterCheckStatus check={check} label={directory?.keys.has(check.issue?.key ?? '') ? t('站点目录') : t('筛选')}
+                edit={() => {
+                  if (directory?.keys.has(check.issue?.key ?? '')) navigate(feedHref(activeValues, { directory: true }));
+                  else setFilterDrawerOpen(true);
+                }} />
+            ) : capabilities.feed === true ? (
               <StateView
                 loading={feed.loading}
                 error={feed.data ? undefined : feed.error}
                 read={{ source, onRetry: feed.retry }}
-                empty={!feed.loading && !feed.error && !cursor && !ungrouped.length && !sections.length}
+                empty={canLoadFeed && !locallyEmpty && !feed.loading && !feed.error && !cursor && !ungrouped.length && !sections.length}
               >
                 {sections.map((section) => {
                   let sectionIndex: number | undefined;
@@ -1572,7 +1413,7 @@ export function SourcePage({
 
       {result ? (
         <details id="source-management" className="browse-tools source-management-tools">
-          <summary>{t('账号与站点设置')}</summary>
+          <summary>{t('站点设置')}</summary>
           <SourceStatus source={result[0]} manifest={manifest} />
           <div className="action-row">
             <button
@@ -1633,62 +1474,33 @@ export function SourcePage({
             />
           ) : null}
 
-          {details?.enabled === true && account ? (
-            <form
-              className="settings-panel"
-              onSubmit={(event) => {
-                event.preventDefault();
-                login();
-              }}
-            >
-              <div className="section-header" style={{ marginBottom: 12 }}>
-                <h2 style={{ margin: 0 }}>{t('站点登录')}</h2>
-                <button type="button" className="chip" onClick={() => void pasteFromClipboard()}>
-                  {t('从剪贴板解析')}
-                </button>
-              </div>
-              <p>{t('登录信息会经本实例发送给原站，登录会话会保存在本实例。')}</p>
-              {account.type === 'cookies' ? (
-                <>
-                  <p>{t('支持直接粘贴浏览器 Cookie 字符串、JSON 或 Netscape 格式。登录成功后自动清空输入。')}</p>
-                  <label>
-                    {t('Cookie 凭据')}
-                    <textarea
-                      aria-label={t('站点Cookie JSON')}
-                      value={cookieDraft}
-                      onChange={(event) => setCookieDraft(event.target.value)}
-                      autoComplete="off"
-                      spellCheck={false}
-                      rows={5}
-                      required
-                      placeholder={'session_id=...; cf_clearance=...'}
-                    />
-                  </label>
-                </>
-              ) : (
-                account.fields?.map((field) => (
-                  <label key={field.key}>
-                    {pluginText(manifest, field.label)}
-                    <input
-                      type={field.secret ? 'password' : 'text'}
-                      value={credentials[field.key] ?? ''}
-                      onChange={(event) => setCredentials({ ...credentials, [field.key]: event.target.value })}
-                      autoComplete="off"
-                      required={!field.optional}
-                      placeholder={field.hint ? pluginText(manifest, field.hint) : undefined}
-                    />
-                  </label>
-                ))
-              )}
-              <button className="secondary-link" disabled={busy} type="submit">
-                {t('登录站点')}
-              </button>
-            </form>
+          {details?.installed !== false ? (
+            <SourceManagement
+              key={source}
+              source={source}
+              manifest={manifest}
+              enabled={details?.enabled === true}
+              onOpenAccount={hasAccount ? openAccount : undefined}
+              account={account}
+              managedVersion={managedVersion}
+            />
           ) : null}
-
-          {details?.installed !== false ? <SourceManagement key={source} source={source} manifest={manifest} enabled={details?.enabled === true} /> : null}
         </details>
       ) : null}
+
+      {accountSite === source && hasAccount && <SourceAccountSheet
+        key={source}
+        source={source}
+        manifest={manifest}
+        account={account}
+        onClose={closeAccount}
+        onRefresh={() => refreshAccount(v => v + 1)}
+        onUpdated={managed => {
+          refreshAccount(v => v + 1);
+          if (managed) refreshManaged(v => v + 1);
+          feed.retry();
+        }}
+      />}
     </>
   );
 }

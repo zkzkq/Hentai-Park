@@ -1,5 +1,5 @@
 import { uuid } from './uuid.js';
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
 import { api, ApiError, historyScopeKey, request, type DownloadTask, type HistoryEntry, type LocalPage, type OfflineContent } from './api.js';
 import {sharedStateStore, useMediaLifecycle, type ProgressState} from './native.js';
@@ -7,6 +7,7 @@ import { CategoryCatalog } from './app/app-context.js';
 import { FilePicker } from './file-picker.js';
 import { FileActionsDialog } from './file-actions-dialog.js';
 import { t } from './i18n.js';
+import { ReadingChrome } from './reading-chrome.js';
 import { ImageReaderLayout } from './image-reader-layout.js';
 import { cropComicMargins, restoreImage } from './image-transform.js';
 import { MediaSurface } from './media-surface.js';
@@ -56,7 +57,7 @@ function Notice({ error, notice }: { error?: string; notice?: string }) {
   return error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null;
 }
 
-export function LocalImage({ page, onFailure, cropMargins = false, onImageState, onUserRetry }: { page: LocalPage; onFailure?: () => void; cropMargins?: boolean;
+export function LocalImage({ page, onFailure, active = true, cropMargins = false, onImageState, onUserRetry }: { page: LocalPage; active?: boolean; onFailure?: () => void; cropMargins?: boolean;
   onUserRetry?: (page: LocalPage) => void;
   onImageState?: (page: LocalPage, image: HTMLImageElement, ready: boolean) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -64,10 +65,22 @@ export function LocalImage({ page, onFailure, cropMargins = false, onImageState,
   const [canvasReady, setCanvasReady] = useState(false);
   const [error, setError] = useState('');
   const needsCanvas = Boolean(page.transform || cropMargins);
-  useEffect(() => { if (error) onFailure?.(); }, [error, onFailure]);
+  const [aspect, setAspect] = useState<number>();
+  const callback = useRef(onImageState);
+  callback.current = onImageState;
+  useLayoutEffect(() => {
+    const image = imageRef.current;
+    if (!image) return;
+    return () => callback.current?.(page, image, false);
+  }, [page.index, page.url, active]);
+  useEffect(() => { if (active && error) onFailure?.(); }, [active, error, onFailure]);
+  useEffect(() => { if (!active) setCanvasReady(false); }, [active]);
 
+  // Keep the measured height in the document, release the decoded image and canvas.
+  const size = aspect ? { aspectRatio: String(aspect) } : undefined;
+  if (!active) return <div className="authorized-image" style={size} />;
   return (
-    <div className="authorized-image">
+    <div className="authorized-image" style={size}>
       {error && !onFailure ? (
         <p role="alert">
           {error}
@@ -109,12 +122,18 @@ export function LocalImage({ page, onFailure, cropMargins = false, onImageState,
           try {
             if (onImageState) await image.decode();
             if (!image.isConnected) return;
+            let rendered: HTMLImageElement | HTMLCanvasElement = image;
             if (page.transform && canvas.current) {
               restoreImage(canvas.current, image, page.transform);
+              rendered = canvas.current;
               setCanvasReady(true);
             } else if (cropMargins && canvas.current) {
-              setCanvasReady(cropComicMargins(canvas.current, image));
+              const cropped = cropComicMargins(canvas.current, image);
+              if (cropped) rendered = canvas.current;
+              setCanvasReady(cropped);
             }
+            if (onImageState) setAspect(rendered instanceof HTMLCanvasElement
+              ? rendered.width / rendered.height : image.naturalWidth / image.naturalHeight);
             onImageState?.(page, image, true);
           } catch (reason) {
             if (!image.isConnected) return;
@@ -245,36 +264,36 @@ export function OfflinePage({ taskId }: { taskId: string }) {
   const state = useResource<OfflineContent>(
     '/offline/' + encodeURIComponent(taskId) + (allowIncomplete ? '?allowIncomplete=true' : ''),
   );
+  const images = Boolean(!state.error && state.data?.pages.length);
   return (
     <section className="offline-content" aria-label={t('离线内容')}>
-      <header className="page-header">
-        <div>
-          <h1>{t('离线阅读与播放')}</h1>
-          <p>{state.data?.incomplete ? t('正在边下边读，新页面下载完成后可点击刷新加载。') : t('使用本机已完成的下载文件。')}</p>
-        </div>
-        <div className="action-row" style={{ margin: 0 }}>
-          {state.data?.incomplete ? (
-            <button type="button" className="chip" onClick={state.reload}>
-              {t('刷新已下载页')}
-            </button>
-          ) : null}
-          <a className="secondary-link navigation-link" href="/downloads">
-            {t('下载')}
-          </a>
-        </div>
-      </header>
-      {state.error ? (
-        <>
-          <Notice error={state.error} />
-          <button className="chip" onClick={state.reload}>
-            {t('重试本地内容')}
-          </button>
-        </>
-      ) : !state.data ? (
-        <p role="status">{t('正在读取本地文件…')}</p>
-      ) : (
-        <OfflineReader key={taskId} content={state.data} />
-      )}
+      <ReadingChrome key={taskId} active={images}>
+        <header className={images ? 'reader-top offline-heading' : 'page-header'}>
+          <div>
+            <h1>{t('离线阅读与播放')}</h1>
+            <p>{state.data?.incomplete ? t('正在边下边读，新页面下载完成后可点击刷新加载。') : t('使用本机已完成的下载文件。')}</p>
+          </div>
+          <div className="action-row" style={{ margin: 0 }}>
+            {state.data && !state.error && !state.data.incomplete && (
+              <a className="chip" download href={api.downloadExportUrl(taskId, 'raw')}>{t('保存文件')}</a>
+            )}
+            {state.data?.incomplete && (
+              <button type="button" className="chip" onClick={state.reload}>{t('刷新已下载页')}</button>
+            )}
+            <a className="secondary-link navigation-link" href="/downloads">{t('下载')}</a>
+          </div>
+        </header>
+        {state.error ? (
+          <>
+            <Notice error={state.error} />
+            <button className="chip" onClick={state.reload}>{t('重试本地内容')}</button>
+          </>
+        ) : !state.data ? (
+          <p role="status">{t('正在读取本地文件…')}</p>
+        ) : (
+          <OfflineReader content={state.data} />
+        )}
+      </ReadingChrome>
     </section>
   );
 }
@@ -396,8 +415,8 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
   }, [privateMode, saveDecodedPage]);
   // A fetched neighbour is not a read page. A page change may also precede its own decode.
   const imageState = (page: LocalPage, image: HTMLImageElement, ready: boolean) => {
-    if (!image.isConnected) return;
     if (ready) {
+      if (!image.isConnected) return;
       decoded.current.set(page.index, {url: page.url, image});
       saveDecodedPage();
     } else if (decoded.current.get(page.index)?.image === image) {
@@ -454,8 +473,8 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
                     ? {page, generation: privacyGeneration.current} : null;
                   saveDecodedPage();
                 }}
-                renderPage={(index, _active, cropMargins) => (
-                  <LocalImage onFailure={onFailure} key={content.pages[index]!.url + String(cropMargins)} page={content.pages[index]!} cropMargins={cropMargins} onImageState={imageState} onUserRetry={userRetry} />
+                renderPage={(index, visible, cropMargins) => (
+                  <LocalImage active={visible} onFailure={onFailure} key={content.pages[index]!.url + String(cropMargins)} page={content.pages[index]!} cropMargins={cropMargins} onImageState={imageState} onUserRetry={userRetry} />
                 )}
               />
             </div>
@@ -472,14 +491,26 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
   </>;
 }
 
-export function LibraryManagement() {
+export function LibraryManagement({ history }: { history?: HistoryEntry[] }) {
   const categories = useContext(CategoryCatalog);
-  const history = useResource<{ items: HistoryEntry[] }>('/history?limit=200');
   const [name, setName] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [checked, setSelected] = useState<string[]>([]);
+  const recent = history?.slice(0, 200) ?? [];
+  const visible = new Set(recent.map(historyScopeKey));
+  const selected = checked.filter(id => visible.has(id));
+  const selectedEntries = recent.filter(item => selected.includes(historyScopeKey(item)));
+  const selection = JSON.stringify(selectedEntries.map(item => [historyScopeKey(item), item.updatedAt]));
+  const current = useRef('');
+  useLayoutEffect(() => {
+    current.current = selection;
+    return () => { current.current = ''; };
+  }, [selection]);
+  useEffect(() => {
+    if (checked.length !== selected.length) setSelected(selected);
+  }, [history, checked]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
 
   const run = async (action: () => Promise<unknown>) => {
@@ -489,7 +520,6 @@ export function LibraryManagement() {
     try {
       await action();
 
-      history.reload();
       setNotice(t('已保存。'));
     } catch (reason) {
       setError(message(reason));
@@ -519,7 +549,7 @@ export function LibraryManagement() {
           {t('创建分类')}
         </button>
       </form>
-      <Notice error={error || (categories.error ? message(categories.error) : '') || history.error} notice={notice} />
+      <Notice error={error || (categories.error ? message(categories.error) : '')} notice={notice} />
       <ul className="chapter-list">
         {categories.items.map((category, index) => (
           <li key={category.id} style={{ padding: 16 }}>
@@ -598,7 +628,7 @@ export function LibraryManagement() {
       <h2>{t('历史管理')}</h2>
       <p>{t('删除访问记录不会删除收藏或下载文件。')}</p>
       <ul className="chapter-list">
-        {history.data?.items.map((item) => {
+        {recent.map((item) => {
           const id = historyScopeKey(item);
           return (
             <li key={id} style={{ padding: 12 }}>
@@ -624,13 +654,14 @@ export function LibraryManagement() {
           onClick={async () => {
             const ok = await confirmAction({
               title: t('删除所选访问记录？收藏、已读状态和下载文件都会保留。'),
+              description: t('已选 {value0}', { value0: selected.length }),
               confirmLabel: t('删除'),
               danger: true,
             });
             if (ok) {
               void run(async () => {
-                await api.deleteHistoryEntries(selected);
-                changed();
+                if (selection !== current.current) throw new Error(t('选择已变化，请重新确认。'));
+                await api.deleteHistoryEntries(selectedEntries);
                 setSelected([]);
               });
             }
@@ -641,14 +672,19 @@ export function LibraryManagement() {
         </button>
         <button
           className="chip danger-action"
-          disabled={busy}
+          disabled={busy || !history?.length || !!selected.length}
           onClick={async () => {
+            if (!history?.length || selected.length) return;
             const ok = await confirmAction({
               title: t('清空全部访问历史？此操作不删除收藏或下载。'),
+              description: t('将清空 {count} 条访问历史，不受文字搜索或未读筛选限制。', { count: history.length }),
               confirmLabel: t('清空历史'),
               danger: true,
             });
-            if (ok) void run(() => write('/history', 'DELETE', { all: true }));
+            if (ok) void run(async () => {
+              await api.clearHistoryScope(history);
+              setSelected([]);
+            });
           }}
         >
           {t('清空历史')}
@@ -803,7 +839,7 @@ export function SubscriptionUpdates({ navigate }: { navigate: (url: string) => v
 }
 
 /** Zero-Base64 Server-Side Lossless Streaming Export (CBZ with ComicInfo.xml, lossless PDF, or raw media). */
-export function DownloadExtras({ task }: { task: DownloadTask }) {
+export function DownloadExtras({ task, configurePdf }: { task: DownloadTask; configurePdf?: () => void }) {
   const [sharing, setSharing] = useState(false);
   const rawUrl = api.downloadExportUrl(task.taskId, 'raw');
   const loadVideo = useCallback(async (signal: AbortSignal) => {
@@ -826,7 +862,11 @@ export function DownloadExtras({ task }: { task: DownloadTask }) {
           <a className="chip" download href={api.downloadExportUrl(task.taskId, 'cbz')}>
             {t('导出CBZ')}
           </a>
-          <a className="chip" download href={api.downloadExportUrl(task.taskId, 'pdf')}>
+          <a className="chip" download href={api.downloadExportUrl(task.taskId, 'pdf')} onClick={event => {
+            if (!configurePdf || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            configurePdf();
+          }}>
             {t('导出PDF')}
           </a>
         </>
@@ -855,9 +895,10 @@ export function ImportComic() {
     setNotice(t('正在检查漫画文件…'));
     try {
       if (file.size > 256 * 1024 * 1024) throw Error(t('CBZ文件不能超过256MiB。'));
-      await api.importCbzFile(file);
+      const { comicInfoUsed } = await api.importCbzFile(file);
       changed();
-      setNotice(t('漫画已导入（已解析 ComicInfo.xml 元数据），可从下载列表离线打开。'));
+      setNotice(comicInfoUsed ? t('漫画已导入（已解析 ComicInfo.xml 元数据），可从下载列表离线打开。')
+        : t('漫画已导入，可从下载列表离线打开。'));
     } catch (reason) {
       setError(message(reason));
       setNotice('');

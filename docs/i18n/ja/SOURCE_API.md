@@ -203,6 +203,8 @@ searchCommonFilters: { pages: { range: ['min', 'max'] } },
 
 `filterOptions(request)` は候補配列を返します。要求には `scope: 'feed' | 'search'`、`filter`、`values` を含め、一覧には `feed`、検索には任意で `keyword` を渡します。`values` は宣言した直接の親のみで、アカウント情報、設定、他の条件は含めません。親が未選択または空なら子を読み込みません。
 
+フィードは `feeds[].directory` で分類一覧を指定できます。`{option: "category", mode: "page"}` の `option` は同じフィードの `select` または `multi` 項目を参照します。`page` では一覧で選択した後に作品を読み込み、`shortcut` では通常の作品一覧に分類への入口を追加します。依存関係、候補、元の値には引き続き `options` と `filterOptions` を使います。検索、ランキング、権限は変わりません。未指定の場合と旧クライアントでは従来のフィルターを使います。
+
 検索語に依存する候補は `keywordDependent: true` を宣言します。検索語の変更でその項目と子孫をリセットし、他の条件は保持します。`values` の親の値は文字列・数値・真偽値のみで、複数選択の配列は渡せません。取得した名称は固定UI文言ではなく、コンテンツやタグの翻訳機能を利用できます。
 
 候補は最大500件の `{value, label, color?}` です。value は一意の文字列または有限数、label は空でなく制御文字を含まない256文字以内の原サイト名、color は6桁の16進数です。大きな目録は分割して連動させ、黙って切り捨てません。取得した候補名は自動翻訳しません。
@@ -223,7 +225,7 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### ネットワーク
 
 - `network.mode: 'auto'`（既定）：まずネイティブ HTTP を使います。本文のない同一オリジン HTTPS GET / HEAD が Cloudflare チャレンジ、HTTP 403・429、または回復可能な接続エラーを受けた場合は、ブラウザで 1 回再試行します。DNS、TLS、タイムアウト、レスポンスストリーム、通常の 5xx は追加の遅延を避けるためブラウザを起動しません。対象はサイトの宣言済みドメイン内に限られ、同一オリジンとリダイレクトの制限は維持されます。
-- `network.mode: 'native'`: 永続 Cookie と設定済みプロキシでネイティブ HTTP を使用します。Cloudflare を検出した場合は `CLOUDFLARE` を返し、アプリ内で再試行できます。エラーにサイト内の認証 URL がある場合は、確認操作からページを開けます。
+- `network.mode: 'native'`: 永続 Cookie でネイティブ HTTP を使用します。ネイティブアプリではアプリ内のプロキシ設定を優先し、空欄の場合は接続先ごとにシステムのプロキシと除外設定に従います。Web ではサーバーの設定を使用します。Cloudflare を検出した場合は `CLOUDFLARE` を返し、アプリ内で再試行できます。エラーにサイト内の認証 URL がある場合は、確認操作からページを開けます。
 
   文書は宣言済みドメイン内で同じスキームとポートを使って移動できます。未指定のリクエスト `origin` は対象サイト URL から決まります。応答には最終 `url` が残ります。
 
@@ -238,7 +240,9 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### 画像
 
 - `imageNetwork: { mode: 'browser', origin, domains }`：画像ドメインとサブドメインはサイトの Cookie 権限から独立しています。`origin` はサイトまたは画像ドメインに属します。HTTPS 443 と許可ヘッダーを使い、origin がサイトの宣言ドメインに属する場合、同一オリジンの画像でブラウザーのサイトセッションを使用し、別オリジンの画像、外部画像オリジン、動画では認証情報を送らず、許可された画像ドメイン間のリダイレクトに対応します。上限 20 MiB、復号、形式検査、デコード、サイト別キャッシュを維持します。未指定ならネイティブ転送です。 ブラウザーのリダイレクト対応のプラットフォーム制限はメディア権限を参照してください。
-- `imageDecrypt` はドメイン一覧を使わず、固定 UTF-8 `key`/`iv` の AES-CBC（厳密な PKCS#7）、Base64 テキストの巡回 XOR（`type: 'xor'`、1〜256 バイト鍵）、および `base:<key>:<mime>:<urlsafe-base64-ct>` エンベロープ（`type: 'base-envelope'`、SHA-256 導出 AES-256-ECB/PKCS#7）に対応します。通常の画像はそのまま扱い、それ以外は復号後に画像形式を検証してからキャッシュします。
+- `imageDecrypt` はドメイン一覧を使わず、固定 UTF-8 `key`/`iv` の AES-CBC（厳密な PKCS#7）、巡回 XOR（`type: 'xor'`、1〜256 バイトの UTF-8 鍵。`bytes` 省略時は Base64 テキスト全体を巡回 XOR、`bytes` 指定時は生バイナリの先頭 N バイトのみ巡回 XOR）、および `base:<key>:<mime>:<urlsafe-base64-ct>` エンベロープ（`type: 'base-envelope'`、SHA-256 導出 AES-256-ECB/PKCS#7）に対応します。`bytes` を指定する場合（`null` を含む）は 1〜20971520 の整数である必要があり、非整数・数値以外の型・範囲外は無効な設定です。通常の画像はそのまま扱い、それ以外は復号後に画像形式を検証してからキャッシュします。
+- `aes-cbc-file` — URL パスの末尾の最初のドットより前の UTF-8 文字列から MD5 を計算し、16 バイトの結果を AES-128-CBC の鍵と IV に使います。
+- `aes-ecb` — 固定 UTF-8 鍵は 16、24、32 バイトのいずれかです。両方式の既定のパディングは `padding: "pkcs7"`。 `padding: "none"` の場合、暗号文は 16 バイトの倍数にしてください。
 
 ```js
 imageDecrypt: {
@@ -737,6 +741,12 @@ searchLink(url, request) // WorkPage
 `Park.comments.html(html, baseUrl)` はテキスト、改行、リンク、画像、引用を安全な断片へ変換し、実行可能な内容を除去します。`Park.comments.text(text)` は平文中の明示的な HTTP(S) URL をリンクに分離します。`Park.comments.url(value, baseUrl)` は有効な HTTP(S) URL、または null を返します。画像、プロフィール、本文の URL に userinfo を含めてはいけません。フレームワークは構造化データを描画し、原サイトの HTML を実行しません。サイト固有の解析はプラグインで行い、通信は `this.http` を使います。
 
 `resolveContentLink` は正確なホスト、検証済みのパスとパラメーターを識別し、対象外は null を返します。作品は `type: 'work'`、原サイト検索は `type: 'search'`、その他の安全なページは `type: 'external'` を使えます。プロフィール、コメントのアンカー、日付、投稿番号、再生時刻を作品と誤認しないでください。`searchLink` は完全な元 URL を受け取り、検索語、フィルター、分類、ページングを保持して既存の WorkPage を返します。検索語だけを取り出して他の条件を捨てたり、書き込み用エンドポイントへアクセスしたりしないでください。未認識リンクには元ページを開く手段を残します。
+
+## 読み取り専用の動画コメント
+
+`capabilities.danmaku` · `danmaku(workId, {episodeId, context})` → `{items: [{id, time, text, likes?}]}`
+
+内蔵プレーヤーでは初期状態で無効です。有効にしたときだけ作品とエピソードごとに取得します。時刻は各話の冒頭からの秒数です。最大 10,000 件で、安定した文字列 ID と 256 UTF-16 コード単位以内のプレーンテキストを返します。取得失敗時はエラーを投げます。ホストは時刻順に並べて重複を除き、同時に最大 4 件を表示します。
 
 ## 読み取り専用のライブチャット
 

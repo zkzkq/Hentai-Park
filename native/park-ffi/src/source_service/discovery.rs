@@ -21,6 +21,7 @@ pub enum BrowseMethod {
     Detail,
     Related,
     Comments,
+    Danmaku,
     Ranking,
     RankingOptions,
     MetadataSearch,
@@ -71,6 +72,7 @@ impl BrowseMethod {
             Self::Detail => ("detail", 1, 2),
             Self::Related => ("related", 2, 2),
             Self::Comments => ("comments", 2, 2),
+            Self::Danmaku => ("danmaku", 2, 2),
             Self::Ranking => ("ranking", 2, 2),
             Self::RankingOptions => ("rankingOptions", 1, 1),
             Self::MetadataSearch => ("metadataSearch", 1, 2),
@@ -194,60 +196,11 @@ impl SourceService {
         Ok(data.to_string())
     }
     pub fn discovery_sources(&self, request: Arc<Request>) -> Result<String> {
-        let mut result = Vec::new();
-        for entry in self.catalog.installed()? {
-            let call = plugins::budget(&request);
-            call.check()?;
-            match self.catalog.manifest(&entry.key, call) {
-                Ok(manifest) => {
-                    let mut site = json!({
-                        "key":entry.key, "name":manifest["name"], "category":entry.category_override.as_deref().or(manifest["category"].as_str()), "type":manifest["type"], "color":manifest["color"],
-                        "lorebooks":manifest["feeds"].as_array().is_some_and(|feeds| feeds.iter().any(|f| f["key"]=="lorebooks")),
-                        "feed":manifest["feeds"].as_array().is_some_and(|rows| !rows.is_empty()),
-                        "entryFeed":manifest["feeds"].as_array().and_then(|feeds|
-                            feeds.iter().find(|feed| feed["key"] == manifest["defaultFeed"]).or_else(|| feeds.first())),
-                        "description":manifest["description"], "linkPatterns":manifest["linkPatterns"], "idPattern":manifest["idPattern"], "enabled":entry.enabled!=Some(false),
-                        "rankFeed":manifest["feeds"].as_array().and_then(|feeds|
-                            ["rank","toplist","popular"].iter().find_map(|needle| feeds.iter()
-                                .filter_map(|feed| feed["key"].as_str())
-                                .find(|key| key.to_ascii_lowercase().contains(needle)))),
-                        "random":manifest["capabilities"]["random"],
-                        "resolveLink":manifest["capabilities"]["resolveLink"],
-                        "accountRequired":manifest["account"]["required"] == true || manifest["account"]["managedAccount"] == true,
-                        "accountStatus":manifest["capabilities"]["status"],
-                        "reverseOnly":manifest["reverseSearchOnly"],
-                        "search":manifest["capabilities"]["search"],
-                        "detail":manifest["capabilities"]["detail"],
-                        "comments":manifest["capabilities"]["comments"],
-                        "related":manifest["capabilities"]["related"],
-                        "interaction":manifest["capabilities"]["interaction"],
-                        "gameResources":manifest["category"]=="game" && manifest["capabilities"]["gameResources"]==true && manifest["capabilities"]["resolveGameResource"]==true,
-                        "thumbnails":manifest["capabilities"]["thumbnails"],
-                        "subscription":manifest["capabilities"]["subscription"],
-                        "album":manifest["capabilities"]["album"]==true,
-                        "subscriptionUpdates":manifest["capabilities"]["subscriptionUpdates"],
-                        "nativeVideo":manifest["capabilities"]["videos"],
-                        "metadataSearch":manifest["capabilities"]["metadataSearch"],
-                        "metadataDetail":manifest["capabilities"]["metadataDetail"],
-                        "metadataMagnets":manifest["capabilities"]["metadataMagnets"],
-                        "searchSuggestions":manifest["capabilities"]["searchSuggestions"],
-                        "rankings":manifest["capabilities"]["rankings"],
-                        "rankingOnly":manifest["rankingOnly"],
-                        "rankingCategories":manifest["rankings"].as_array().into_iter().flatten()
-                            .filter_map(|board| board["category"].as_str()).collect::<Vec<_>>(),
-                        "metadata":manifest["metadataOnly"], "reverse":manifest["capabilities"]["reverseSearch"],
-                        "reverseCategory":manifest["reverseSearchCategory"], "vpnHint":manifest["network"]["vpnHint"]
-                    });
-                    for key in ["favorites", "favoriteFolders", "favoriteTarget"] {
-                        site[key] = manifest["capabilities"][key].clone();
-                    }
-                    result.push(site);
-                }
-                Err(park_runtime::Error::Cancelled) => return Err(SourceFailure::Cancelled),
-                Err(_) => result.push(json!({"key":entry.key,"unavailable":true})),
-            }
-        }
-        Ok(Value::Array(result).to_string())
+        let sites = self.catalog.discovery_sites(
+            self.persistent_cache.get().unwrap_or(&self.routes.cache),
+            plugins::budget(&request),
+        )?;
+        serde_json::to_string(&sites).map_err(|_| SourceFailure::Parse)
     }
     /// Only the opaque cache partition crosses the host boundary. Never persist
     /// account data, authentication cookies or proxy settings with a feed.
@@ -331,17 +284,41 @@ impl SourceService {
         store: Arc<crate::ProgressStore>,
         request: Arc<Request>,
     ) -> Result<Arc<SourceImages>> {
-        let manifest = self.catalog.manifest(&source, plugins::budget(&request))?;
-        let loader = self.remote_images(&source, &store, &manifest)?;
-        Ok(Arc::new(SourceImages {
-            loader,
+        // Separate host handles can share ImagePool jobs while both screens are alive.
+        // Never keep a loader alive across navigation or reuse a different session.
+        let (manifest, digest) = self
+            .catalog
+            .manifest_with_digest(&source, plugins::budget(&request))?;
+        let context = self.context_hash(&store, &source, &manifest)?;
+        let key = json!([source, digest, context, store.image_cache_limit]).to_string();
+        let lookup = |weak: &std::sync::Weak<SourceImages>| {
+            weak.upgrade()
+                .filter(|it| Arc::ptr_eq(&it.pool, &store.images))
+        };
+        {
+            let covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = covers.get(&key).and_then(lookup) {
+                return Ok(existing);
+            }
+        }
+        // Creating a session can touch disk. Recheck after that I/O without
+        // serializing unrelated sources behind it.
+        let images = Arc::new(SourceImages {
+            loader: self.remote_images(&source, &store, &manifest)?,
             pool: store.images.clone(),
             headers: manifest["imageHeaders"].clone(),
             source,
-            cache: self.routes.cache.clone(),
+            cache: self.persistent_cache.get().unwrap_or(&self.routes.cache).clone(),
             cipher: manifest["imageDecrypt"].clone(),
             limit: store.image_cache_limit,
-        }))
+        });
+        let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+        covers.retain(|_, value| value.strong_count() != 0);
+        if let Some(existing) = covers.get(&key).and_then(lookup) {
+            return Ok(existing);
+        }
+        covers.insert(key, Arc::downgrade(&images));
+        Ok(images)
     }
 }
 

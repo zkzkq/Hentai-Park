@@ -1,0 +1,71 @@
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { t } from '../i18n.js';
+
+type Props = {
+  title: string;
+  value: string;
+  onChange: (value: string) => void;
+  total: number;
+  filtered: boolean;
+  lookup: boolean;
+  children: ReactNode;
+};
+
+/** Collapsing the tools must not reset a filter, an import, or an editor in progress. */
+export function ShelfTools({title, value, onChange, total, filtered, lookup, children}: Props) {
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  return (
+    <div className="shelf-tools">
+      {lookup && (
+        <div className="shelf-lookup">
+          <input type="search" aria-label={title} placeholder={title} value={value} onChange={e => onChange(e.target.value)} />
+          <span className="chapter-state">{t('共 {value0} 项', {value0: total})}</span>
+          <button className={'chip shelf-tool-toggle' + (filtered ? ' active' : '')}
+            aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
+            {t('筛选与管理')}
+          </button>
+        </div>
+      )}
+      <div id={id} className="shelf-tool-panel" data-expanded={!lookup || expanded}>{children}</div>
+    </div>
+  );
+}
+
+export function SelectionExit({ busy, cancel }: { busy: boolean; cancel: () => void }) {
+  return <button type="button" className="chip selection-exit" disabled={busy} onClick={cancel}
+    aria-label={t('取消选择')} title={t('取消选择')}>
+    <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M5 5l14 14M5 19L19 5" />
+    </svg>
+    <span>{t('取消选择')}</span>
+  </button>;
+}
+
+// Keep-alive shelves must not consume Escape behind another page or an open dialog.
+export function useSelectionEscape(active: boolean, cancelSelection: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
+      if (event.target instanceof HTMLElement && event.target.closest('textarea, select, input:not([type=checkbox]), [contenteditable=true]')) return;
+      event.preventDefault();
+      cancelSelection();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, cancelSelection]);
+}
+
+export function useSelectionCancel(active: boolean, setSelected: (keys: string[]) => void) {
+  const origin = useRef<HTMLInputElement | null>(null);
+  const cancelSelection = useCallback(() => {
+    setSelected([]);
+    if (origin.current?.isConnected) {
+      origin.current.focus({ preventScroll: true });
+      origin.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, [setSelected]);
+  useSelectionEscape(active, cancelSelection);
+  return { origin, cancelSelection };
+}

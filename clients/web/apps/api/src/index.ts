@@ -1,12 +1,12 @@
 // 组装实例 API。读取失败经错误处理器或逐站状态返回，验证标识只在响应边界按会话签发。
+import { exportBackup } from './backup.js';
+import { registerBackupRoutes } from './backup-routes.js';
+import { registerHistoryRoutes } from './history-routes.js';
 import {
-  // 根据文件头区分加密归档和旧格式。
-  encryptedBackup,
-  // 导出时在服务端加密，防止明文凭据进入下载响应。
-  sealBackup,
-  // 预览与正式恢复走同一个认证解密入口。
-  openBackup,
-} from './backup-encryption.js';
+    HttpError, CONTROL, appendEvent, bad, bodyObject, boolValue, canonicalJson, categoryScope,
+    conflict, ensureSource, ensureWork, idempotent, identifier, integer, nextCursor, notFound,
+    pageArgs, queryObject, requestKey, sourceKey, stringValue, unavailable, type Query, type Row,
+} from './route-contract.js';
 // 待恢复的站点账号和配置与宿主文件共享卷外密钥，按字段及站点隔离。
 import {volumeKey} from './data-key.js';
 import {readdir,readFile,stat} from 'node:fs/promises';
@@ -24,19 +24,18 @@ import {SourcePackages} from './source-packages.js';
 import {registerSourceManagementRoutes} from './source-management.js';
 import {registerDataRoutes,markContentRead,subscriptionUnread} from './data-service.js';
 import {dirname,join} from 'node:path';
-import {validatePrivateState} from '@hentai-park/source-host';
-import {HostError} from '@hentai-park/source-host';
+import {HostError, browserProgress, type BrowserStage} from '@hentai-park/source-host';
 import {isSourceKey,toPluginError} from '@hentai-park/source-contract';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { createHash, randomUUID } from 'node:crypto';
-import { workCollectionResourceKey, subscriptionResourceKey, downloadTaskId, assertStableDownloadVariant, type EventType, type AggregateType } from '@hentai-park/domain-model';
+import { workCollectionResourceKey, subscriptionResourceKey, downloadTaskId, assertStableDownloadVariant } from '@hentai-park/domain-model';
 import type { SourceOperations } from './source-operations.js';
 import { WebDaemon } from './daemon.js';
+import { SearchSuggestions } from './search-suggestions.js';
 import { AppDatabase, listedChapter } from './database.js';
 import { MediaProxy } from './media.js';
 import type { SourceCatalog } from './catalog.js';
 import {registerAuthorPlaylists} from './author-playlists.js';
-import { exportBackup, importBackup, previewBackupImport, preparePrivateBackup, encodeParkbak, normalizeIncomingBackup } from './backup.js';
 import { DiagnosticsLogger } from './diagnostics-log.js';
 export { DiagnosticsLogger } from './diagnostics-log.js';
 export { diagnosticCode } from '@hentai-park/source-contract';
@@ -45,76 +44,6 @@ import { registerEvents } from './event-stream.js';
 import { installSessions, type SessionOptions } from './session.js';
 import {registerWebPlayerRoutes} from './web-player.js';
 import {sourceContract} from '@hentai-park/source-contract';
-type Row = Record<string, unknown>;
-type Query = Record<string, unknown>;
-function canonicalJson(value:unknown):string {if(Array.isArray(value))return '['+value.map(canonicalJson).join(',')+']';if(value&&typeof value==='object')return '{'+Object.entries(value).filter(([,item])=>item!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>JSON.stringify(key)+':'+canonicalJson(item)).join(',')+'}';return JSON.stringify(value)??'null';}
-class HttpError extends Error {
-    readonly statusCode: number;
-    readonly code: string;
-    readonly retryable: boolean;
-    readonly causeCategory: string;
-    readonly details?: unknown;
-    constructor(statusCode: number, code: string, message: string, causeCategory = 'validation', retryable = false, details?: unknown) {
-        super(message);
-        this.statusCode = statusCode;
-        this.code = code;
-        this.retryable = retryable;
-        this.causeCategory = causeCategory;
-        this.details = details;
-    }
-}
-const bad = (message: string, details?: unknown) => new HttpError(400, 'BAD_REQUEST', message, 'validation', false, details);
-const notFound = (message: string) => new HttpError(404, 'NOT_FOUND', message, 'not_found');
-const conflict = (message: string, details?: unknown) => new HttpError(409, 'CONFLICT', message, 'conflict', false, details);
-const unavailable = (message: string) => new HttpError(503, 'SOURCE_HOST_UNAVAILABLE', message, 'source', true);
-const CONTROL = /[\u0000-\u001f\u007f]/;
-function stringValue(value: unknown, field: string, max = 256): string { if (typeof value !== 'string' || value.length === 0 || value.length > max || CONTROL.test(value))
-    throw bad(`${field} is invalid`); return value; }
-function identifier(value: unknown, field: string, max = 128): string { const result = stringValue(value, field, max); if (!/^[A-Za-z0-9_][A-Za-z0-9._:-]*$/.test(result) || /^(?:https?:)?\/\//i.test(result) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(result))
-    throw bad(`${field} is invalid`); return result; }
-function sourceKey(value: unknown, field = 'source'): string { const result = stringValue(value, field, 100); if (!isSourceKey(result))
-    throw bad(`${field} is invalid`); return result; }
-function bodyObject(value: unknown, allowEmpty = false): Row { if (value === undefined && allowEmpty)
-    return {}; if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw bad('Body must be an object'); return value as Row; }
-function boolValue(value: unknown, field: string, fallback?: boolean): boolean { if (value === undefined && fallback !== undefined)
-    return fallback; if (typeof value !== 'boolean')
-    throw bad(`${field} is invalid`); return value; }
-function finiteNumber(value: unknown, field: string, min = 0, max = Number.MAX_SAFE_INTEGER): number { const result = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN; if (!Number.isFinite(result) || result < min || result > max)
-    throw bad(`${field} is invalid`); return result; }
-function integer(value: unknown, field: string, min = 0, max = Number.MAX_SAFE_INTEGER): number { const result = finiteNumber(value, field, min, max); if (!Number.isSafeInteger(result))
-    throw bad(`${field} is invalid`); return result; }
-function requestKey(request: FastifyRequest, body: Row): string { return stringValue(body.requestKey ?? request.headers['idempotency-key'], 'requestKey', 256); }
-function queryObject(request: FastifyRequest): Query { return (request.query && typeof request.query === 'object' ? request.query : {}) as Query; }
-const CONTENT_CATEGORIES=sourceContract.categories;
-function categoryScope(query:Query):string[]|undefined {
-    let categories:string[]|undefined;
-    if(query.categories!==undefined){
-        if(typeof query.categories!=='string'||query.categories.length>512)throw bad('categories is invalid');
-        categories=query.categories===''?[]:[...new Set(query.categories.split(','))];
-        if(categories.some(value=>!CONTENT_CATEGORIES.includes(value as never)))throw bad('categories is invalid');
-    }
-    if(query.category!==undefined){
-        const category=stringValue(query.category,'category',64);if(!CONTENT_CATEGORIES.includes(category as never))throw bad('category is invalid');
-        categories=categories===undefined?[category]:categories.filter(value=>value===category);
-    }
-    return categories;
-}
-function pageArgs(request: FastifyRequest, defaults = 50): {
-    limit: number;
-    offset: number;
-} { const query = queryObject(request); const limit = query.limit === undefined ? defaults : integer(query.limit, 'limit', 1, 200); const cursor = query.cursor; if (cursor === undefined || cursor === null || cursor === '')
-    return { limit, offset: 0 }; if (typeof cursor !== 'string' || cursor.length > 256 || !/^[A-Za-z0-9_-]+$/.test(cursor))
-    throw bad('cursor is invalid'); const decoded=Buffer.from(cursor,'base64url').toString('utf8');const offset=Number(decoded);if(!/^(0|[1-9][0-9]*)$/.test(decoded)||Buffer.from(decoded).toString('base64url')!==cursor||!Number.isSafeInteger(offset)||offset<0)
-    throw bad('cursor is invalid'); return { limit, offset }; }
-function nextCursor(offset: number, count: number, limit: number): string | null { return count === limit ? Buffer.from(String(offset + count)).toString('base64url') : null; }
-function parseUrl(value: unknown, field: string, max = 4096): string { const raw = stringValue(value, field, max); let url: URL; try {
-    url = new URL(raw);
-}
-catch {
-    throw bad(`${field} is invalid`);
-} if (url.protocol !== 'https:' || url.username || url.password || url.port)
-    throw bad(`${field} is invalid`); return url.toString(); }
 function jsonValue(value: unknown, field: string, maxBytes = 64000): unknown { const encoded = JSON.stringify(value); if (encoded === undefined || Buffer.byteLength(encoded, 'utf8') > maxBytes)
     throw bad(`${field} is invalid`); return value; }
 function sqlValue(value: unknown): string | number | null { return value === null || value === undefined ? null : typeof value === 'string' || typeof value === 'number' ? value : JSON.stringify(value); }
@@ -136,12 +65,25 @@ function recordingState(raw: unknown) {
         (value.stopRequested != null && typeof value.stopRequested !== 'boolean')) {
         return {damaged: true};
     }
-    return {recording: {durationSeconds: value.durationSeconds, stopRequested: value.stopRequested === true}};
+    const recorded = value.recordedSeconds;
+    return {recording: {
+        durationSeconds: value.durationSeconds, maxBytes: value.maxBytes, stopRequested: value.stopRequested === true,
+        recordedSeconds: typeof recorded === 'number' && Number.isFinite(recorded) && recorded >= 0 ? recorded : undefined,
+    }};
 }
 function mapDownload(row: Row) { return { taskId: row.task_id, source: row.source, workId: row.work_id, chapterId: row.chapter_id, ...recordingState(row.recording_json), mediaKind:row.media_kind,workTitle: row.work_title ?? row.work_id, chapterTitle: row.chapter_title ?? row.chapter_id, variant: row.variant, resourceKey: row.resource_key, status: row.status, completedCount: row.completed_count, totalCount: row.total_count, bytes: row.bytes, speed: row.speed ?? null, failureCode: row.failure_code ?? null, retryCount: row.retry_count, recoverable: Boolean(row.recoverable), createdAt: row.created_at, updatedAt: row.updated_at, version: row.version }; }
 function mapSubscription(row: Row,intervalMs:number|null=null) { return { subscriptionId: row.subscription_id, source: row.source, dimension: row.dimension, target: row.target, label: row.label ?? null, resourceKey: row.resource_key, enabled: Boolean(row.enabled), notify: Boolean(row.notify), baseline: row.baseline ?? null, lastSuccess: row.last_success ?? null, nextDue: row.next_due ?? null, lastCheckedAt:row.last_checked_at??null, lastError:row.last_check_success===0?row.last_error_code??'SUBSCRIPTION_CHECK_FAILED':null, intervalMs, failures: row.failures, contextHash: row.context_hash ?? null, updatedAt: row.updated_at, version: row.version }; }
-function migrationTitle(value: unknown): string { return String(value ?? '').toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ''); }
-function migrationChapterNumber(value: unknown): string | undefined { const match = String(value ?? '').match(/(?:^|[^0-9])(?:chapter|ch|episode|ep|vol|volume|part|p)?\s*(\d+(?:\.\d+)?)(?:$|[^0-9])/i); return match?.[1]; }
+function migrationTitle(value: unknown): string {
+    const title = String(value ?? '').toLowerCase();
+    return title.replace(/[\s\p{P}\p{S}]+/gu, (separator, index: number) =>
+        /\d/.test(title[index - 1] ?? '') && /\d/.test(title[index + separator.length] ?? '') ? separator : '');
+}
+function migrationChapterNumber(value: unknown): string | undefined {
+    const title = String(value ?? '');
+    if (/vol(?:ume)?\.?\s*\d+|第\s*[0-9零〇一二两三四五六七八九十百千]+\s*[卷册冊]/i.test(title)) return;
+    const numbers = title.match(/\d+(?:\.\d+)?/g);
+    return numbers?.length === 1 ? numbers[0] : undefined;
+}
 function migrationHasProgress(row: Row): boolean { return row.read_state !== 'unread' || row.page_progress !== null && row.page_progress !== undefined || row.video_position !== null && row.video_position !== undefined || row.text_offset !== null && row.text_offset !== undefined || row.progress_updated_at !== null && row.progress_updated_at !== undefined; }
 function comparisonTitle(title: string): string {
     let plain = title;
@@ -176,26 +118,43 @@ function migrateLibraryRows(db: AppDatabase, from: { source: string; workId: str
     const byKey = (rows: Row[], key: (row: Row) => string | undefined) => { const map = new Map<string, Row[]>(); for (const row of rows) { const value = key(row); if (value) map.set(value, [...(map.get(value) ?? []), row]); } return map; };
     const oldTitle = byKey(oldChapters, row => migrationTitle(row.title)); const newTitle = byKey(newChapters, row => migrationTitle(row.title));
     const oldNumber = byKey(oldChapters, row => migrationChapterNumber(row.title)); const newNumber = byKey(newChapters, row => migrationChapterNumber(row.title));
-    const matched = new Map<string, Row>(); let unmatched = 0;
+    const matched = new Map<string, Row>();
+    const used = new Set<Row>();
+    // Reserve all unambiguous title matches before considering a numeric fallback.
+    for (const [left, right] of [[oldTitle, newTitle], [oldNumber, newNumber]] as const) {
+        for (const [key, candidates] of left) {
+            const targets = right.get(key);
+            if (candidates.length !== 1 || targets?.length !== 1) continue;
+            const id = String(candidates[0]!.chapter_id);
+            const target = targets[0]!;
+            if (matched.has(id) || used.has(target)) continue;
+            matched.set(id, target);
+            used.add(target);
+        }
+    }
+    let unmatched = 0;
     for (const old of oldChapters) {
-        if (!options.progress || !(migrationHasProgress(old) || noteChapterIds.has(String(old.chapter_id)))) continue;
-        const title = migrationTitle(old.title), number = migrationChapterNumber(old.title);
-        const titleMatch = title && oldTitle.get(title)?.length === 1 && newTitle.get(title)?.length === 1 ? newTitle.get(title)![0] : undefined;
-        const numberMatch = !titleMatch && number && oldNumber.get(number)?.length === 1 && newNumber.get(number)?.length === 1 ? newNumber.get(number)![0] : undefined;
-        const target = titleMatch ?? numberMatch;
+        const id = String(old.chapter_id);
+        if (!options.progress || !(migrationHasProgress(old) || noteChapterIds.has(id))) {
+            matched.delete(id);
+            continue;
+        }
+        const target = matched.get(id);
         if (!target) { unmatched++; continue; }
-        matched.set(String(old.chapter_id), target);
-        const oldPage = old.page_progress === null || old.page_progress === undefined ? null : Number(old.page_progress), newPage = target.page_progress === null || target.page_progress === undefined ? null : Number(target.page_progress);
-        const oldPosition = old.video_position === null || old.video_position === undefined ? null : Number(old.video_position), newPosition = target.video_position === null || target.video_position === undefined ? null : Number(target.video_position);
-        const oldOffset = old.text_offset === null || old.text_offset === undefined ? null : Number(old.text_offset), newOffset = target.text_offset === null || target.text_offset === undefined ? null : Number(target.text_offset);
-        const progressAt = String(old.progress_updated_at ?? '') > String(target.progress_updated_at ?? '') ? old.progress_updated_at : target.progress_updated_at;
-        db.db.prepare('UPDATE chapters SET read_state=?,page_progress=?,video_position=?,duration=?,text_offset=?,progress_updated_at=?,version=version+1 WHERE source=? AND work_id=? AND chapter_id=?').run(old.read_state === 'read' || target.read_state === 'read' ? 'read' : String(old.read_state ?? 'unread'), newPage === null ? oldPage : oldPage === null ? newPage : Math.max(newPage, oldPage), newPosition === null ? oldPosition : oldPosition === null ? newPosition : Math.max(newPosition, oldPosition), sqlValue(target.duration ?? old.duration ?? null), newOffset === null ? oldOffset : oldOffset === null ? newOffset : Math.max(newOffset, oldOffset), sqlValue(progressAt || null), to.source, to.workId, String(target.chapter_id));
+        // Keep the entire latest snapshot, including deliberate rewinds and unread resets.
+        if (!migrationHasProgress(old) || (migrationHasProgress(target) &&
+            String(old.progress_updated_at ?? '') <= String(target.progress_updated_at ?? ''))) continue;
+        db.db.prepare('UPDATE chapters SET read_state=?,page_progress=?,video_position=?,duration=?,text_offset=?,progress_updated_at=?,version=version+1 WHERE source=? AND work_id=? AND chapter_id=?')
+            .run(String(old.read_state), sqlValue(old.page_progress), sqlValue(old.video_position),
+                sqlValue(old.duration ?? target.duration), sqlValue(old.text_offset), sqlValue(old.progress_updated_at),
+                to.source, to.workId, String(target.chapter_id));
     }
     if (options.progress) {
         const oldHistory = db.db.prepare('SELECT * FROM history WHERE source=? AND work_id=?').all(from.source, from.workId) as Row[];
         for (const history of oldHistory) {
             const target = history.chapter_id === null || history.chapter_id === undefined ? undefined : matched.get(String(history.chapter_id));
             if (history.chapter_id !== null && history.chapter_id !== undefined && !target) continue;
+            if (target && String(target.progress_updated_at ?? '') >= String(history.updated_at)) continue;
             const chapterId = target ? String(target.chapter_id) : null, scopeKey = JSON.stringify([to.source, to.workId, chapterId]);
             const current = db.db.prepare('SELECT updated_at FROM history WHERE scope_key=?').get(scopeKey) as Row | undefined;
             if (!current || String(history.updated_at) > String(current.updated_at)) db.db.prepare('INSERT INTO history(source,work_id,chapter_id,chapter_title,page,page_count,position,updated_at,scope_key) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET chapter_title=excluded.chapter_title,page=excluded.page,page_count=excluded.page_count,position=excluded.position,updated_at=excluded.updated_at').run(to.source, to.workId, chapterId, sqlValue(history.chapter_title ?? null), sqlValue(history.page ?? null), sqlValue(history.page_count ?? null), sqlValue(history.position ?? null), String(history.updated_at), scopeKey);
@@ -210,32 +169,6 @@ function migrateLibraryRows(db: AppDatabase, from: { source: string; workId: str
     if (removed) db.db.prepare('UPDATE work_collections SET favorite=0,favorited_at=NULL,updated_at=?,version=version+1 WHERE source=? AND work_id=?').run(now, from.source, from.workId);
     return { matched: matched.size, unmatched, removed, categories };
 }
-function appendEvent(db: AppDatabase, eventType: EventType, aggregateType: AggregateType, aggregateId: string, payload: unknown): string { const sequence = Number((db.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS value FROM domain_events').get() as Row).value); const eventVersion = Number((db.db.prepare('SELECT COALESCE(MAX(event_version),0)+1 AS value FROM domain_events WHERE aggregate_type=? AND aggregate_id=?').get(aggregateType, aggregateId) as Row).value); const info=payload&&typeof payload==='object'?payload as Row:{};const row=aggregateType==='download'?db.db.prepare('SELECT version FROM download_tasks WHERE task_id=?').get(aggregateId):aggregateType==='collection'?db.db.prepare('SELECT version FROM work_collections WHERE resource_key=?').get(aggregateId):aggregateType==='subscription'?db.db.prepare('SELECT version FROM subscriptions WHERE subscription_id=?').get(aggregateId):aggregateType==='chapter'&&info.chapterId?db.db.prepare('SELECT version FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(String(info.source),String(info.workId),String(info.chapterId)):aggregateType==='account'&&aggregateId==='app'?db.db.prepare("SELECT CAST(value_json AS INTEGER) AS version FROM app_settings WHERE key='__version'").get():undefined;const aggregateVersion=Number(row?.version??eventVersion);const eventId = randomUUID(); const now = new Date().toISOString(); db.db.prepare('INSERT INTO domain_events(event_id,sequence,event_type,aggregate_type,aggregate_id,aggregate_version,event_version,created_at,payload_json) VALUES(?,?,?,?,?,?,?,?,?)').run(eventId, sequence, eventType, aggregateType, aggregateId, aggregateVersion, eventVersion, now, JSON.stringify(payload)); db.db.prepare('INSERT INTO event_outbox(event_id) VALUES(?)').run(eventId); return eventId; }
-function idempotent<T>(db: AppDatabase, request: FastifyRequest, reply: FastifyReply, operation: string, body: Row, input: unknown, action: () => T, status = 200): T { const key = requestKey(request, body); const fingerprint = createHash('sha256').update(canonicalJson(input)).digest('hex'); db.db.exec('BEGIN IMMEDIATE'); try {
-    const prior = db.db.prepare('SELECT request_fingerprint AS fingerprint,response_status AS status,response_json AS body FROM idempotency_records WHERE operation=? AND request_key=?').get(operation, key) as Row | undefined;
-    if (prior) {
-        if (prior.fingerprint !== fingerprint)
-            throw conflict('Idempotency key reused with different request');
-        db.db.exec('COMMIT');
-        return reply.status(Number(prior.status)).send(JSON.parse(String(prior.body))) as T;
-    }
-    const result = action();
-    db.db.prepare('INSERT INTO idempotency_records(operation,request_key,request_fingerprint,response_status,response_json,created_at) VALUES(?,?,?,?,?,?)').run(operation, key, fingerprint, status, JSON.stringify(result), new Date().toISOString());
-    db.db.exec('COMMIT');
-    reply.status(status);
-    return result;
-}
-catch (error) {
-    try {
-        db.db.exec('ROLLBACK');
-    }
-    catch { /* already rolled back */ }
-    throw error;
-} }
-function ensureSource(db: AppDatabase, source: string): Row { const row = db.db.prepare('SELECT source,manifest_json,enabled,updated_at FROM source_registry WHERE source=?').get(source) as Row | undefined; if (!row)
-    throw notFound('Source not found'); return row; }
-function ensureWork(db: AppDatabase, source: string, workId: string): Row { const row = db.db.prepare('SELECT * FROM works WHERE source=? AND work_id=?').get(source, workId) as Row | undefined; if (!row)
-    throw notFound('Work not found'); return row; }
 export interface ApiOptions extends SessionOptions {
     dataDirectory?:string;
     downloadDir?: string;
@@ -322,7 +255,18 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
       registerSourceLoginRoutes(app, logins, { sessionId: request => sessions.id(request),
         restorePrivate: source => catalog?.restorePrivate(source) ?? Promise.resolve() });
     }
-    if(catalog){chats=new LiveChats(catalog);registerLiveChatRoutes(app,chats,{sessionId:request=>sessions.id(request),valid:request=>sessions.valid(request)});registerContentRoutes(app,catalog,{sessionId:request=>sessions.id(request),signal,media,isBlocked,visible});special=registerSpecialRoutes(app,catalog,db.db,{daemon,sessionId:request=>sessions.id(request),signal,dataDirectory,allowLoopbackAi:sessions.mode==='local'||process.env.WEB_ALLOW_LOCAL_AI==='true'});}
+    if (catalog) {
+      chats = new LiveChats(catalog);
+      registerLiveChatRoutes(app, chats, {sessionId: request => sessions.id(request), valid: request => sessions.valid(request)});
+      registerContentRoutes(app, catalog, {
+        sessionId: request => sessions.id(request), signal, media, isBlocked, visible,
+        suggestions: new SearchSuggestions(db.db, catalog, daemon),
+      });
+      special = registerSpecialRoutes(app, catalog, db.db, {
+        daemon, sessionId: request => sessions.id(request), signal, dataDirectory,
+        allowLoopbackAi: sessions.mode === 'local' || process.env.WEB_ALLOW_LOCAL_AI === 'true',
+      });
+    }
     const pendingWrites = new Map<string,Promise<unknown>>();
     const sourceWrite = async (request:FastifyRequest,reply:FastifyReply,operation:string,body:Row,source:string,action:()=>Promise<Row>) => {
       const key=requestKey(request,body);const pendingKey=JSON.stringify([operation,key]);const fingerprint=createHash('sha256').update(canonicalJson({source,body})).digest('hex');
@@ -404,9 +348,45 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
     });
     app.get('/health', async (request,reply) => {db.db.prepare('SELECT 1').get();const worker=options.workerStatus?.()??'unknown';const ok=worker==='ready';if(!ok)reply.code(503);return {ok,requestId:request.id,database:'ready',worker};});
     app.register(async (router) => {
+        // Progress is ephemeral, scoped to this authenticated session and request.
+        // The browser only receives a stage enum, never the verification target.
+        const steps = new Map<string, Map<string, BrowserStage>>();
+        router.addHook('preHandler', (request, reply, done) => {
+            const id = request.headers['x-request-id'];
+            if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id) ||
+                !/^\/api\/v1\/(works|search|rankings|albums|sources)(\/|$)/.test(request.routeOptions.url ?? '')) return done();
+            const owner = sessions.id(request);
+            let active = true;
+            const clear = () => {
+                active = false;
+                const map = steps.get(owner);
+                map?.delete(id);
+                if (!map?.size) steps.delete(owner);
+            };
+            reply.raw.once('close', clear);
+            reply.raw.once('finish', clear);
+            browserProgress.run(stage => {
+                if (!active) return;
+                const map = steps.get(owner) ?? new Map<string, BrowserStage>();
+                map.set(id, stage);
+                steps.set(owner, map);
+            }, done);
+        });
+        router.get('/browser-progress', async (request, reply) => {
+            reply.header('Cache-Control', 'no-store');
+            const ids = request.headers['x-park-reads'];
+            const map = steps.get(sessions.id(request));
+            if (map && typeof ids === 'string') {
+                for (const id of ids.split(',', 128)) {
+                    const stage = map.get(id);
+                    if (stage) return {id, stage};
+                }
+            }
+            return {};
+        });
         if(catalog)registerAuthorPlaylists(router,db.db,catalog,signal,readSetting,()=>{const prefs=blockPreferences();return row=>isWorkBlocked(row,prefs);});
         registerTranslationRoutes(router,db.db,signal);registerReverseHistoryRoutes(router,{db:db.db,incognito:()=>readSetting('incognito')===true,signal});
-        registerDataRoutes(router,{daemon,db:db.db,downloadDir:options.downloadDir??join(dataDirectory,'downloads')});
+        registerDataRoutes(router,{daemon,signal,db:db.db,downloadDir:options.downloadDir??join(dataDirectory,'downloads')});
         async function snapshotSourceSettings(){let settingsSnapshots:Record<string,{settings:Row;updatedAt:string}>|undefined;if(options.sourceOperations){settingsSnapshots={};for(const row of db.db.prepare('SELECT source,settings_json,updated_at FROM source_settings').all())settingsSnapshots[String(row.source)]={settings:JSON.parse(volumeKey(db.db).open('settings_json:'+row.source,String(row.settings_json))),updatedAt:String(row.updated_at)};for(const row of db.db.prepare('SELECT source,account_json,updated_at FROM source_accounts').all()){const state=JSON.parse(volumeKey(db.db).open('account_json:'+row.source,String(row.account_json)));if(state.settings&&(!settingsSnapshots[String(row.source)]||String(row.updated_at)>=settingsSnapshots[String(row.source)]!.updatedAt))settingsSnapshots[String(row.source)]={settings:state.settings,updatedAt:String(row.updated_at)};}for(const record of options.sourceOperations.host.registry.list()){const current=await options.sourceOperations.host.getSettings(record.source),pending=settingsSnapshots[record.source];if(!pending||current.version>0&&current.updatedAt>pending.updatedAt)settingsSnapshots[record.source]={settings:current.settings,updatedAt:current.updatedAt};}}return settingsSnapshots;}
         if(options.sourceOperations){const packages=new SourcePackages(options.sourceOperations.host,join(dataDirectory,'plugin-management'));registerSourceManagementRoutes(router,options.sourceOperations,{restorePrivate:source=>catalog?.restorePrivate(source)??Promise.resolve(),signal,write:sourceWrite,packages});if(options.dataDirectory&&catalog){const maintenance=new Maintenance(db.db,dataDirectory,signal=>catalog.checkLibraryUpdates(signal),signal=>packages.checkOfficial(signal),options.notifyControl,async()=>exportBackup(db.db,undefined,undefined,await snapshotSourceSettings()));app.addHook('onReady',async()=>maintenance.start());app.addHook('preClose',()=>maintenance.stop());}}
         router.get('/maintenance/backups',async()=>{const names=await readdir(join(dataDirectory,'automatic-backups')).catch(()=>[]);return {items:names.filter(name=>/^backup-\d+-[a-f0-9-]+\.(?:json|hpenc)$/.test(name)).sort().reverse()};});
@@ -444,7 +424,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
 });
         router.get('/sources/:key/rankings/:board/options',async(request)=>{if(!catalog)throw unavailable('catalog unavailable');const params=request.params as Query;return {...await catalog.rankingOptions(sourceKey(params.key),stringValue(params.board,'board',128),signal(request)),requestId:request.id};});
         router.get('/albums/:source',async request=>{if(!catalog)throw unavailable('source host unavailable');const p=request.params as Query,q=queryObject(request);let scope;try{scope=JSON.parse(stringValue(q.scope,'scope',16384));}catch{throw bad('invalid album scope');}const result=await catalog.album({source:sourceKey(p.source),scope,cursor:q.cursor===undefined?undefined:stringValue(q.cursor,'cursor',256)},sessions.id(request),signal(request));return {...result,items:(result.items as Row[]).map(row=>({...row,blocked:isBlocked(row),media:(row.media as Row[]).map(item=>({...item,hiddenByPreferences:readSetting('hidePreviews')===true&&item.previewOnly===true}))})),requestId:request.id};});
-        router.get('/rankings',async(request)=>{if(!catalog)throw unavailable('catalog unavailable');const query=queryObject(request);let options:Record<string,unknown>|undefined;if(query.options!==undefined){try{options=JSON.parse(stringValue(query.options,'options',16384));if(!options||typeof options!=='object'||Array.isArray(options))throw new Error();}catch{throw bad('options must be an object');}}const src=sourceKey(query.source);const res=await catalog.rankings({source:src,board:stringValue(query.board,'board',128),options,cursor:query.cursor===undefined?undefined:stringValue(query.cursor,'cursor',256),limit:query.limit===undefined?24:integer(query.limit,'limit',1,200)},signal(request));return {...res,items:catalog.presentRankingItems(src,res.items,sessions.id(request)),requestId:request.id};});
+        router.get('/rankings',async(request)=>{if(!catalog)throw unavailable('catalog unavailable');const query=queryObject(request);let options:Record<string,unknown>|undefined;if(query.options!==undefined){try{options=JSON.parse(stringValue(query.options,'options',16384));if(!options||typeof options!=='object'||Array.isArray(options))throw new Error();}catch{throw bad('options must be an object');}}const src=sourceKey(query.source);const res=await catalog.rankings({source:src,board:stringValue(query.board,'board',128),options,cursor:query.cursor===undefined?undefined:stringValue(query.cursor,'cursor',256),limit:query.limit===undefined?24:integer(query.limit,'limit',1,200)},signal(request));return {...res,items:catalog.presentRankingItems(src,res.items,sessions.id(request),isBlocked),requestId:request.id};});
         router.get('/works', async (request) => {
           const query=queryObject(request);const source=query.source===undefined?undefined:sourceKey(query.source);
           if(catalog&&source){
@@ -461,7 +441,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           const rows=db.db.prepare(`SELECT * FROM works ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...values,limit,offset) as Row[];
           return {items:presentWorks(request,visible(rows.map(mapWork))),page:{limit,nextCursor:nextCursor(offset,rows.length,limit)},requestId:request.id};
         });
-        router.get('/works/:source/:workId', async (request) => { const params = request.params as Query; const source = sourceKey(params.source); const workId = stringValue(params.workId, 'workId',512); if(catalog){const work=await catalog.detail(source,workId,signal(request),sessions.id(request),visible);return {...present(request,work),blocked:isBlocked(work),requestId:request.id};} const work=mapWork(ensureWork(db,source,workId));return {...present(request,work),blocked:isBlocked(work),requestId:request.id}; });
+        router.get('/works/:source/:workId', async (request) => { const params = request.params as Query; const source = sourceKey(params.source); const workId = stringValue(params.workId, 'workId',512); if(catalog){const work=await catalog.detail(source,workId,signal(request),sessions.id(request),visible,queryObject(request).shortSummary==='true');return {...present(request,work),blocked:isBlocked(work),requestId:request.id};} const work=mapWork(ensureWork(db,source,workId));return {...present(request,work),blocked:isBlocked(work),requestId:request.id}; });
         router.get('/works/:source/:workId/chapters',async(request)=>{const params=request.params as Query;const source=sourceKey(params.source);const workId=stringValue(params.workId,'workId',512);if(catalog&&!db.db.prepare('SELECT 1 FROM works WHERE source=? AND work_id=?').get(source,workId))await catalog.detail(source,workId,signal(request));const work=ensureWork(db,source,workId);if(catalog){const value=catalog.work(source,workId);if(value.voiceRoot&&typeof value.voiceRoot==='object'&&(value.voiceRoot as Row).type==='directory'){const query=queryObject(request);const limit=query.limit===undefined?50:integer(query.limit,'limit',1,200);return {...await catalog.voiceDirectory(source,workId,query.directoryId===undefined?undefined:stringValue(query.directoryId,'directoryId',512),query.cursor===undefined?undefined:stringValue(query.cursor,'cursor',256),limit,signal(request)),requestId:request.id};}if(!db.db.prepare('SELECT 1 FROM chapters WHERE source=? AND work_id=?').get(source,workId))await catalog.detail(source,workId,signal(request));}const {limit,offset}=pageArgs(request);const chapterFilter=JSON.parse(String(work.metadata_json??'{}')).presentation==='work'?" AND json_extract(node_metadata_json,'$.postMediaId') IS NULL AND COALESCE(json_extract(node_metadata_json,'$.postText'),0)<>1":'';const rows=db.db.prepare(`SELECT * FROM chapters WHERE source=? AND work_id=? AND ${listedChapter}`+chapterFilter+' ORDER BY sort,chapter_id LIMIT ? OFFSET ?').all(source,workId,limit,offset) as Row[];return {items:rows.map(row=>({source:row.source,workId:row.work_id,chapterId:row.chapter_id,title:row.title,sort:row.sort,readState:row.read_state,pageProgress:row.page_progress??null,videoPosition:row.video_position??null,duration:row.duration??null,progressUpdatedAt:row.progress_updated_at??null,version:row.version,...(row.node_type?{nodeType:row.node_type}:{})})),page:{limit,nextCursor:nextCursor(offset,rows.length,limit)},requestId:request.id};});
         router.post('/works/:source/:workId/chapters/read-state',(request,reply)=>{
           const params=request.params as Query,source=sourceKey(params.source),workId=stringValue(params.workId,'workId',512),body=bodyObject(request.body);
@@ -471,6 +451,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           if(new Set(chapters.map(row=>row.chapterId)).size!==chapters.length)throw bad('chapters contains duplicate IDs');
           const readState=body.readState;
           return idempotent(db,request,reply,'chapters.read-state',body,{source,workId,chapters,readState},()=>{
+            if (readSetting('incognito') === true) throw conflict('Read state is paused');
             ensureWork(db,source,workId);
             for(const chapter of chapters){const row=db.db.prepare(`SELECT version,node_type FROM chapters WHERE source=? AND work_id=? AND chapter_id=? AND ${listedChapter}`).get(source,workId,chapter.chapterId);if(!row)throw notFound('Chapter not found');if(row.node_type==='directory'||row.node_type==='other')throw bad('Chapter is not consumable');if(Number(row.version)!==chapter.version)throw conflict('Chapter version conflict');}
             const items=chapters.map(chapter=>{db.db.prepare(`UPDATE chapters SET read_state=$state, version=version+1, progress_updated_at=$now,
@@ -496,7 +477,8 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           }
           const result = await catalog.reader(source, workId, chapterId, sessions.id(request), signal(request), query.preferOffline === 'true');
           const liveChatAvailable = !('offlineCandidate' in result) && catalog.manifest(source).capabilities?.liveChat === true;
-          return {...result, liveChatAvailable, requestId: request.id};
+          const danmakuAvailable = !('offlineCandidate' in result) && catalog.manifest(source).capabilities?.danmaku === true;
+          return {...result, liveChatAvailable, danmakuAvailable, requestId: request.id};
         };
         router.get('/articles/:source/:workId/media/:mediaId',async request=>{if(!catalog)throw unavailable('source host unavailable');const p=request.params as Query;const source=sourceKey(p.source),workId=stringValue(p.workId,'workId',512);await catalog.detail(source,workId,signal(request));if(isBlocked(catalog.work(source,workId))&&queryObject(request).showBlocked!=='true')throw new HttpError(403,'BLOCKED','Content blocked','validation');return {...await catalog.articleMedia(source,workId,stringValue(p.mediaId,'mediaId',512),sessions.id(request),signal(request)),requestId:request.id};});
         router.get('/reader/:source/:workId/:chapterId', reader); 
@@ -547,50 +529,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           return idempotent(db,request,reply,'library.migrate',body,{from,to,options},()=>{const result=migrateLibraryRows(db,from,to,options);appendEvent(db,'collection.changed','collection',workCollectionResourceKey({source:to.source,id:to.workId}),{source:to.source,workId:to.workId,migration:true});if(result.removed)appendEvent(db,'collection.changed','collection',workCollectionResourceKey({source:from.source,id:from.workId}),{source:from.source,workId:from.workId,migration:true,removed:true});return {...result,from,to,requestId:request.id};});
         });
         router.get('/library', async (request) => { const { limit, offset } = pageArgs(request); const rows = db.db.prepare('SELECT * FROM work_collections ORDER BY updated_at DESC LIMIT ? OFFSET ?').all(limit, offset) as unknown as Row[]; return { items: rows.map((row) => ({ source: row.source, workId: row.work_id, favorite: Boolean(row.favorite), favoritedAt: row.favorited_at ?? null, categoryIds: JSON.parse(String(row.category_ids_json ?? '[]')), updatedAt: row.updated_at, version: row.version })), page: { limit, nextCursor: nextCursor(offset, rows.length, limit) }, requestId: request.id }; });
-        const saveHistory = async (request: FastifyRequest, reply: FastifyReply) => {
-            const params = request.params as Query;
-            const body = bodyObject(request.body);
-            if (readSetting('incognito') === true || (body.authorEpoch!==undefined && body.authorEpoch!==String(readSetting('__authorPrivacyGeneration')??0))) return {saved:false,reason:'INCOGNITO',requestId:request.id};
-            const source = sourceKey(params.source ?? body.source);
-            const workId = stringValue(params.workId ?? body.workId, 'workId', 512);
-            const work = ensureWork(db, source, workId);
-            if (work.category === 'live') return {saved:false,reason:'LIVE',requestId:request.id};
-            const chapter = params.chapterId ?? body.chapterId;
-            const input = {
-                source, workId,
-                chapterId: chapter == null ? null : stringValue(chapter, 'chapterId',512),
-                chapterTitle: body.chapterTitle == null ? null : stringValue(body.chapterTitle, 'chapterTitle',512),
-                page: body.page == null ? null : integer(body.page,'page'),
-                pageCount: body.pageCount == null ? null : integer(body.pageCount,'pageCount',1),
-                position: body.position == null ? null : finiteNumber(body.position,'position'),
-                duration: body.duration === undefined ? null : finiteNumber(body.duration,'duration',0,31536000),
-                textOffset: body.textOffset == null ? null : integer(body.textOffset,'textOffset',0,2000000),
-                version: body.version === undefined ? undefined : integer(body.version,'version',1),
-            };
-            const fingerprint = createHash('sha256').update(canonicalJson(input)).digest('hex');
-            return daemon.forward(request,reply,'history',{...input,requestKey:requestKey(request,body),requestId:request.id,fingerprint});
-        };
-        router.get('/history', async (request) => {
-          const query=queryObject(request),{limit,offset}=pageArgs(request);
-          if(query.resume!==undefined&&query.resume!=='true'&&query.resume!=='false')throw bad('resume is invalid');
-          if(query.uniqueWorks!==undefined&&query.uniqueWorks!=='true'&&query.uniqueWorks!=='false')throw bad('uniqueWorks is invalid');
-          const resume=query.resume==='true',uniqueWorks=query.uniqueWorks==='true',categories=categoryScope(query);
-          if(resume&&categories!==undefined)throw bad('resume cannot be combined with category filters');
-          if(resume&&uniqueWorks)throw bad('resume cannot be combined with uniqueWorks');
-          const source=query.source===undefined?undefined:sourceKey(query.source),workId=query.workId===undefined?undefined:stringValue(query.workId,'workId',512);
-          if(resume&&(!source||!workId)||!resume&&(source!==undefined||workId!==undefined))throw bad('source and workId require resume=true');
-          const join=resume?'JOIN':'LEFT JOIN';
-          const where=resume?" WHERE h.source=? AND h.work_id=? AND h.chapter_id IS NOT NULL AND h.chapter_id<>'' AND (c.node_type IS NULL OR c.node_type NOT IN ('directory','other'))":categories===undefined?'':categories.length?' WHERE w.category IN ('+categories.map(()=>'?').join(',')+')':' WHERE 0';
-          const workJoin=categories===undefined?'LEFT JOIN works w ON w.source=h.source AND w.work_id=h.work_id ':'JOIN works w ON w.source=h.source AND w.work_id=h.work_id ';
-          const columns='h.*,COALESCE(h.chapter_title,c.title) AS resolved_chapter_title,c.node_type,c.duration,c.read_state,w.title AS work_title,w.cover AS work_cover,w.media_kind AS work_media_kind,w.category AS work_category,w.metadata_json AS work_metadata_json';
-          const from=' FROM history h '+workJoin+join+' chapters c ON c.source=h.source AND c.work_id=h.work_id AND c.chapter_id=h.chapter_id'+where;
-          const sql=uniqueWorks?'SELECT * FROM (SELECT '+columns+',ROW_NUMBER() OVER (PARTITION BY h.source,h.work_id ORDER BY h.updated_at DESC,h.rowid DESC) AS work_rank'+from+') WHERE work_rank=1 ORDER BY updated_at DESC LIMIT ? OFFSET ?':'SELECT '+columns+from+' ORDER BY h.updated_at DESC LIMIT ? OFFSET ?';
-          const rows=db.db.prepare(sql).all(...(resume?[source!,workId!]:categories??[]),limit,offset) as unknown as Row[];
-          const sid=sessions.id(request);
-          return {items:rows.map(row=>{const wMeta=row.work_metadata_json?JSON.parse(String(row.work_metadata_json)) as Row:{};const presented=catalog&&row.work_title?catalog.presentWork({source:row.source,workId:row.work_id,cover:row.work_cover,coverAvailable:wMeta.coverAvailable,presentation:wMeta.presentation},sid):{};return {source:row.source,workId:row.work_id,workTitle:row.work_title??null,mediaKind:row.work_media_kind??null,category:row.work_category??null,coverAuthorization:(presented as Row).coverAuthorization,chapterId:row.chapter_id??null,chapterTitle:row.resolved_chapter_title??null,nodeType:row.node_type??null,page:row.page??null,pageCount:row.page_count??null,position:row.position??null,duration:row.duration??null,readState:row.read_state??null,updatedAt:row.updated_at};}),page:{limit,nextCursor:nextCursor(offset,rows.length,limit)},requestId:request.id};
-        });
-        router.patch('/history/:source/:workId/:chapterId', saveHistory);
-        router.post('/history', saveHistory);
+        registerHistoryRoutes(router, {db, daemon, catalog, sessionId: request => sessions.id(request), readSetting});
         const streamMediaFetch = async (token: string, request: FastifyRequest, reply: FastifyReply, resource?: string) => {
             const remote = await media.fetch(token, request.headers as unknown as HeadersInit, request.method, resource, sessions.id(request), signal(request));
             const grantSignal = remote.signal;
@@ -651,13 +590,19 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
             const now=new Date().toISOString(),key=workCollectionResourceKey({source,id:workId});
             const favoritedAt=nextFavorite?(current?.favorite?current.favorited_at:now):null;
             db.db.prepare('INSERT INTO work_collections(source,work_id,favorite,favorited_at,category_ids_json,updated_at,resource_key) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source,work_id) DO UPDATE SET favorite=excluded.favorite,favorited_at=excluded.favorited_at,category_ids_json=excluded.category_ids_json,updated_at=excluded.updated_at,version=version+1').run(source,workId,nextFavorite?1:0,favoritedAt,JSON.stringify(nextCategories),now,key);
-            appendEvent(db,'collection.changed','collection',key,{source,workId,favorite:nextFavorite,categoryIds:nextCategories});
+            const eventId=appendEvent(db,'collection.changed','collection',key,{source,workId,favorite:nextFavorite,categoryIds:nextCategories});
             const saved=db.db.prepare('SELECT version FROM work_collections WHERE source=? AND work_id=?').get(source,workId)!;
-            return {source,workId,favorite:nextFavorite,favoritedAt,categoryIds:nextCategories,version:Number(saved.version),updatedAt:now,requestId:request.id};
+            return {source,workId,favorite:nextFavorite,favoritedAt,categoryIds:nextCategories,version:Number(saved.version),updatedAt:now,eventId,requestId:request.id};
           });
         });
         router.get('/downloads', async (request) => {
           const {limit, offset} = pageArgs(request);
+          const q = queryObject(request);
+          const filtered = [q.source, q.workId, q.chapterId, q.variant].some(value => value !== undefined);
+          const identity = filtered ? [
+            sourceKey(q.source), stringValue(q.workId, 'workId', 512),
+            stringValue(q.chapterId, 'chapterId', 512), stringValue(q.variant, 'variant', 128),
+          ] : [];
           const rows = db.db.prepare(`SELECT t.*, w.media_kind, w.title AS work_title, w.cover, w.metadata_json,
               c.title AS chapter_title, c.sort AS chapter_sort,
               COALESCE(h.updated_at,c.progress_updated_at) AS last_read_at
@@ -665,7 +610,8 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
             LEFT JOIN works w ON w.source=t.source AND w.work_id=t.work_id
             LEFT JOIN chapters c ON c.source=t.source AND c.work_id=t.work_id AND c.chapter_id=t.chapter_id
             LEFT JOIN history h ON h.source=t.source AND h.work_id=t.work_id AND h.chapter_id=t.chapter_id
-            ORDER BY t.created_at DESC, t.task_id LIMIT ? OFFSET ?`).all(limit, offset) as Row[];
+            ${filtered ? 'WHERE t.source=? AND t.work_id=? AND t.chapter_id=? AND t.variant=?' : ''}
+            ORDER BY t.created_at DESC, t.task_id LIMIT ? OFFSET ?`).all(...identity, limit, offset) as Row[];
           const sid = sessions.id(request);
           const items = rows.map(row => {
             const meta = storedObject(row.metadata_json) ?? {};
@@ -678,11 +624,73 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           });
           return {items, page:{limit, nextCursor:nextCursor(offset, rows.length, limit)}, requestId:request.id};
         });
-        router.post('/recordings',async(request,reply)=>{const body=bodyObject(request.body);if(body.confirmed!==true)throw conflict('Explicit recording confirmation required');const source=sourceKey(body.source),workId=stringValue(body.workId,'workId',512),chapterId=stringValue(body.chapterId,'chapterId',512),durationSeconds=integer(body.durationSeconds,'durationSeconds',1,3600),maxBytes=integer(body.maxBytes??536870912,'maxBytes',1048576,2147483648);const work=ensureWork(db,source,workId);if(work.category!=='live'||!catalog?.manifest(source).capabilities?.videos)throw new HttpError(422,'UNSUPPORTED','Native live media required','source');if(!db.db.prepare('SELECT 1 FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId))throw notFound('Chapter not found');const variant='recording-'+createHash('sha256').update(requestKey(request,body)).digest('hex').slice(0,20);return idempotent(db,request,reply,'recordings.create',body,{source,workId,chapterId,durationSeconds,maxBytes},()=>{const taskId=downloadTaskId({source,workId,chapterId,variant}),now=new Date().toISOString();db.db.prepare('INSERT INTO download_tasks(task_id,source,work_id,chapter_id,variant,resource_key,idempotency_key,status,created_at,updated_at,recording_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(taskId,source,workId,chapterId,variant,taskId,taskId,'queued',now,now,JSON.stringify({durationSeconds,maxBytes}));appendEvent(db,'download.statusChanged','download',taskId,{taskId,source,workId,chapterId,recording:true});return {...mapDownload(db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId) as Row),requestId:request.id};},202);});
+        router.post('/recordings',async(request,reply)=>{const body=bodyObject(request.body);if(body.confirmed!==true)throw conflict('Explicit recording confirmation required');const source=sourceKey(body.source),workId=stringValue(body.workId,'workId',512),chapterId=stringValue(body.chapterId,'chapterId',512),durationSeconds=integer(body.durationSeconds,'durationSeconds',1,3600),maxBytes=integer(body.maxBytes??536870912,'maxBytes',1048576,2147483648);const work=ensureWork(db,source,workId);if(work.category!=='live'||!catalog?.manifest(source).capabilities?.videos)throw new HttpError(422,'UNSUPPORTED','Native live media required','source');if(!db.db.prepare('SELECT 1 FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId))throw notFound('Chapter not found');const variant='recording-'+createHash('sha256').update(requestKey(request,body)).digest('hex').slice(0,20);return idempotent(db,request,reply,'recordings.create',body,{source,workId,chapterId,durationSeconds,maxBytes},()=>{const taskId=downloadTaskId({source,workId,chapterId,variant}),now=new Date().toISOString();db.db.prepare('INSERT INTO download_tasks(task_id,source,work_id,chapter_id,variant,resource_key,idempotency_key,status,created_at,updated_at,recording_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(taskId,source,workId,chapterId,variant,taskId,taskId,'queued',now,now,JSON.stringify({durationSeconds,maxBytes,recordedSeconds:0}));appendEvent(db,'download.statusChanged','download',taskId,{taskId,source,workId,chapterId,recording:true});return {...mapDownload(db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId) as Row),requestId:request.id};},202);});
         router.post('/recordings/:id/stop',async(request,reply)=>{const body=bodyObject(request.body),taskId=stringValue((request.params as Query).id,'id',4096);return idempotent(db,request,reply,'recordings.stop',body,{taskId},()=>{const row=db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId);if(!row?.recording_json)throw notFound('Recording not found');if(!['queued','running','paused','failed'].includes(String(row.status))||row.status==='failed'&&!db.db.prepare("SELECT 1 FROM download_files WHERE task_id=? AND status='completed' LIMIT 1").get(taskId))throw conflict('Recording cannot be stopped');const recording=JSON.parse(String(row.recording_json));recording.stopRequested=true;db.db.prepare("UPDATE download_tasks SET recording_json=?,status=CASE WHEN status IN ('paused','failed') THEN 'queued' ELSE status END,version=version+1,updated_at=? WHERE task_id=?").run(JSON.stringify(recording),new Date().toISOString(),taskId);appendEvent(db,'download.statusChanged','download',taskId,{taskId,stopRequested:true});return {...mapDownload(db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId) as Row),requestId:request.id};});});
-        router.post('/downloads', async (request, reply) => { const body = bodyObject(request.body); const source = sourceKey(body.source); const workId = stringValue(body.workId, 'workId',512); const chapterId = stringValue(body.chapterId, 'chapterId',512); const variant = stringValue(body.variant ?? 'original', 'variant', 128); if(!/^[A-Za-z0-9._-]+$/.test(variant))throw bad('variant is invalid'); assertStableDownloadVariant(variant); const downloadWork=ensureWork(db,source,workId);if(downloadWork.category==='live')throw new HttpError(422,'UNSUPPORTED','Live media cannot be archived','source');const node=db.db.prepare('SELECT node_type FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId);if(node?.node_type==='directory')throw bad('Select individual files inside the directory');if (!db.db.prepare('SELECT 1 FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source, workId, chapterId))
-            throw notFound('Chapter not found'); return idempotent(db, request, reply, 'downloads.create', body, { source, workId, chapterId, variant }, () => { const existing = db.db.prepare('SELECT * FROM download_tasks WHERE source=? AND work_id=? AND chapter_id=? AND variant=?').get(source, workId, chapterId, variant) as Row | undefined; if (existing)
-            return { ...mapDownload(existing), requestId: request.id }; const now = new Date().toISOString(); const taskId = downloadTaskId({source,workId,chapterId,variant}); const resourceKey = taskId; db.db.prepare('INSERT INTO download_tasks(task_id,source,work_id,chapter_id,variant,resource_key,idempotency_key,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(taskId, source, workId, chapterId, variant, resourceKey, taskId, 'queued', now, now); const prior=db.db.prepare("SELECT COALESCE(MAX(aggregate_version),0) AS version FROM domain_events WHERE aggregate_type='download' AND aggregate_id=?").get(taskId)!;if(Number(prior.version)>0)db.db.prepare('UPDATE download_tasks SET version=? WHERE task_id=?').run(Number(prior.version)+1,taskId);appendEvent(db, 'download.statusChanged', 'download', taskId, { taskId, resourceKey, source, workId, chapterId, variant }); return { ...mapDownload(db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId) as Row), requestId: request.id }; }); });
+        function videoChapter(source: string, workId: string, chapterId: string) {
+            const work = ensureWork(db,source,workId);
+            const chapter = db.db.prepare('SELECT node_type, node_metadata_json FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId);
+            if (!chapter) throw notFound('Chapter not found');
+            if (work.media_kind !== 'video' || work.category === 'live' || (chapter.node_type && chapter.node_type !== 'video')
+                || JSON.parse(String(work.metadata_json ?? '{}')).presentation === 'post'
+                || JSON.parse(String(chapter.node_metadata_json ?? '{}')).postMediaId) {
+                throw bad('Chapter does not support video line selection');
+            }
+        }
+        router.get('/downloads/lines', async request => {
+            const query = queryObject(request);
+            const source = sourceKey(query.source);
+            const workId = stringValue(query.workId, 'workId', 512);
+            const chapterId = stringValue(query.chapterId, 'chapterId', 512);
+            videoChapter(source, workId, chapterId);
+            if (!catalog) throw notFound('Source not available');
+            const items = await catalog.downloadLines(source, workId, chapterId, signal(request));
+            return { items, requestId: request.id };
+        });
+        router.post('/downloads', async (request, reply) => {
+            const body = bodyObject(request.body);
+            const source = sourceKey(body.source);
+            const workId = stringValue(body.workId, 'workId',512);
+            const chapterId = stringValue(body.chapterId, 'chapterId',512);
+            const variant = stringValue(body.variant ?? 'original', 'variant', 128);
+            if (!/^[A-Za-z0-9._-]+$/.test(variant)) throw bad('variant is invalid');
+            assertStableDownloadVariant(variant);
+            const downloadWork = ensureWork(db,source,workId);
+            if (downloadWork.category === 'live') throw new HttpError(422,'UNSUPPORTED','Live media cannot be archived','source');
+            const node = db.db.prepare('SELECT node_type FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId);
+            if (!node) throw notFound('Chapter not found');
+            if (node.node_type === 'directory') throw bad('Select individual files inside the directory');
+            const lineKey = body.lineKey === undefined ? undefined : stringValue(body.lineKey,'lineKey',64);
+            const existingTask = () => db.db.prepare('SELECT * FROM download_tasks WHERE source=? AND work_id=? AND chapter_id=? AND variant=?')
+                .get(source,workId,chapterId,variant) as Row | undefined;
+            if (lineKey !== undefined) {
+                if (!/^[0-9a-f]{64}$/.test(lineKey) || variant !== 'original') throw bad('Invalid media choice');
+                videoChapter(source, workId, chapterId);
+                if (!existingTask()) {
+                    if (!catalog) throw notFound('Source not available');
+                    const lines = await catalog.downloadLines(source,workId,chapterId,signal(request));
+                    if (!lines.some(item => item.key === lineKey)) throw conflict('Video line changed');
+                    videoChapter(source,workId,chapterId);
+                }
+            }
+            // A preferred line changes the task plan, never the identity of the downloaded chapter.
+            const input = { source, workId, chapterId, variant, ...(lineKey ? {lineKey} : {}) };
+            return idempotent(db,request,reply,'downloads.create',body,input,() => {
+                const existing = existingTask();
+                if (existing) {
+                    if (lineKey && existing.line_key !== lineKey) throw conflict('Download already exists on another line');
+                    return { ...mapDownload(existing), requestId: request.id };
+                }
+                const now = new Date().toISOString();
+                const taskId = downloadTaskId({source,workId,chapterId,variant});
+                const resourceKey = taskId;
+                db.db.prepare('INSERT INTO download_tasks(task_id,source,work_id,chapter_id,variant,resource_key,idempotency_key,status,created_at,updated_at,line_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+                    .run(taskId, source, workId, chapterId, variant, resourceKey, taskId, 'queued', now, now, lineKey ?? null);
+                const prior = db.db.prepare("SELECT COALESCE(MAX(aggregate_version),0) AS version FROM domain_events WHERE aggregate_type='download' AND aggregate_id=?").get(taskId)!;
+                if (Number(prior.version) > 0) db.db.prepare('UPDATE download_tasks SET version=? WHERE task_id=?').run(Number(prior.version)+1,taskId);
+                appendEvent(db,'download.statusChanged','download',taskId,{taskId, resourceKey, source, workId, chapterId, variant});
+                return { ...mapDownload(db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId) as Row), requestId:request.id };
+            });
+        });
         const downloadTransition = (operation: string, allowed: readonly string[], target: string) => router.post(`/downloads/:id/${operation}`, async (request, reply) => { const taskId = stringValue((request.params as Query).id, 'id', 4096); const body = bodyObject(request.body, true); return idempotent(db, request, reply, `downloads.${operation}`, body, { taskId }, () => { const task = db.db.prepare('SELECT * FROM download_tasks WHERE task_id=?').get(taskId) as Row | undefined; if (!task)
             throw notFound('Download task not found'); const status = String(task.status); if (!allowed.includes(status))
             throw conflict(`Download task cannot ${operation} from ${status}`); if (operation === 'retry' && !Boolean(task.recoverable))
@@ -818,48 +826,10 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
             identifier(key, 'settingKey', 128);if(key.startsWith('__'))throw bad('settingKey is reserved');
             db.db.prepare('INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at').run(key, JSON.stringify(value), now);
         } const version = current + 1; db.db.prepare("INSERT INTO app_settings(key,value_json,updated_at) VALUES('__version',?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(version), now); if(Object.keys(suppliedSettings).some(key=>key==='incognito'||key.startsWith('block')||key==='hidePreviews'))catalog?.invalidateHome(); appendEvent(db, 'account.updated', 'account', 'app', { keys: Object.keys(suppliedSettings), version }); return { settings: readMergedSettings(), version, updatedAt: now, requestId: request.id }; }); });
-        const buildBackupPayload = async (include?: string[], protectedFile=false) => {
-          if(!protectedFile&&include?.some(name=>['accounts','cookies','tavernConnectionSecrets'].includes(name)))
-            throw bad('Encrypted backup required');
-          let snapshots:Record<string,Row>|undefined;
-          if(options.sourceOperations&&(include?.includes('accounts')||include?.includes('cookies'))){snapshots={};for(const row of db.db.prepare('SELECT source,account_json FROM source_accounts').all())snapshots[String(row.source)]=JSON.parse(volumeKey(db.db).open('account_json:'+row.source,String(row.account_json)));for(const record of options.sourceOperations.host.registry.list()){const state=await options.sourceOperations.host.exportPrivateState(record.source,{includeAccounts:include.includes('accounts'),includeCookies:include.includes('cookies')});snapshots[record.source]={...state,...snapshots[record.source]};}}
-          const settingsSnapshots=(!include||include.includes('sourceSettings'))?await snapshotSourceSettings():undefined;
-          const backup=exportBackup(db.db,include,snapshots,settingsSnapshots,include?.includes('tavernConnectionSecrets')?await special?.connections.exportSecrets():undefined);
-          if(Buffer.byteLength(JSON.stringify(backup))>128*1024*1024-4096)throw Object.assign(bad('Backup exceeds 128MiB; export fewer partitions'),{statusCode:413});
-          return backup;
-        };
-        router.post('/backup/export',async(request)=>{const body=bodyObject(request.body,true);if(body.include!==undefined&&(!Array.isArray(body.include)||body.include.some(value=>typeof value!=='string')))throw bad('include is invalid');return buildBackupPayload(body.include as string[]|undefined);});
-        router.get('/backup/export-file',async(request,reply)=>{const q=queryObject(request);const include=typeof q.include==='string'&&q.include?q.include.split(','):undefined;const backup=await buildBackupPayload(include);const buf=encodeParkbak(backup);const stamp=new Date().toISOString().slice(0,10);return reply.type('application/gzip').header('content-disposition',`attachment; filename="hentai-park-${stamp}.parkbak"`).send(buf);});
-        router.post('/backup/export-file',async(request,reply)=>{
-          const body=bodyObject(request.body);
-          const {include,password,format}=body;
-          if(!Array.isArray(include)||include.some(name=>typeof name!=='string')||!['parkbak','json'].includes(String(format)))throw bad('Invalid backup options');
-          const encrypt=typeof password==='string'&&password.length>0;
-          if(!encrypt&&(body.plaintext!==true||password!==undefined))throw bad('Backup password required');
-          const backup=await buildBackupPayload(include,encrypt);
-          const data=format==='parkbak'?encodeParkbak(backup):Buffer.from(JSON.stringify(backup));
-          const bytes=encrypt?await sealBackup(data,format==='parkbak'?'parkbak':'json',password):data;
-          if(bytes.length>128*1024*1024-4096)throw new HttpError(413,'BAD_REQUEST','Backup too large','validation');
-          return reply.type('application/octet-stream').header('cache-control','private, no-store').send(bytes);
+        registerBackupRoutes(router, {
+          db, sourceOperations: options.sourceOperations, connections: special?.connections,
+          snapshotSourceSettings, invalidateHome: () => catalog?.invalidateHome(),
         });
-        const connectionSecrets=async(backup:unknown)=>{const rows=bodyObject(backup).tavernConnectionSecrets;if(rows===undefined)return undefined;if(!special){if(Array.isArray(rows)&&rows.length===0)return [];throw bad('Model credential storage is unavailable');}return special.connections.prepareEncryptedSecrets(rows);};
-        const unpackIncomingBackup=async(request:FastifyRequest)=>{
-          if(Buffer.isBuffer(request.body)){return {body:{requestKey:request.headers['idempotency-key']},normalized:normalizeIncomingBackup(request.body,db.db)};}
-          const body=bodyObject(request.body);
-          if(typeof body.parkbakBase64==='string'){
-            let bytes:Buffer=Buffer.from(body.parkbakBase64,'base64');
-            if(bytes.length>128*1024*1024)throw bad('Backup too large');
-            if(encryptedBackup(bytes)){
-              try{bytes=await openBackup(bytes,body.password,volumeKey(db.db).backupKey());}
-              catch{throw new HttpError(400,'BACKUP_DECRYPT_FAILED','Invalid backup or password','validation');}
-            }
-            return {body:{requestKey:body.requestKey},normalized:normalizeIncomingBackup(bytes,db.db)};
-          }
-          if(Buffer.byteLength(JSON.stringify(body))>128*1024*1024)throw bad('Backup too large');
-          return {body,normalized:normalizeIncomingBackup(body.backup,db.db)};
-        };
-        router.post('/backup/import/preview',{bodyLimit:Math.ceil(128*1024*1024/3)*4+4096},async(request)=>{if(!Buffer.isBuffer(request.body)){const body=bodyObject(request.body);if(Object.keys(body).some(key=>!['backup','parkbakBase64','password'].includes(key)))throw bad('Unexpected preview field');}const {normalized}=await unpackIncomingBackup(request);await preparePrivateBackup(db.db,normalized,validatePrivateState);const encrypted=await connectionSecrets(normalized);return {...previewBackupImport(db.db,normalized,encrypted),requestId:request.id};});
-        router.post('/backup/import',{bodyLimit:Math.ceil(128*1024*1024/3)*4+4096},async(request,reply)=>{const {body,normalized}=await unpackIncomingBackup(request);await preparePrivateBackup(db.db,normalized,validatePrivateState);const encrypted=await connectionSecrets(normalized);return idempotent(db,request,reply,'backup.import',body,normalized,()=>{const result=importBackup(db.db,normalized,encrypted);catalog?.invalidateHome();appendEvent(db,'account.updated','account','app',{restored:true});return {...result,requestId:request.id};});});
         router.get('/diagnostics', async (request) => { const sourceCount = Number((db.db.prepare('SELECT COUNT(*) AS count FROM source_registry').get() as Row).count); const taskCount = Number((db.db.prepare("SELECT COUNT(*) AS count FROM download_tasks WHERE status NOT IN ('completed','cancelled')").get() as Row).count); return { api: { status: 'ok' }, database: { status: 'ok', userVersion: Number((db.db.prepare('PRAGMA user_version').get() as Row).user_version) }, worker: options.workerStatus?.() ?? 'unknown', sources: { count: sourceCount }, downloads: { pending: taskCount }, runtime:options.runtimeDiagnostics?.(), sensitiveFieldsRedacted: true, requestId: request.id }; });
         router.get('/diagnostics/logs', async (request) => { const q = queryObject(request); const limit = q.limit === undefined ? 200 : integer(q.limit, 'limit', 1, 500); return { items: await logger.list(limit), sensitiveFieldsRedacted: true, requestId: request.id }; });
         router.delete('/diagnostics/logs', async (request) => { await logger.clear(); return { cleared: true, requestId: request.id }; });

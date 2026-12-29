@@ -228,7 +228,7 @@ impl SourceService {
         };
         let cache = self.routes.cache.clone();
         let disk = park_media::image_disk::ImageCacheEntry::new(
-            &cache,
+            self.persistent_cache.get().unwrap_or(&self.routes.cache),
             &source,
             &identity,
             &Value::Null,
@@ -258,7 +258,7 @@ impl SourceService {
                             &source,
                             "subscription.mediaChunk",
                             &[resource.clone(), json!(offset)],
-                            Invocation::child(Duration::from_secs(45), token),
+                            Invocation::child(Duration::from_secs(45), token).foreground(),
                             Some(&entry.sha256),
                         )
                         .map_err(|_| park_media::Error::Unavailable)?;

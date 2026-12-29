@@ -5,6 +5,8 @@ mod collections;
 pub(crate) use collections::download_imports;
 mod extras;
 mod folders;
+mod library;
+mod read_marks;
 mod reader;
 mod site_settings;
 mod sites;
@@ -81,6 +83,8 @@ fn source_error(error: SourceFailure) -> &'static str {
     match error {
         SourceFailure::LoginRequired => "需要登录",
         SourceFailure::ConfirmationRequired | SourceFailure::FirewallBlocked => "站点验证暂未完成",
+        SourceFailure::AddressRejected => "解析地址被安全策略拒绝，请检查 DNS 或代理",
+        SourceFailure::Proxy => "代理连接失败，请检查代理设置",
         SourceFailure::AccessDenied => "访问受限，请在原站检查权限",
         SourceFailure::Network | SourceFailure::Dns | SourceFailure::Connection => "网络连接失败",
         SourceFailure::ReceiveTimeout | SourceFailure::Timeout => "请求超时",
@@ -156,52 +160,43 @@ fn pill_button(text: &str, action: impl Fn() + 'static) -> gtk::Button {
 
 fn semantic_icon(domain: &str, media_kind: &str) -> &'static str {
     match domain {
-        "asmr" => "🎧",
-        "novel" | "doujin" | "gallery" | "illustration" => "📖",
-        "game" | "onlineGame" => "🎮",
-        "anime" | "jav" | "adult" | "shortvideo" | "aiDrama" | "recording" | "live" => "🎬",
-        "feed" => "📰",
+        "asmr" => "audio-headphones-symbolic",
+        "novel" | "doujin" | "gallery" | "illustration" => "accessories-dictionary-symbolic",
+        "game" | "onlineGame" => "input-gaming-symbolic",
+        "anime" | "jav" | "adult" | "shortvideo" | "aiDrama" | "recording" | "live" => {
+            "video-x-generic-symbolic"
+        }
+        "feed" => "text-x-generic-symbolic",
         _ => match media_kind {
-            "voice" => "🎧",
-            "novel" | "comic" => "📖",
-            "game" => "🎮",
-            "video" => "🎬",
-            "article" => "📰",
-            _ => "📖",
+            "voice" => "audio-headphones-symbolic",
+            "novel" | "comic" => "accessories-dictionary-symbolic",
+            "game" => "input-gaming-symbolic",
+            "video" => "video-x-generic-symbolic",
+            "article" => "text-x-generic-symbolic",
+            _ => "accessories-dictionary-symbolic",
         },
     }
 }
 
-fn make_cover_placeholder(width: i32, height: i32, domain: &str, media_kind: &str) -> gtk::Label {
-    let ph = gtk::Label::new(Some(semantic_icon(domain, media_kind)));
-    ph.set_size_request(width, height);
-    ph.set_halign(gtk::Align::Center);
-    ph.set_valign(gtk::Align::Center);
-    ph.add_css_class("park-placeholder");
-    ph
+fn make_cover_placeholder(width: i32, height: i32, domain: &str, media_kind: &str) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    container.set_size_request(width, height);
+    container.set_halign(gtk::Align::Center);
+    container.set_valign(gtk::Align::Center);
+    container.add_css_class("park-placeholder");
+    let icon = gtk::Image::from_icon_name(semantic_icon(domain, media_kind));
+    icon.set_pixel_size((width.min(height) / 3).clamp(20, 42));
+    icon.set_hexpand(true);
+    icon.set_vexpand(true);
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    container.append(&icon);
+    container
 }
 
-fn skeleton_card(width: i32, height: i32) -> gtk::Box {
-    let card = column(6);
-    card.add_css_class("park-skeleton");
-    card.set_size_request(width + 16, -1);
-    let thumb = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    thumb.set_size_request(width, height);
-    thumb.add_css_class("park-skeleton-thumb");
-    let line1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    line1.set_size_request((width as f64 * 0.85) as i32, 12);
-    line1.set_halign(gtk::Align::Start);
-    line1.add_css_class("park-skeleton-line");
-    let line2 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    line2.set_size_request((width as f64 * 0.55) as i32, 10);
-    line2.set_halign(gtk::Align::Start);
-    line2.add_css_class("park-skeleton-line");
-    card.append(&thumb);
-    card.append(&line1);
-    card.append(&line2);
-    card
+fn grid_columns(app: &App, automatic: u32) -> u32 {
+    app.pref_i64("gridColumns").filter(|n| (2..=4).contains(n)).map_or(automatic, |n| n as u32)
 }
-
 // Replacing the request invalidates queued completions, including those that
 // already returned from Rust while the GTK main context was busy.
 #[derive(Clone, Default)]
@@ -247,6 +242,7 @@ impl Scope {
 enum Tab {
     Discover,
     Library,
+    Downloads,
     Sites,
     More,
 }
@@ -259,6 +255,7 @@ struct Page {
     scope: Scope,
     focus_search: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     refresh_action: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    return_focus: Option<glib::WeakRef<gtk::Widget>>,
 }
 
 impl Page {
@@ -303,6 +300,7 @@ struct Shell {
     tab_buttons: RefCell<HashMap<Tab, gtk::Button>>,
     toast_box: gtk::Box,
     toast_gen: Cell<u64>,
+    library: RefCell<std::rc::Weak<library::Shelf>>,
 }
 
 impl Shell {
@@ -310,9 +308,9 @@ impl Shell {
         let current = self.active_tab.get();
         for (&tab, btn) in self.tab_buttons.borrow().iter() {
             if tab == current {
-                btn.add_css_class("park-tab-active");
+                btn.add_css_class("park-sidebar-active");
             } else {
-                btn.remove_css_class("park-tab-active");
+                btn.remove_css_class("park-sidebar-active");
             }
         }
     }
@@ -355,6 +353,7 @@ impl Shell {
             title: title.to_owned(),
             focus_search: Rc::new(RefCell::new(None)),
             refresh_action: Rc::new(RefCell::new(None)),
+            return_focus: gtk::prelude::GtkWindowExt::focus(&self.window).map(|w| w.downgrade()),
         };
         self.stack.add_child(&page.scroll);
         self.stack.set_visible_child(&page.scroll);
@@ -408,8 +407,15 @@ impl Shell {
             page.clear_hooks();
             self.stack.remove(&page.scroll);
             clear(&page.body);
+            self.sync_header();
+            if let Some(widget) = page
+                .return_focus
+                .and_then(|w| w.upgrade())
+                .filter(|w| w.is_mapped() && w.is_sensitive())
+            {
+                widget.grab_focus();
+            }
         }
-        self.sync_header();
     }
 
     fn switch_tab(self: &Rc<Self>, tab: Tab) {
@@ -429,16 +435,21 @@ impl Shell {
         }
         match tab {
             Tab::Discover => sites::discover(self.clone()),
-            Tab::Library => library(self.clone(), true),
+            Tab::Library => library::open(self.clone()),
+            Tab::Downloads => {
+                let page = self.page(&self.tr("下载"), true);
+                page.scroll.set_vscrollbar_policy(gtk::PolicyType::Never);
+                crate::media::mount_downloads(&self.window, self.app.clone(), &page.body);
+            }
             Tab::Sites => sites::manage(self.clone()),
             Tab::More => collections::open(self.clone()),
         }
     }
 
-    fn open_library_history(self: &Rc<Self>) {
-        self.active_tab.set(Tab::Library);
-        self.sync_tab_styles();
-        library(self.clone(), false);
+    fn favorite_changed(&self, source: &str, id: &str, added: bool) {
+        if let Some(library) = self.library.borrow().upgrade() {
+            library.changed(source, id, added);
+        }
     }
 
     fn toast(&self, message: &str) {
@@ -656,6 +667,7 @@ fn attach_work_menu(
                         .await;
                         match res {
                             Ok(Ok(undo)) => {
+                            s.favorite_changed(&undo.source,&undo.work,desired);
                                 let msg = s.tr(if desired {
                                     "加入收藏"
                                 } else {
@@ -670,9 +682,15 @@ fn attach_work_menu(
                                     };
                                     let (st, s2) = (store_undo.clone(), s_undo.clone());
                                     glib::spawn_future_local(async move {
-                                        let _ =
-                                            gio::spawn_blocking(move || st.undo_favorite(u)).await;
-                                        s2.toast(&s2.tr("已恢复"));
+                            let (u_source,u_work,was_favorite) = (u.source.clone(),u.work.clone(),u.was_favorite);
+                                match gio::spawn_blocking(move || st.undo_favorite(u)).await {
+                                Ok(Ok(true)) => {
+                                    s2.favorite_changed(&u_source,&u_work,was_favorite);
+                                    s2.toast(&s2.tr("已恢复"));
+                                }
+                                Ok(Ok(false)) => s2.toast(&s2.tr("内容已更改，无法撤销")),
+                                    _ => s2.toast(&s2.tr("操作失败，请重试")),
+                                }
                                     });
                                 });
                             }
@@ -817,30 +835,55 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     window.set_icon_name(Some("io.github.twobirdsfly.HentaiPark"));
 
     let overlay = gtk::Overlay::new();
-    let layout = column(0);
+    let layout = row(0);
     let bar = gtk::HeaderBar::new();
+    let sidebar_toggle = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .active(true)
+        .tooltip_text(&state.tr("导航"))
+        .build();
+    bar.pack_start(&sidebar_toggle);
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
     back.set_tooltip_text(Some(&state.tr("返回")));
     bar.pack_start(&back);
     window.set_titlebar(Some(&bar));
 
-    let nav = row(8);
-    nav.add_css_class("park-nav-bar");
-    let nav_scroll = gtk::ScrolledWindow::builder()
-        .child(&nav)
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .propagate_natural_height(true)
-        .build();
-    layout.append(&nav_scroll);
+    let sidebar = column(4);
+    sidebar.add_css_class("park-sidebar");
+    sidebar.set_width_request(200);
+    sidebar.set_hexpand_set(true);
+    sidebar.set_hexpand(false);
+    sidebar.set_vexpand(true);
+    let sidebar_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    {
+        let sb = sidebar.clone();
+        let sep = sidebar_sep.clone();
+        sidebar_toggle.connect_toggled(move |btn| {
+            let visible = btn.is_active();
+            sb.set_visible(visible);
+            sep.set_visible(visible);
+        });
+    }
+    layout.append(&sidebar);
+    layout.append(&sidebar_sep);
 
     let stack = gtk::Stack::new();
+    stack.set_hexpand(true);
     stack.set_vexpand(true);
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(120);
     layout.append(&stack);
 
     overlay.set_child(Some(&layout));
+
+    let browser_step = gtk::Label::new(None);
+    browser_step.set_halign(gtk::Align::Center);
+    browser_step.set_valign(gtk::Align::End);
+    browser_step.set_margin_bottom(80);
+    browser_step.set_can_target(false);
+    browser_step.add_css_class("card");
+    browser_step.set_visible(false);
+    overlay.add_overlay(&browser_step);
 
     // Keep the window usable while preventing an unfocused desktop window
     // from exposing titles and covers in screen previews. This is an explicit
@@ -894,6 +937,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
                 .title(app.tr("解锁"))
                 .default_width(360)
                 .build();
+            dialog.set_titlebar(Some(&gtk::HeaderBar::new()));
             let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
             body.set_margin_start(24);
             body.set_margin_end(24);
@@ -973,6 +1017,11 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
             let Some(window) = weak_window.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            let stage = app.browser.progress();
+            if let Some(message) = stage {
+                browser_step.set_label(&app.tr(message));
+            }
+            browser_step.set_visible(stage.is_some());
             let delay = app.pref_i64("appLockAfter").unwrap_or(0);
             if !locked.get()
                 && !window.is_active()
@@ -1008,6 +1057,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         tab_buttons: RefCell::new(HashMap::new()),
         toast_box,
         toast_gen: Cell::new(0),
+        library: RefCell::default(),
     });
 
     {
@@ -1025,22 +1075,54 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     let s = shell.clone();
     back.connect_clicked(move |_| s.pop());
 
-    for (tab, key) in [
-        (Tab::Discover, "发现"),
-        (Tab::Library, "书库"),
-        (Tab::Sites, "站点管理"),
-        (Tab::More, "更多"),
+    for (tab, key, icon) in [
+        (Tab::Discover, "发现", "view-grid-symbolic"),
+        (Tab::Library, "书库", "starred-symbolic"),
+        (Tab::Downloads, "下载", "folder-download-symbolic"),
+        (Tab::Sites, "站点管理", "preferences-system-network-symbolic"),
+        (Tab::More, "更多", "view-more-symbolic"),
     ] {
         let s = shell.clone();
-        let btn = pill_button(&shell.tr(key), move || s.switch_tab(tab));
+        let item = row(10);
+        let img = gtk::Image::from_icon_name(icon);
+        img.set_pixel_size(16);
+        let text = gtk::Label::new(Some(&shell.tr(key)));
+        text.set_xalign(0.0);
+        item.append(&img);
+        item.append(&text);
+        let btn = gtk::Button::builder().child(&item).build();
+        btn.set_hexpand(false);
+        btn.add_css_class("flat");
+        btn.add_css_class("park-sidebar-row");
+        btn.connect_clicked(move |_| s.switch_tab(tab));
         shell.tab_buttons.borrow_mut().insert(tab, btn.clone());
-        nav.append(&btn);
-        if tab == Tab::Library {
-            let s_dl = shell.clone();
-            nav.append(&pill_button(&shell.tr("下载"), move || {
-                crate::media::open_downloads(&s_dl.window, s_dl.app.clone())
-            }));
-        }
+        sidebar.append(&btn);
+    }
+
+    let sidebar_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar_spacer.set_vexpand(true);
+    sidebar.append(&sidebar_spacer);
+    sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    {
+        let s = shell.clone();
+        let item = row(10);
+        let img = gtk::Image::from_icon_name("preferences-system-symbolic");
+        img.set_pixel_size(16);
+        let text = gtk::Label::new(Some(&shell.tr("设置")));
+        text.set_xalign(0.0);
+        item.append(&img);
+        item.append(&text);
+        let settings_side = gtk::Button::builder()
+            .child(&item)
+            .tooltip_text(&format!("{} (Ctrl+,)", shell.tr("设置")))
+            .build();
+        settings_side.set_hexpand(false);
+        settings_side.add_css_class("flat");
+        settings_side.add_css_class("park-sidebar-row");
+        settings_side.connect_clicked(move |_| {
+            crate::settings::open(&s.window, s.app.clone());
+        });
+        sidebar.append(&settings_side);
     }
 
     let s = shell.clone();
@@ -1061,13 +1143,6 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         }
     });
     bar.pack_end(&search_quick);
-
-    let s = shell.clone();
-    let settings_btn = button(&shell.tr("设置"), move || {
-        crate::settings::open(&s.window, s.app.clone())
-    });
-    settings_btn.set_tooltip_text(Some(&format!("{} (Ctrl+,)", shell.tr("设置"))));
-    bar.pack_end(&settings_btn);
 
     // Mouse Back button (button 8)
     let mouse_back = gtk::GestureClick::new();
@@ -1091,8 +1166,6 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         let ctrl = mods == gdk::ModifierType::CONTROL_MASK;
         let alt = mods == gdk::ModifierType::ALT_MASK;
         let none = mods.is_empty();
-        let in_text = gtk::prelude::GtkWindowExt::focus(&s.window)
-            .is_some_and(|w| w.is::<gtk::Editable>() || w.is::<gtk::TextView>());
 
         if alt && key == gdk::Key::Left {
             s.pop();
@@ -1111,10 +1184,6 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
                 s.window.unfullscreen();
                 return glib::Propagation::Stop;
             }
-            if !in_text {
-                s.pop();
-                return glib::Propagation::Stop;
-            }
             return glib::Propagation::Proceed;
         }
         if none && key == gdk::Key::F5 {
@@ -1127,7 +1196,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         }
         if ctrl {
             match key.to_unicode() {
-                Some('f' | 'F') => {
+                Some('f' | 'F' | 'k' | 'K') => {
                     if let Some(page) = s.current_page() {
                         if let Some(f) = page.focus_search.borrow().clone() {
                             f();
@@ -1163,7 +1232,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
                     return glib::Propagation::Stop;
                 }
                 Some('3') => {
-                    crate::media::open_downloads(&s.window, s.app.clone());
+                    s.switch_tab(Tab::Downloads);
                     return glib::Propagation::Stop;
                 }
                 Some('4') => {
@@ -1275,492 +1344,4 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
 
     sites::discover(shell);
     window.present();
-}
-
-struct LibraryEntry {
-    work: park_ffi::LibraryWork,
-    cover: String,
-    search_blob: String,
-    stored: Value,
-}
-
-fn collect_search_blob(work: &park_ffi::LibraryWork, stored: &Value) -> String {
-    let mut parts = vec![work.title.clone(), work.source.clone()];
-    parts.extend(work.category_names.iter().cloned());
-    for author in rows(&stored["authors"]).iter().filter_map(Value::as_str) {
-        parts.push(author.to_owned());
-    }
-    for tag in rows(&stored["tags"]) {
-        if let Some(s) = tag.as_str() {
-            parts.push(s.to_owned());
-        } else {
-            for t in rows(&tag["tags"]) {
-                if let Some(name) = t["name"].as_str() {
-                    parts.push(name.to_owned());
-                }
-            }
-        }
-    }
-    parts.join(" ").to_lowercase()
-}
-
-fn library(shell: Rc<Shell>, initial_favorites: bool) {
-    let page = shell.page(&shell.tr("书库"), true);
-    let top = row(8);
-    let bar = row(6);
-    let search = gtk::SearchEntry::new();
-    search.set_hexpand(true);
-    search.set_placeholder_text(Some(&shell.tr("搜索作品名、标签或作者")));
-    top.append(&search);
-    page.body.append(&top);
-
-    let list = column(8);
-    let active_favorites = Rc::new(Cell::new(initial_favorites));
-
-    let fav_btn = gtk::Button::with_label(&shell.tr("收藏"));
-    fav_btn.add_css_class("park-pill");
-    let hist_btn = gtk::Button::with_label(&shell.tr("最近阅读"));
-    hist_btn.add_css_class("park-pill");
-    let sync_subtabs = Rc::new({
-        let (fav_btn, hist_btn) = (fav_btn.clone(), hist_btn.clone());
-        move |fav: bool| {
-            if fav {
-                fav_btn.add_css_class("park-tab-active");
-                hist_btn.remove_css_class("park-tab-active");
-            } else {
-                hist_btn.add_css_class("park-tab-active");
-                fav_btn.remove_css_class("park-tab-active");
-            }
-        }
-    });
-    sync_subtabs(initial_favorites);
-
-    bar.append(&fav_btn);
-    bar.append(&hist_btn);
-    let s = shell.clone();
-    bar.append(&pill_button(&shell.tr("分类"), move || {
-        categories::open(s.clone(), None)
-    }));
-    let s = shell.clone();
-    bar.append(&pill_button(&shell.tr("只读文件夹"), move || {
-        folders::open(s.clone())
-    }));
-    let s = shell.clone();
-    bar.append(&pill_button(&shell.tr("酒馆"), move || {
-        tavern::open(s.clone())
-    }));
-    page.body.append(&bar);
-    page.body.append(&list);
-
-    let searchable_rows: Rc<RefCell<Vec<(gtk::Widget, String)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    let filter_rows = searchable_rows.clone();
-    search.connect_search_changed(move |input| {
-        let q = input.text().trim().to_lowercase();
-        for (widget, blob) in filter_rows.borrow().iter() {
-            widget.set_visible(q.is_empty() || blob.contains(&q));
-        }
-    });
-
-    {
-        let input = search.clone();
-        page.set_search_focus(move || {
-            input.grab_focus();
-        });
-    }
-    {
-        let (s, p, l, af, q, sr) = (
-            shell.clone(),
-            page.clone(),
-            list.clone(),
-            active_favorites.clone(),
-            search.clone(),
-            searchable_rows.clone(),
-        );
-        page.set_refresh(move || {
-            shelf(
-                s.clone(),
-                p.clone(),
-                l.clone(),
-                af.get(),
-                q.clone(),
-                sr.clone(),
-            );
-        });
-    }
-
-    for (btn, is_fav) in [(fav_btn, true), (hist_btn, false)] {
-        let (s, p, l, af, sync, q, sr) = (
-            shell.clone(),
-            page.clone(),
-            list.clone(),
-            active_favorites.clone(),
-            sync_subtabs.clone(),
-            search.clone(),
-            searchable_rows.clone(),
-        );
-        btn.connect_clicked(move |_| {
-            af.set(is_fav);
-            sync(is_fav);
-            q.set_text("");
-            shelf(
-                s.clone(),
-                p.clone(),
-                l.clone(),
-                is_fav,
-                q.clone(),
-                sr.clone(),
-            );
-        });
-    }
-
-    shelf(
-        shell,
-        page,
-        list,
-        initial_favorites,
-        search,
-        searchable_rows,
-    );
-}
-
-fn shelf(
-    shell: Rc<Shell>,
-    page: Page,
-    list: gtk::Box,
-    favorites: bool,
-    search: gtk::SearchEntry,
-    searchable_rows: Rc<RefCell<Vec<(gtk::Widget, String)>>>,
-) {
-    page.scope.cancel();
-    searchable_rows.borrow_mut().clear();
-    loading(&list, &shell.app);
-    let store = shell.app.store.clone();
-    page.scope.clone().run(
-        move |_| {
-            let mut works = store.library_works().map_err(|_| "加载失败")?;
-            works.retain(|w| {
-                if favorites {
-                    w.favorite
-                } else {
-                    w.history_ms.is_some()
-                }
-            });
-            if !favorites {
-                works.sort_by_key(|w| std::cmp::Reverse(w.history_ms));
-            }
-            let mut entries = Vec::with_capacity(works.len());
-            for work in works {
-                let stored = store
-                    .stored_work(work.source.clone(), work.work_id.clone())
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .unwrap_or(Value::Null);
-                let cover = string(&stored, "cover");
-                let search_blob = collect_search_blob(&work, &stored);
-                entries.push(LibraryEntry {
-                    work,
-                    cover,
-                    search_blob,
-                    stored,
-                });
-            }
-            Ok(entries)
-        },
-        move |result| {
-            clear(&list);
-            searchable_rows.borrow_mut().clear();
-            let entries = match result {
-                Ok(w) => w,
-                Err(e) => {
-                    let target = list.clone();
-                    failure(&list, &shell.app.clone(), e, move || {
-                        shelf(
-                            shell.clone(),
-                            page.clone(),
-                            target.clone(),
-                            favorites,
-                            search.clone(),
-                            searchable_rows.clone(),
-                        )
-                    });
-                    return;
-                }
-            };
-            if !favorites && !entries.is_empty() {
-                let header = row(8);
-                let count = dim_label(
-                    &shell
-                        .tr("{value0} 部作品")
-                        .replace("{value0}", &entries.len().to_string()),
-                );
-                count.set_hexpand(true);
-                header.append(&count);
-                let rows_data = entries
-                    .iter()
-                    .filter_map(|e| {
-                        e.work
-                            .history_ms
-                            .map(|stamp| (e.work.source.clone(), e.work.work_id.clone(), stamp))
-                    })
-                    .collect();
-                header.append(&remove_visits(
-                    &shell,
-                    &page,
-                    &list,
-                    rows_data,
-                    true,
-                    search.clone(),
-                    searchable_rows.clone(),
-                ));
-                list.append(&header);
-            }
-            if entries.is_empty() {
-                let empty = dim_label(&shell.tr(if favorites {
-                    "还没有收藏"
-                } else {
-                    "暂无浏览记录"
-                }));
-                empty.set_halign(gtk::Align::Center);
-                empty.set_margin_top(32);
-                list.append(&empty);
-                if favorites {
-                    let hint = dim_label(&shell.tr("在作品详情页点“收藏”，作品就会出现在这里"));
-                    hint.set_halign(gtk::Align::Center);
-                    list.append(&hint);
-                }
-                return;
-            }
-            let grid = gtk::FlowBox::builder()
-                .homogeneous(true)
-                .selection_mode(gtk::SelectionMode::None)
-                .column_spacing(12)
-                .row_spacing(12)
-                .min_children_per_line(1)
-                .max_children_per_line(8)
-                .build();
-            let mut cover_jobs = Vec::new();
-            let current_query = search.text().trim().to_lowercase();
-            let data_saving = shell.app.data_saving();
-
-            for entry in entries {
-                let work = entry.work;
-                let outer = column(6);
-                outer.add_css_class("park-card-box");
-                let card_w = 176;
-                let card_h = 240;
-
-                let open_btn = gtk::Button::new();
-                open_btn.add_css_class("flat");
-                let inner = column(6);
-                let domain = work.content_domain.as_deref().unwrap_or("");
-                let book = work.media == "novel"
-                    && entry.cover.is_empty()
-                    && entry.stored["coverBlurred"] != true
-                    && !shell.app.pref_bool("blurCovers");
-                if book {
-                    inner.append(&browse::covers::library_jacket(&work, &entry.stored, card_w, card_h));
-                } else if !entry.cover.is_empty() && !data_saving {
-                    let picture = gtk::Picture::new();
-                    picture.set_size_request(card_w, card_h);
-                    picture.set_can_shrink(true);
-                    picture.set_content_fit(gtk::ContentFit::Contain);
-                    picture.add_css_class("park-cover-frame");
-                    inner.append(&picture);
-                    cover_jobs.push((work.source.clone(), picture, entry.cover.clone()));
-                } else {
-                    inner.append(&make_cover_placeholder(card_w, card_h, domain, &work.media));
-                }
-
-                if !book {
-                    let title_lbl = label(&work.title);
-                    title_lbl.add_css_class("park-card-title");
-                    title_lbl.set_lines(if work.media == "game" { 3 } else { 2 });
-                    title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                    title_lbl.set_width_chars(16);
-                    title_lbl.set_max_width_chars(22);
-                    inner.append(&title_lbl);
-                }
-
-                let mut meta_parts = vec![work.source.clone()];
-                if !work.category_names.is_empty() {
-                    meta_parts.push(work.category_names.join(" · "));
-                } else if !favorites {
-                    if let Some(ch) = work
-                        .history_chapter
-                        .as_deref()
-                        .filter(|s| !s.is_empty() && *s != "_")
-                    {
-                        meta_parts.push(ch.to_owned());
-                    }
-                    if work.history_page > 0 {
-                        meta_parts.push(format!("P{}", work.history_page + 1));
-                    }
-                }
-                let sub = label(&meta_parts.join(" · "));
-                sub.add_css_class("park-card-meta");
-                sub.set_lines(1);
-                sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                inner.append(&sub);
-                open_btn.set_child(Some(&inner));
-                open_btn.set_tooltip_text(Some(&work.title));
-
-                let open_action: Rc<dyn Fn()> = {
-                    let s = shell.clone();
-                    let source = work.source.clone();
-                    let work_id = work.work_id.clone();
-                    let title = work.title.clone();
-                    Rc::new(move || {
-                        if source == "local" {
-                            let key = ChapterKey {
-                                source: source.clone(),
-                                work_id: work_id.clone(),
-                                chapter_id: "_".into(),
-                            };
-                            offline_reader(&s.window, s.app.clone(), key, title.clone());
-                        } else {
-                            browse::stored(s.clone(), &source, &work_id);
-                        }
-                    })
-                };
-                {
-                    let action = open_action.clone();
-                    open_btn.connect_clicked(move |_| action());
-                }
-                outer.append(&open_btn);
-
-                let footer = row(6);
-                if work.favorite {
-                    let (s, id) = (shell.clone(), (work.source.clone(), work.work_id.clone()));
-                    let cat_btn = button(&shell.tr("分类"), move || {
-                        categories::open(s.clone(), Some(id.clone()))
-                    });
-                    cat_btn.add_css_class("park-chip");
-                    footer.append(&cat_btn);
-                }
-                if !favorites {
-                    if let Some(stamp) = work.history_ms {
-                        let rem = remove_visits(
-                            &shell,
-                            &page,
-                            &list,
-                            vec![(work.source.clone(), work.work_id.clone(), stamp)],
-                            false,
-                            search.clone(),
-                            searchable_rows.clone(),
-                        );
-                        rem.add_css_class("park-chip");
-                        footer.append(&rem);
-                    }
-                }
-                if footer.first_child().is_some() {
-                    outer.append(&footer);
-                }
-
-                let mut menu_item = if entry.stored.is_object() {
-                    entry.stored
-                } else {
-                    json!({"id": work.work_id, "title": work.title, "cover": entry.cover})
-                };
-                if string(&menu_item, "id").is_empty() {
-                    menu_item["id"] = json!(work.work_id);
-                }
-                if string(&menu_item, "title").is_empty() {
-                    menu_item["title"] = json!(work.title);
-                }
-                let child_wrapper = gtk::FlowBoxChild::new();
-                child_wrapper.set_child(Some(&outer));
-                let hide_ref = child_wrapper.downgrade();
-                attach_work_menu(
-                    &outer,
-                    shell.clone(),
-                    work.source.clone(),
-                    menu_item,
-                    open_action,
-                    Some(Rc::new(move |visible| {
-                        if let Some(w) = hide_ref.upgrade() {
-                            w.set_visible(visible);
-                        }
-                    })),
-                );
-                if !current_query.is_empty() && !entry.search_blob.contains(&current_query) {
-                    child_wrapper.set_visible(false);
-                }
-                searchable_rows
-                    .borrow_mut()
-                    .push((child_wrapper.clone().upcast(), entry.search_blob));
-                grid.insert(&child_wrapper, -1);
-            }
-            list.append(&grid);
-            load_multi_source_covers(&shell.app, &page.scope, cover_jobs);
-        },
-    );
-}
-
-fn remove_visits(
-    s: &Rc<Shell>,
-    page: &Page,
-    list: &gtk::Box,
-    rows_to_remove: Vec<(String, String, i64)>,
-    all: bool,
-    search: gtk::SearchEntry,
-    searchable_rows: Rc<RefCell<Vec<(gtk::Widget, String)>>>,
-) -> gtk::Button {
-    let caption = s.tr(if all { "清空历史" } else { "移除" });
-    let (s, p, list) = (s.clone(), page.clone(), list.downgrade());
-    button(&caption, move || {
-        let Some(list) = list.upgrade() else { return };
-        let (s, p, rows_to_remove, search, searchable_rows) = (
-            s.clone(),
-            p.clone(),
-            rows_to_remove.clone(),
-            search.clone(),
-            searchable_rows.clone(),
-        );
-        let token = p.scope.token();
-        glib::spawn_future_local(async move {
-            let dlg = gtk::AlertDialog::builder()
-                .message(s.tr(if all {
-                    "清空历史记录？"
-                } else {
-                    "移除"
-                }))
-                .detail(s.tr("从继续阅读与历史中移除，章节的已读状态会保留。"))
-                .buttons([s.tr("取消"), s.tr(if all { "清空" } else { "移除" })])
-                .cancel_button(0)
-                .default_button(0)
-                .build();
-            if dlg.choose_future(Some(&s.window)).await != Ok(1) || !p.scope.current(&token) {
-                return;
-            }
-            let store = s.app.store.clone();
-            p.scope.clone().run(
-                move |_| {
-                    let entries = rows_to_remove
-                        .into_iter()
-                        .map(|(source, work, time_ms)| park_ffi::HistoryPosition {
-                            source,
-                            work,
-                            time_ms,
-                            chapter_title: None,
-                            page_count: 0,
-                            position: None,
-                        })
-                        .collect();
-                    store
-                        .remove_history_positions(entries)
-                        .map_err(|_| "操作失败，请重试")
-                },
-                move |result| {
-                    if let Err(key) = result {
-                        s.toast(&s.tr(key));
-                    } else {
-                        s.toast(&s.tr("完成"));
-                        shelf(s, p, list, false, search, searchable_rows);
-                    }
-                },
-            );
-        });
-    })
 }

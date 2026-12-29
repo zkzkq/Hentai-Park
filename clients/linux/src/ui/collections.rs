@@ -9,6 +9,7 @@ pub(super) fn open(shell: Rc<Shell>) {
     let query = gtk::SearchEntry::new();
     query.set_placeholder_text(Some(&shell.tr("在所有站点搜索标题")));
     page.body.append(&query);
+    browse::suggestions::attach(&shell, &page.body, &query, None);
     let field = query.clone();
     page.set_search_focus(move || {
         field.grab_focus();
@@ -18,60 +19,131 @@ pub(super) fn open(shell: Rc<Shell>) {
     let choices = column(3);
     scope.set_child(Some(&choices));
     page.body.append(&scope);
-    let service = shell.app.service.clone();
-    let (s, p, excluded_for_ui) = (shell.clone(), page.clone(), excluded.clone());
-    scope.connect_expanded_notify(move |e| {
-        if !e.is_expanded() || choices.first_child().is_some() {
-            return;
-        }
-        let (s, p, out, excluded, service) = (
-            s.clone(),
-            p.clone(),
-            choices.clone(),
-            excluded_for_ui.clone(),
-            service.clone(),
-        );
-        p.scope.clone().run(
+    let editor_scope = Scope::default();
+    let range = scope.downgrade();
+    let editor = editor_scope.clone();
+    let s = shell.clone();
+    let field = query.downgrade();
+    let load_range = move || {
+        let Some(range) = range.upgrade() else { return };
+        editor.cancel();
+        let service = s.app.service.clone();
+        let (s, choices, input, worker) =
+            (s.clone(), choices.clone(), field.clone(), editor.clone());
+        editor.run(
             move |r| parse(&service.discovery_sources(r).map_err(source_error)?),
-            move |res| {
-                let sites = match res {
+            move |result| {
+                clear(&choices);
+                let sites = match result {
                     Ok(v) => v,
                     Err(k) => {
-                        out.append(&label(&s.tr(k)));
+                        choices.append(&label(&s.tr(k)));
                         return;
                     }
                 };
+                let keys = Rc::new(
+                    rows(&sites)
+                        .iter()
+                        .filter(|v| searchable(v))
+                        .map(|v| v["key"].clone())
+                        .collect::<Vec<_>>(),
+                );
+                let apply = gtk::Button::with_label(&s.tr("搜索"));
+                let message = label("");
+                let update = {
+                    let (range, keys, excluded, title, apply) = (
+                        range.downgrade(),
+                        keys.clone(),
+                        s.app.exclusions.clone(),
+                        s.tr("参与搜索的站点"),
+                        apply.downgrade(),
+                    );
+                    Rc::new(move || {
+                        let n = keys
+                            .iter()
+                            .filter(|key| !excluded.borrow().contains(key))
+                            .count();
+                        if let Some(range) = range.upgrade() {
+                            range.set_label(Some(&format!("{title} · {n}/{}", keys.len())));
+                        }
+                        if let Some(b) = apply.upgrade() {
+                            b.set_sensitive(n > 0);
+                        }
+                    })
+                };
+                update();
+                if keys.is_empty() {
+                    choices.append(&dim_label(&s.tr("暂无可用的搜索站点")));
+                    let open = s.clone();
+                    choices.append(&button(&s.tr("站点管理"), move || {
+                        sites::manage(open.clone())
+                    }));
+                    return;
+                }
+                let bar = row(6);
+                bar.append(&apply);
+                choices.append(&bar);
+                apply.connect_clicked(move |_| {
+                    if let Some(entry) = input.upgrade() {
+                        if entry.text().trim().is_empty() {
+                            entry.grab_focus();
+                        } else {
+                            entry.emit_activate();
+                        }
+                    }
+                });
                 for site in rows(&sites).iter().filter(|v| searchable(v)) {
                     let check = gtk::CheckButton::with_label(&string(site, "name"));
                     let key = site["key"].clone();
+                    let excluded = s.app.exclusions.clone();
                     check.set_active(!excluded.borrow().contains(&key));
-                    let excluded = excluded.clone();
+                    let (refresh, msg) = (update.clone(), message.clone());
                     check.connect_toggled(move |b| {
                         let mut values = excluded.borrow_mut();
                         values.retain(|v| v != &key);
                         if !b.is_active() {
                             values.push(key.clone());
                         }
+                        drop(values);
+                        msg.set_text("");
+                        refresh();
                     });
-                    out.append(&check);
+                    choices.append(&check);
                 }
-                let message = label("");
-                out.append(&message);
-                out.append(&button(&s.tr("保存"), move || {
+                let save = gtk::Button::with_label(&s.tr("保存"));
+                bar.append(&save);
+                bar.append(&message);
+                let list = choices.downgrade();
+                save.connect_clicked(move |_| {
                     let (store, msg, s) = (s.app.store.clone(), message.clone(), s.clone());
-                    let value = json!(excluded.borrow().as_slice()).to_string();
-                    p.scope.run(
+                    let value = json!(s.app.exclusions.borrow().as_slice()).to_string();
+                    let view = list.upgrade();
+                    if let Some(c) = &view {
+                        c.set_sensitive(false);
+                    }
+                    worker.run(
                         move |_| {
                             store
                                 .save_preference("aggregateExcluded".into(), value)
                                 .map_err(|_| "操作失败，请重试")
                         },
-                        move |r| msg.set_label(&s.tr(r.err().unwrap_or("已保存"))),
+                        move |r| {
+                            if let Some(c) = view {
+                                c.set_sensitive(true);
+                            }
+                            msg.set_label(&s.tr(r.err().unwrap_or("已保存")));
+                        },
                     );
-                }));
+                });
             },
         );
-    });
+    };
+    if page.scroll.is_mapped() {
+        load_range();
+    }
+    page.scroll.connect_map(move |_| load_range());
+    page.scroll
+        .connect_unrealize(move |_| editor_scope.cancel());
     let actions = row(8);
     let next = shell.clone();
     actions.append(&button(&shell.tr("订阅更新"), move || {
@@ -89,6 +161,13 @@ pub(super) fn open(shell: Rc<Shell>) {
     files::controls(shell.clone(), page.clone());
     let out = column(8);
     page.body.append(&out);
+    let (results, active) = (out.clone(), page.scope.clone());
+    query.connect_changed(move |entry| {
+        if entry.text().trim().is_empty() {
+            active.cancel();
+            clear(&results);
+        }
+    });
     query.connect_activate(move |entry| {
         page.scope.cancel();
         clear(&out);
@@ -100,6 +179,7 @@ pub(super) fn open(shell: Rc<Shell>) {
         let (out, s, p) = (out.clone(), shell.clone(), page.clone());
         let service = s.app.service.clone();
         let excluded = excluded.borrow().clone();
+        let scope = scope.clone();
         page.scope.run(
             move |r| parse(&service.discovery_sources(r).map_err(source_error)?),
             move |result| {
@@ -107,15 +187,31 @@ pub(super) fn open(shell: Rc<Shell>) {
                 match result {
                     Err(key) => out.append(&label(&s.tr(key))),
                     Ok(sites) => {
+                        let available = rows(&sites).iter().filter(|v| searchable(v)).count();
                         let sites: VecDeque<_> = rows(&sites)
                             .iter()
                             .filter(|v| searchable(v) && !excluded.contains(&v["key"]))
                             .cloned()
                             .collect();
+                        out.append(&label(&format!(
+                            "{} · {} {}/{}",
+                            word,
+                            s.tr("参与搜索的站点"),
+                            sites.len(),
+                            available
+                        )));
                         if sites.is_empty() {
-                            out.append(&label(&s.tr("暂无内容")));
+                            out.append(&label(&s.tr(if available == 0 {
+                                "暂无可用的搜索站点"
+                            } else {
+                                "没有可参与本次聚合搜索的站点，请重新选择范围。"
+                            })));
+                            scope.set_expanded(true);
+                            scope.grab_focus();
+                            p.scroll.vadjustment().set_value(0.);
                             return;
                         }
+                        scope.set_expanded(false);
                         let queue = Rc::new(RefCell::new(sites));
                         for _ in 0..3 {
                             search_next(
@@ -141,6 +237,20 @@ pub(crate) fn searchable(site: &Value) -> bool {
         && site["rankingOnly"] != true
 }
 
+fn insert_search_group(out: &gtk::Box, child: &impl IsA<gtk::Widget>, rank: u8) {
+    child.set_widget_name(&format!("search-group-{rank}"));
+    let mut last = out.last_child();
+    while let Some(widget) = last.as_ref() {
+        if !widget.widget_name().starts_with("search-group-")
+            || widget.widget_name() <= child.widget_name()
+        {
+            break;
+        }
+        last = widget.prev_sibling();
+    }
+    out.insert_child_after(child, last.as_ref());
+}
+
 pub(super) fn search_next(
     shell: Rc<Shell>,
     page: Page,
@@ -155,6 +265,7 @@ pub(super) fn search_next(
     let name = string(&site, "name");
     let service = shell.app.service.clone();
     let query = word.clone();
+    let translate = shell.app.pref_bool("autoTranslateSearch") && !shell.app.incognito();
     page.scope.clone().run(
         move |request| {
             if site["accountRequired"] == true
@@ -165,29 +276,51 @@ pub(super) fn search_next(
             {
                 return Err("需要登录");
             }
-            let reply = service
-                .browse(
+            let terms = if translate {
+                service.search_terms(query, string(&site, "language"), request.clone())
+            } else {
+                vec![query]
+            };
+            let mut items = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut loaded = Vec::new();
+            for term in terms {
+                let reply = service.browse(
                     key.clone(),
                     BrowseMethod::Search,
-                    json!([{"keyword":query,"page":1,"filters":{}}]).to_string(),
+                    json!([{"keyword":term,"page":1,"filters":{}}]).to_string(),
                     request.clone(),
-                )
-                .map_err(source_error)?;
-            let data = parse(&reply.content.ok_or("站点验证暂未完成")?)?;
+                );
+                let data = match reply
+                    .map_err(source_error)
+                    .and_then(|r| parse(&r.content.ok_or("站点验证暂未完成")?))
+                {
+                    Ok(data) => data,
+                    Err(_) if !loaded.is_empty() => continue,
+                    Err(e) => return Err(e),
+                };
+                loaded.push(term);
+                items.extend(
+                    rows(&data["items"])
+                        .iter()
+                        .filter(|item| seen.insert(string(item, "id")))
+                        .cloned(),
+                );
+            }
             let manifest = parse(
                 &service
                     .source_manifest(key.clone(), request)
                     .map_err(source_error)?,
             )?;
-            let items = rows(&data["items"]).to_vec();
-            Ok((manifest, items))
+            Ok((manifest, items, loaded))
         },
         {
             let site_name = name;
-            move |result: UiResult<(Value, Vec<Value>)>| {
+            move |result: UiResult<(Value, Vec<Value>, Vec<String>)>| {
                 match result {
-                    Ok((manifest, items)) => {
-                        let items = items
+                    Ok((manifest, items, terms)) => {
+                        let total = items.len();
+                        let mut items = items
                             .into_iter()
                             .filter(|item| {
                                 !crate::media::is_blocked(
@@ -197,25 +330,65 @@ pub(super) fn search_next(
                                 )
                             })
                             .collect::<Vec<_>>();
+                        let rank = |row: &Value| -> u8 {
+                            let title = string(row, "title").to_lowercase();
+                            let tags = row["tags"].to_string().to_lowercase();
+                            terms
+                                .iter()
+                                .map(|term| {
+                                    let key = term.to_lowercase();
+                                    if title == key
+                                        || string(row, "id") == *term
+                                        || string(row, "workCode") == *term
+                                    {
+                                        0
+                                    } else if title.contains(&key) || tags.contains(&key) {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                })
+                                .min()
+                                .unwrap_or(2)
+                        };
+                        items.sort_by_cached_key(rank);
+                        let priority = items.first().map(rank).unwrap_or(3);
                         let name = string(&manifest, "name");
                         let section =
                             gtk::Expander::new(Some(&format!("{name} ({})", items.len())));
                         let list = column(4);
                         let manifest = Rc::new(manifest);
-                        browse::term(
-                            &list,
-                            shell.clone(),
-                            manifest.clone(),
-                            &shell.tr("搜索站点"),
-                            json!({"keyword":word}),
-                        );
-                        browse::cards(shell.clone(), &page, &list, manifest, items, None);
+                        for term in &terms {
+                            browse::term(
+                                &list,
+                                shell.clone(),
+                                manifest.clone(),
+                                &shell.tr("搜索站点"),
+                                json!({"keyword":term}),
+                            );
+                        }
+                        if total > items.len() {
+                            list.append(&dim_label(
+                                &shell
+                                    .tr("已隐藏 {count} 部")
+                                    .replace("{count}", &(total - items.len()).to_string()),
+                            ));
+                        } else if total == 0 {
+                            list.append(&dim_label(&shell.tr("没有找到相关作品")));
+                        }
+                        if !items.is_empty() {
+                            browse::cards(shell.clone(), &page, &list, manifest, items, None);
+                        }
                         section.set_expanded(true);
                         section.set_child(Some(&list));
-                        out.append(&section);
+                        insert_search_group(&out, &section, priority);
                     }
                     Err(key) => {
-                        out.append(&label(&format!("{} · {}", site_name, shell.tr(key))));
+                        insert_search_group(
+                            &out,
+                            &label(&format!("{} · {}", site_name, shell.tr(key))),
+                            4,
+                        );
                     }
                 }
                 search_next(shell, page, out, word, sites);
@@ -548,6 +721,7 @@ fn update_list(s: Rc<Shell>, p: Page, out: gtk::Box, category: Option<i64>) {
     let store = s.app.store.clone();
     let token = glib::uuid_string_random().to_string();
     out.set_widget_name(&token);
+    let scope = p.scope.clone();
     p.scope.run(
         move |_| parse(&store.favorite_updates(category).map_err(|_| "加载失败")?),
         move |v| {
@@ -560,14 +734,37 @@ fn update_list(s: Rc<Shell>, p: Page, out: gtk::Box, category: Option<i64>) {
                     let entries = rows(&data["items"]);
                     if entries.is_empty() {
                         out.append(&label(&s.tr("暂无内容")));
+                        return;
                     }
+                    let marks = (!s.app.incognito())
+                        .then(|| read_marks::Selection::new(&s, &scope, &out, None));
                     for entry in entries {
                         let (sh, site, id) =
                             (s.clone(), string(entry, "source"), string(entry, "id"));
-                        out.append(&button(
-                            &format!("{} · {}", string(entry, "title"), string(entry, "label")),
+                        let line = row(6);
+                        let title = string(entry, "label");
+                        if let Some(marks) = &marks {
+                            marks.add(
+                                &line,
+                                ChapterKey {
+                                    source: site.clone(),
+                                    work_id: id.clone(),
+                                    chapter_id: string(entry, "chapter"),
+                                },
+                                title.clone(),
+                                entry["read"] == true,
+                            );
+                        }
+                        let open = button(
+                            &format!("{} · {title}", string(entry, "title")),
                             move || browse::stored(sh.clone(), &site, &id),
-                        ));
+                        );
+                        open.set_hexpand(true);
+                        if let Some(text) = open.child().and_downcast::<gtk::Label>() {
+                            text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        }
+                        line.append(&open);
+                        out.append(&line);
                     }
                 }
                 Err(k) => out.append(&label(&s.tr(k))),

@@ -1,6 +1,10 @@
 // 从地址栏恢复搜索条件，分别处理分组与混合分页。人工验证完成后只更新失败来源。
+import { knownTranslations, normalizeSearchTranslation, searchTargets } from '../search-language.js';
+import { resetDependents } from '../shared/filter-dependencies.js';
+import { FilterCheckStatus } from '../source-directory.js';
+import { activeFilterCount, filterPreset, useVerifiedFilters, type SourceFilterDeclaration } from '../shared/source-options.js';
 import { useResultFilters } from '../result-filters.js';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptiveSheet, Button, StatusMessage } from '@hentai-park/design-system';
 import type { WorkTag } from '@hentai-park/domain-model';
 import {
@@ -19,6 +23,7 @@ import {
   // 按反搜服务归类图片匹配结果。
   type ReverseMatch,
   // 将错误码映射到现有本地化提示。
+  request,
   requestErrorMessage,
 } from '../api.js';
 import { SourceCatalog, SourceNames, navigateClick, searchSelectionQuery } from '../app/app-context.js';
@@ -30,7 +35,8 @@ import { PageHeader, StateView, errorMessage, useAsync } from '../page-ui.js';
 import { SourceSearchForm, withinWorkDates } from './source-page.js';
 import { usePreferences } from '../preferences.js';
 import { ReverseHistory } from '../reverse-history.js';
-import { SearchScope } from '../search-scope.js';
+import { defaultLayout, useBrowseView, useCardReturn } from '../shared/browse-view.js';
+import { SearchScope, searchable } from '../search-scope.js';
 import {
   // 在失败的站点旁打开人工验证，完成后只重读该站。
   ReadVerification,
@@ -39,7 +45,9 @@ import {
 } from '../source-login-controls.js';
 import { ImageCropModal } from '../shared/image-crop-modal.js';
 import { MediaLightboxModal, type LightboxMediaItem } from '../shared/media-lightbox.js';
+import { forgetLastSearch, useLastSearch } from '../shared/recent-search.js';
 import { SearchBox } from '../shared/search-combobox.js';
+import { DiscoveryTitle } from '../discovery-translation.js';
 import { WorkCard, WorkGrid } from '../shared/work-card.js';
 
 async function normalizeSearchImage(file: File, signal: AbortSignal) {
@@ -366,13 +374,13 @@ export function ReverseSearch({ navigate }: { navigate: (to: string) => void }) 
             const original = safeUrl(item.url);
             return (
               <article className="feed-item" key={item.source + ':' + index}>
-                <h3>{item.title}</h3>
+                <h3><DiscoveryTitle text={item.title} /></h3>
                 <p>
                   {sourceNames[item.source] ?? item.source}
                   {item.similarity === undefined ? '' : t(' · 相似度 ') + item.similarity + '%'}
                   {item.uncertain ? t(' · 匹配结果不确定') : ''}
                 </p>
-                {item.description ? <p>{item.description}</p> : null}
+                {item.description ? <p><DiscoveryTitle text={item.description} /></p> : null}
                 {item.episode !== undefined ? (
                   <p>
                     {t('集数：')}
@@ -464,6 +472,7 @@ export function ReverseSearch({ navigate }: { navigate: (to: string) => void }) 
 
 type SearchStatus = { source: string; status: string; code?: string; details?: unknown };
 type SearchBatch = {
+  keywords?: string[];
   items: ApiWork[];
   sources: SearchStatus[];
   nextCursor?: string | null;
@@ -494,6 +503,7 @@ async function queryGroup(
 ): Promise<SearchBatch> {
   const result = await api.search({ ...params, source, limit: 12 }, signal);
   return {
+    keywords: params.keywords,
     items: result.items,
     sources: Array.isArray(result.sources) ? result.sources : [],
     nextCursor: result.page?.nextCursor,
@@ -514,12 +524,15 @@ function failedSources(error: unknown, source?: string): SearchStatus[] {
 
 type SearchVisit = SearchBatch & { groups?: Map<string, SearchBatch> };
 const searchVisits = new Map<string, SearchVisit>();
-window.addEventListener('hp:session-rotated', () => searchVisits.clear());
-window.addEventListener('hp:unauthorized', () => searchVisits.clear());
+for (const event of ['hp:session-rotated', 'hp:unauthorized', 'hp:app-locked', 'hp:browse-invalidated']) {
+  window.addEventListener(event, () => searchVisits.clear());
+}
 
 function visitKey(filters: string) {
   const token = history.state?.hpSearchVisit;
-  return token ? JSON.stringify([token, location.href, filters]) : undefined;
+  const url = new URL(location.href);
+  url.searchParams.delete('view');
+  return token ? JSON.stringify([token, url.href, filters]) : undefined;
 }
 
 function ensureVisitKey(filters: string) {
@@ -543,7 +556,6 @@ export function SearchPage({
   initialSource,
   initialCursor,
   initialLimit,
-  initialView,
   initialFilters: routeFilters,
   navigate,
 }: {
@@ -554,35 +566,74 @@ export function SearchPage({
   initialSource: string;
   initialCursor: string;
   initialLimit: number;
-  initialView: 'grid' | 'list' | 'grouped';
   initialFilters: string;
   navigate: (to: string) => void;
 }) {
+  const scopeDescriptionId = useId();
   const shared = useSharedState();
   const sourceCatalog = useContext(SourceCatalog);
   const sourceNames = useContext(SourceNames);
   const dateParams = new URLSearchParams(window.location.search);
   const prefs = usePreferences();
   const presets = (prefs.settings.rememberedFilters ?? {}) as Record<string,string>;
+  const manifest = sourceCatalog.data?.find(item => item.source === initialSource)?.manifest;
+  const declarations: SourceFilterDeclaration[] = Array.isArray(manifest?.searchFilters) ? manifest.searchFilters : [];
   const applied = initialSource && !['from','to','filters'].some(key => dateParams.has(key)) ?
-    new URLSearchParams(presets[JSON.stringify([initialSource,null])]) : dateParams;
+    filterPreset(new URLSearchParams(presets[JSON.stringify([initialSource, null])]), declarations) : dateParams;
   const initialFilters = routeFilters || applied.get('filters') || '';
+  const filterPanel = useRef<HTMLDetailsElement>(null);
+  const [filterOpened, setFilterOpened] = useState(false);
+  const parsedFilters = useMemo(() => {
+    if (!initialFilters) return undefined;
+    try {
+      const value = JSON.parse(initialFilters);
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value as NonNullable<WorkTag['filters']>;
+    } catch { /* The request effect reports the invalid address and offers to clear it. */ }
+    return null;
+  }, [initialFilters]);
   const from = applied.get('from') ?? '';
   const to = applied.get('to') ?? '';
-  const manifest = sourceCatalog.data?.find(item => item.source === initialSource)?.manifest;
   const sourceLabel = (id: string) => sourceNames[id] ?? id;
-  const previous = searchVisits.get(visitKey(initialFilters) ?? '');
   const groupBatches = useRef(new Map<string, SearchBatch>());
-  const grouped = !initialSource && !initialCursor && initialView === 'grouped';
-  const awaitingCatalog = grouped && ((sourceCatalog.loading && !sourceCatalog.data) || (!prefs.ready && !prefs.error));
+  const fanOut = !initialSource && !initialCursor;
+  const awaitingCatalog = (sourceCatalog.loading && !sourceCatalog.data) || (!prefs.ready && !prefs.error);
   const excluded = Array.isArray(prefs.settings.aggregateExcluded) ? prefs.settings.aggregateExcluded : [];
   const [execution, setExecution] = useState(0);
+  const check = useVerifiedFilters({
+    enabled: !awaitingCatalog && Boolean(initialSource && manifest), source: initialSource,
+    keyword: initialQuery, options: declarations, values: parsedFilters ?? {}, version: [execution, manifest?.version],
+  });
+  const { current, change: setViewInUrl } = useBrowseView();
+  const view = current === 'list' || current === 'grid' ? current : initialSource ? defaultLayout(manifest) : 'grouped';
+  const parsedSelection = JSON.parse(selection) as { sources?: string[]; mediaKind?: string; category?: string };
+  const candidates = searchable(sourceCatalog.data ?? [], initialScope);
+  const eligibleMultiSources = candidates.filter(item => !excluded.includes(item.source)
+    && (!parsedSelection.sources?.length || parsedSelection.sources.includes(item.source))
+    && (!parsedSelection.category || item.manifest?.category === parsedSelection.category)).map(item => item.source);
+  const emptyScope = !initialSource && !awaitingCatalog && !eligibleMultiSources.length;
+  const automatic = initialScope !== 'metadata' && prefs.settings.autoTranslateSearch === true && prefs.settings.contentTranslationEnabled === true &&
+    prefs.settings.incognito !== true && shared.incognito === false;
+  const cacheScope = (target?: string) => JSON.stringify([
+    initialFilters, automatic, prefs.settings.incognito === true, target || [...eligibleMultiSources].sort(),
+  ]);
+  const requestScope = cacheScope(initialSource);
+  const previous = searchVisits.get(visitKey(requestScope) ?? '');
   const [nextCursor, setNextCursor] = useState<string | null | undefined>(previous?.nextCursor);
-  const [view, setView] = useState(initialView);
   const [loadedResults, setResults] = useState<ApiWork[]>(previous?.items ?? []);
   const resultFilter = useResultFilters(initialSource, manifest?.type === 'voice',
     (manifest?.capabilities as Record<string, unknown> | undefined)?.previewContent === true);
-  const results = loadedResults.filter(work => resultFilter.accepts(work) && (!(from || to) || withinWorkDates(work, from, to)));
+  const dated = loadedResults.filter(work => !(from || to) || withinWorkDates(work, from, to));
+  const visible = resultFilter.apply(dated);
+  const rank = (work: ApiWork) => {
+    const terms = ((previous?.groups ?? groupBatches.current).get(work.source)?.keywords ?? [initialQuery]).filter(Boolean);
+    const title = work.title.toLowerCase();
+    const tags = (work.tags ?? []).map(tag => (tag.label + ' ' + (tag.keyword ?? '')).toLowerCase());
+    if (terms.some(term => work.workId === term || title === term.toLowerCase())) return 0;
+    return terms.some(term => title.includes(term.toLowerCase()) || tags.some(tag => tag.includes(term.toLowerCase()))) ? 1 : 2;
+  };
+  const results = fanOut ? visible.map(work => ({work, priority:rank(work)}))
+    .sort((a,b) => a.priority-b.priority).map(row => row.work) : visible;
+  const locallyEmpty = !results.length && dated.length > 0 && resultFilter.count > 0;
   const [sourceResults, setSourceResults] = useState<SearchStatus[]>(
     previous?.sources ?? [],
   );
@@ -593,9 +644,7 @@ export function SearchPage({
   const generation = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    setView(initialView);
-  }, [initialView]);
+  useCardReturn(results.length > 0 && !loading);
 
   useEffect(() => {
     abortRef.current?.abort();
@@ -606,18 +655,23 @@ export function SearchPage({
     setResults(previous?.items ?? []);
     setSourceResults(previous?.sources ?? []);
     groupBatches.current = previous?.groups ?? new Map();
+    if (!check.ready || awaitingCatalog) {
+      setLoading(awaitingCatalog);
+      return;
+    }
+    if (emptyScope || !prefs.ready || !sourceCatalog.data) {
+      setResults([]);
+      setSourceResults([]);
+      setLoading(false);
+      if (prefs.error || sourceCatalog.error) setError(sourceCatalog.error || new Error(prefs.error));
+      return;
+    }
     if (previous) {
       setLoading(false);
       return () => abortRef.current?.abort();
     }
-    let filters: WorkTag['filters'];
-    try {
-      if (initialFilters) {
-        const parsed = JSON.parse(initialFilters);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(t('筛选条件必须是对象'));
-        filters = parsed;
-      }
-    } catch {
+    const filters = parsedFilters;
+    if (filters === null) {
       setError(new Error(t('URL筛选条件无效，请清除筛选后重试')));
       setLoading(false);
       return;
@@ -645,43 +699,38 @@ export function SearchPage({
       return;
     }
 
-    if (awaitingCatalog) {
-      setLoading(true);
-      return;
-    }
-    const searchKey = ensureVisitKey(initialFilters);
+    const searchKey = ensureVisitKey(requestScope);
     const controller = new AbortController();
     abortRef.current = controller;
     const current = ++generation.current;
-    const parsedSelection = JSON.parse(selection) as { sources?: string[]; mediaKind?: string; category?: string };
-
-    /* Concurrent per-source streaming fan-out when aggregating across multiple sites in grouped mode! */
-    const eligibleMultiSources =
-      grouped && prefs.ready && sourceCatalog.data?.length
-        ? sourceCatalog.data
-            .filter((item) => {
-              if (!item.enabled || item.installed === false || excluded.includes(item.source)) return false;
-              const caps = (item.manifest?.capabilities ?? {}) as Record<string, unknown>;
-              if (item.manifest?.rankingOnly) return false;
-              if (initialScope === 'metadata'
-                ? !item.manifest?.metadataOnly || !(caps.search || caps.metadataSearch)
-                : caps.search !== true || item.manifest?.metadataOnly) {
-                return false;
-              }
-              if (parsedSelection.sources?.length && !parsedSelection.sources.includes(item.source)) return false;
-              if (parsedSelection.category && item.manifest?.category !== parsedSelection.category) return false;
-              return true;
-            })
-            .map((item) => item.source)
-        : [];
-
-    if (eligibleMultiSources.length) {
+    // Acquire the same per-site batches for every aggregate layout.
+    if (fanOut) {
       setLoading(true);
       setStreamingProgress({ done: 0, total: eligibleMultiSources.length });
       const accumulatedItems: ApiWork[] = [];
       const accumulatedSources: SearchStatus[] = [];
       let idx = 0;
       let done = 0;
+      const translations = new Map<string, Promise<string | undefined>>();
+      const siteTerms = async (source: string) => {
+        if (keywords || !automatic) return keywords;
+        const lang = candidates.find(item => item.source === source)?.manifest?.language;
+        const locales = searchTargets(initialQuery, typeof lang === 'string' ? lang : '');
+        const additions = await Promise.all(locales.map(locale => {
+          const known = knownTranslations[initialQuery.trim()]?.[locale];
+          if (known) return known;
+          if (!translations.has(locale)) {
+            translations.set(locale, request<{translations:Record<string,string>}>('/api/v1/search/translate', {
+              method:'POST', body:JSON.stringify({text:initialQuery, locales:[locale], confirmed:true, automatic:true}),
+              signal:controller.signal,
+            }).then(response => normalizeSearchTranslation(response.translations[locale], locale)).catch(() => undefined));
+          }
+          return translations.get(locale);
+        }));
+        const terms = [initialQuery];
+        for (const word of additions) if (word && !terms.some(t => t.toLowerCase() === word.toLowerCase())) terms.push(word);
+        return terms.length > 1 ? terms : undefined;
+      };
       const runWorker = async () => {
         while (idx < eligibleMultiSources.length && !controller.signal.aborted) {
           const src = eligibleMultiSources[idx++]!;
@@ -690,7 +739,7 @@ export function SearchPage({
               src,
               {
                 query: initialQuery,
-                keywords,
+                keywords: await siteTerms(src),
                 filters,
                 scope: initialScope,
                 ...parsedSelection,
@@ -765,8 +814,12 @@ export function SearchPage({
         if (!controller.signal.aborted && current === generation.current) setLoading(false);
       });
     return () => abortRef.current?.abort();
-  }, [selection, initialQuery, initialKeywords, initialScope, initialSource, initialCursor, initialLimit, initialFilters, initialView, awaitingCatalog, execution]);
+  }, [selection, initialQuery, initialKeywords, initialScope, initialSource, initialCursor, initialLimit, initialFilters, awaitingCatalog, emptyScope, execution, check.ready, requestScope]);
 
+  const filtersForQuery = (query: string) => {
+    if (query === initialQuery || !parsedFilters || !Array.isArray(manifest?.searchFilters)) return initialFilters;
+    return JSON.stringify(resetDependents({...parsedFilters}, manifest.searchFilters));
+  };
   const submitUrl = (
     queryValue: string,
     scope = initialScope,
@@ -774,7 +827,7 @@ export function SearchPage({
     cursor = '',
     limit = initialLimit,
     nextView = view,
-    filters = initialFilters,
+    filters = filtersForQuery(queryValue),
   ) =>
     '/search?q=' +
     encodeURIComponent(queryValue) +
@@ -792,21 +845,24 @@ export function SearchPage({
     (queryValue === initialQuery && initialKeywords ? '&keywords=' + encodeURIComponent(initialKeywords) : '') +
     searchSelectionQuery();
 
+  const groupKeywords = (batch?: SearchBatch) => batch?.keywords && !initialKeywords
+    ? '&keywords=' + encodeURIComponent(JSON.stringify(batch.keywords)) : '';
+
   const repeatSearch = () => {
-    searchVisits.delete(visitKey(initialFilters) ?? '');
+    searchVisits.delete(visitKey(requestScope) ?? '');
     setExecution(value => value + 1);
   };
 
   const retrySource = async (source: string, inPlace = false) => {
     if (loading) return;
     // 混合结果的游标绑定整个站点集合。打开独立结果页，返回时复用原集合及位置。
-    if (!inPlace && (!grouped || !previous?.groups)) {
+    if (!inPlace && (!fanOut || !previous?.groups)) {
       if (source === initialSource && !initialCursor) repeatSearch();
-      else navigate(submitUrl(initialQuery, initialScope, source, '', initialLimit, 'grid')
+      else navigate(submitUrl(initialQuery, initialScope, source, '', initialLimit, defaultLayout(sourceCatalog.data?.find(item => item.source === source)?.manifest))
         + (initialFilters || dateParams.has('filters') ? '' : '&filters='));
       return;
     }
-    const key = ensureVisitKey(initialFilters);
+    const key = ensureVisitKey(requestScope);
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
@@ -821,7 +877,7 @@ export function SearchPage({
     try {
       const params = {
         query: initialQuery,
-        keywords: initialKeywords ? JSON.parse(initialKeywords) : undefined,
+        keywords: prior?.keywords ?? previous?.keywords ?? (initialKeywords ? JSON.parse(initialKeywords) : undefined),
         filters: initialFilters ? JSON.parse(initialFilters) : undefined,
         scope: initialScope,
         ...JSON.parse(selection),
@@ -837,7 +893,7 @@ export function SearchPage({
       }
     } catch (error) {
       // 重试仍失败时保留该站已成功的其他关键词结果及其游标。
-      batch = { items: [], nextCursor: prior?.nextCursor ?? previous?.nextCursor, sources: failedSources(error, source) };
+      batch = { keywords: prior?.keywords, items: [], nextCursor: prior?.nextCursor ?? previous?.nextCursor, sources: failedSources(error, source) };
       if (retryCursor) {
         for (const row of batch.sources) {
           if (verificationIdOf(row)) row.details = { retryCursor, ...row.details as object };
@@ -846,7 +902,7 @@ export function SearchPage({
     }
     if (controller.signal.aborted) return;
     setLoading(false);
-    if (visitKey(initialFilters) !== key || searchVisits.get(key) !== previous) return;
+    if (visitKey(requestScope) !== key || searchVisits.get(key) !== previous) return;
     const groups = previous?.groups && new Map(previous.groups);
     const mixed = !groups && !initialSource;
     if (mixed || (inPlace && priorItems.length) || batch.sources.some(status => status.status === 'error')) {
@@ -874,17 +930,19 @@ export function SearchPage({
     const params = new URL(to, window.location.origin).searchParams;
     if (
       params.get('q') === initialQuery &&
+      (params.get('keywords') ?? '') === initialKeywords &&
       params.get('scope') === initialScope &&
       (params.get('source') ?? '') === initialSource &&
       (params.get('cursor') ?? '') === initialCursor &&
       Number(params.get('limit')) === initialLimit &&
-      params.get('view') === initialView &&
+      params.get('view') === view &&
       (params.get('filters') ?? '') === initialFilters
     ) {
       repeatSearch();
     } else navigate(to);
   };
 
+  const recent = useLastSearch(shared.incognito === false);
   const clear = () => {
     abortRef.current?.abort();
     setResults([]);
@@ -893,49 +951,27 @@ export function SearchPage({
     setError(undefined);
     setLoading(false);
     setCancelled(false);
-    if (shared.incognito === false) {
-      try {
-        sessionStorage.removeItem('hp-last-search');
-      } catch {
-        /* ignore */
-      }
-    }
-    navigate(submitUrl(''));
+    if (shared.incognito === false) forgetLastSearch();
+    // Dropping just q can launch an unintended filter-only request.
+    const next = new URLSearchParams(cleared);
+    next.delete('q');
+    next.delete('keywords');
+    navigate('/search?' + next);
   };
 
   const restore = () => {
-    if (shared.incognito !== false) return;
-    try {
-      const value = JSON.parse(sessionStorage.getItem('hp-last-search') ?? 'null') as {
-        q?: string;
-        scope?: string;
-        source?: string;
-        view?: string;
-        filters?: string;
-      } | null;
-      if (value?.q) {
-        executeOrNavigate(
-          submitUrl(
-            value.q,
-            value.scope ?? 'all',
-            value.source ?? '',
-            '',
-            initialLimit,
-            value.view === 'grouped' ? 'grouped' : value.view === 'grid' ? 'grid' : value.view === 'list' ? 'list' : 'grouped',
-            value.filters ?? '',
-          ),
-        );
-      }
-    } catch {
-      /* ignore */
-    }
+    if (!recent || shared.incognito !== false) return;
+    if (recent === location.pathname + location.search) repeatSearch();
+    else navigate(recent);
   };
 
-  const setViewInUrl = (next: 'grid' | 'list' | 'grouped') => {
-    setView(next);
-    navigate(submitUrl(initialQuery, initialScope, initialSource, initialCursor, initialLimit, next));
-  };
-
+  const siteFilterCount = activeFilterCount(parsedFilters ?? {}, declarations) + Number(!!from) + Number(!!to);
+  const filterCount = siteFilterCount + resultFilter.count;
+  const cleared = new URLSearchParams(dateParams);
+  for (const key of ['cursor', 'from', 'to']) cleared.delete(key);
+  // Explicit empty filters keep remembered source defaults from reappearing on this visit.
+  cleared.set('filters', '');
+  const clearFiltersHref = '/search?' + cleared;
   const scopeHref = (scope: string) => submitUrl(initialQuery, scope);
   const nextHref = nextCursor ? submitUrl(initialQuery, initialScope, initialSource, nextCursor) : undefined;
   const firstHref = submitUrl(initialQuery);
@@ -955,125 +991,158 @@ export function SearchPage({
     );
   }
 
+  const scopeLabel = (
+    <span className="search-scope-label" id={scopeDescriptionId}>
+      {t('搜索范围：')}{' '}
+      {initialSource ? <bdi>{sourceLabel(initialSource)}</bdi> : awaitingCatalog ? t('正在加载') :
+        t('参与搜索的站点') + ' · ' + eligibleMultiSources.length + ' / ' + candidates.length}
+      {!initialSource && eligibleMultiSources.length > 0 && eligibleMultiSources.length <= 5 && ' · ' + eligibleMultiSources.map(sourceLabel).join('、')}
+      {streamingProgress ? ` · ${streamingProgress.done} / ${streamingProgress.total}` : ''}
+    </span>
+  );
+
   return (
     <div className="search-page">
-      <PageHeader title={t('搜索')} description={t('提交关键词后并发查询各站点，命中结果实时流式呈现。')}>
+      <PageHeader title={initialSource ? t('站内搜索') : t('搜索')}
+        description={initialSource || initialQuery || filterCount ? undefined : t('提交关键词后并发查询各站点，命中结果实时流式呈现。')}>
         <SearchBox
+          scopeDescriptionId={scopeDescriptionId}
           navigate={navigate}
           initial={initialQuery}
           scope={initialScope}
           source={initialSource}
           view={view}
-          filters={initialFilters}
-          onSearch={(queryValue) => executeOrNavigate(submitUrl(queryValue))}
+          suggestionSources={initialSource ? undefined : eligibleMultiSources}
+          savedConditions={initialSource ? term => {
+            const params = new URLSearchParams({ filters: filtersForQuery(term) });
+            if (from) params.set('from', from);
+            if (to) params.set('to', to);
+            return filterPreset(params, declarations);
+          } : undefined}
+          onSearch={(queryValue, keywords) => {
+            const url = new URL(submitUrl(queryValue), location.origin);
+            if (keywords?.length) url.searchParams.set('keywords', JSON.stringify(keywords));
+            else url.searchParams.delete('keywords');
+            executeOrNavigate(url.pathname + url.search);
+          }}
         />
       </PageHeader>
 
-      {initialSource && resultFilter.controls}
-      {initialSource && manifest ? <details className="browse-tools"><summary>{t('筛选')}</summary>
-        <SourceSearchForm source={initialSource} manifest={manifest} navigate={navigate} results />
-      </details> : null}
-      <p className="search-scope-label">
-        {t('搜索范围：')}
-        {(initialSource ? sourceLabel(initialSource) : '') ||
-          JSON.parse(selection).sources?.map(sourceLabel).join('、') ||
-          (JSON.parse(selection).category
-            ? t(categoryLabels[JSON.parse(selection).category] ?? JSON.parse(selection).category)
-            : t('全部已启用站点'))}
-        {streamingProgress ? ` · ${streamingProgress.done} / ${streamingProgress.total}` : ''}
-      </p>
+      <div className="search-controls">
+        {awaitingCatalog ? scopeLabel : (
+          <SearchScope key={JSON.stringify([initialSource, initialScope, selection, excluded])}
+            summary={scopeLabel} navigate={navigate} sources={candidates} excluded={excluded} empty={emptyScope} />
+        )}
+        {emptyScope && <p role="status">{t('没有可参与本次聚合搜索的站点，请重新选择范围。')}</p>}
 
-      <details
-        className="browse-tools search-options"
-        open={Boolean(initialFilters) || new URLSearchParams(window.location.search).get('mode') === 'reverse'}
-      >
-        <summary>{t('更多')}</summary>
-        <SearchScope navigate={navigate} />
-        <details className="browse-tools" id="reverse-search" open={new URLSearchParams(window.location.search).get('mode') === 'reverse'}>
-          <summary>{t('以图搜图')}</summary>
-          <ReverseSearch navigate={navigate} />
-        </details>
-        <div className="filter-row">
-          <button className="chip" type="button" disabled={shared.incognito !== false} onClick={restore}>
-            {t('恢复上次搜索')}
-          </button>
-          {shared.incognito === true ? <span className="filter-label">{t('无痕模式不保存或恢复最近搜索')}</span> : null}
-          <button className="chip" type="button" onClick={clear}>
-            {t('清空结果')}
-          </button>
-          {loading ? (
-            <button
-              className="chip"
-              type="button"
-              onClick={() => {
-                abortRef.current?.abort();
-                setLoading(false);
-                setStreamingProgress(undefined);
-                setCancelled(true);
-              }}
-            >
-              {t('取消搜索')}
+        {(initialSource && manifest) || filterCount || initialFilters ? (
+          <div className="search-filter-summary">
+            {initialSource && manifest && (
+              <details ref={filterPanel} className="browse-tools" data-active={filterCount > 0}
+                onToggle={event => { if (event.currentTarget.open) setFilterOpened(true); }}>
+                <summary>{t('筛选')}{filterCount > 0 && ' · ' + filterCount}</summary>
+                {resultFilter.controls}
+                {resultFilter.controls && <h3>{t('站点条件')}</h3>}
+                {filterOpened && <SourceSearchForm source={initialSource} manifest={manifest} navigate={navigate} results
+                  onApplied={() => { if (filterPanel.current) filterPanel.current.open = false; }}
+                  onReapply={check.issue && check.retry} />}
+              </details>
+            )}
+            {(filterCount > 0 || initialFilters) && (
+              <button type="button" className="chip" onClick={() => {
+                resultFilter.reset();
+                if (siteFilterCount || initialFilters) navigate(clearFiltersHref);
+              }}>{t('清除全部筛选')}</button>
+            )}
+          </div>
+        ) : null}
+        <FilterCheckStatus check={check} label={t('筛选')} edit={() => {
+          if (filterPanel.current) {
+            filterPanel.current.open = true;
+            filterPanel.current.querySelector('summary')?.focus();
+          }
+        }} />
+        <details className="browse-tools search-options">
+          <summary>{t('更多')}</summary>
+          <details className="browse-tools" id="reverse-search">
+            <summary>{t('以图搜图')}</summary>
+            <ReverseSearch navigate={navigate} />
+          </details>
+          <div className="filter-row">
+            <button className="chip" type="button" disabled={!recent} onClick={restore}>
+              {t('恢复上次搜索')}
             </button>
-          ) : null}
-        </div>
-        <div className="filter-row" role="group" aria-label={t('范围')}>
-          {initialFilters ? (
+            {shared.incognito === true ? <span className="filter-label">{t('无痕模式不保存或恢复最近搜索')}</span> : null}
+            <button className="chip" type="button" onClick={clear}>
+              {t('清空结果')}
+            </button>
+            {loading ? (
+              <button
+                className="chip"
+                type="button"
+                onClick={() => {
+                  abortRef.current?.abort();
+                  setLoading(false);
+                  setStreamingProgress(undefined);
+                  setCancelled(true);
+                }}
+              >
+                {t('取消搜索')}
+              </button>
+            ) : null}
+          </div>
+          <div className="filter-row" role="group" aria-label={t('范围')}>
             <a
-              className="chip"
-              href={submitUrl(initialQuery, initialScope, initialSource, '', initialLimit, view, '')}
-              onClick={(event) =>
-                navigateClick(event, navigate, submitUrl(initialQuery, initialScope, initialSource, '', initialLimit, view, ''))
-              }
+              href={scopeHref('all')}
+              className={'chip ' + (initialScope === 'all' ? 'active' : '')}
+              onClick={(event) => navigateClick(event, navigate, scopeHref('all'))}
             >
-              {t('清除来源筛选')}
+              {t('全部内容')}
             </a>
-          ) : null}
-          <a
-            href={scopeHref('all')}
-            className={'chip ' + (initialScope === 'all' ? 'active' : '')}
-            onClick={(event) => navigateClick(event, navigate, scopeHref('all'))}
-          >
-            {t('全部内容')}
-          </a>
-          <a
-            href={scopeHref('title')}
-            className={'chip ' + (initialScope === 'title' ? 'active' : '')}
-            onClick={(event) => navigateClick(event, navigate, scopeHref('title'))}
-          >
-            {t('标题')}
-          </a>
-          {(
-            [
-              ['summary', t('简介')],
-              ['id', t('编号')],
-              ['link', t('链接')],
-              ['metadata', t('资料')],
-            ] as const
-          ).map(([scope, label]) => (
             <a
-              key={scope}
-              className={'chip ' + (initialScope === scope ? 'active' : '')}
-              href={scopeHref(scope)}
-              onClick={(event) => navigateClick(event, navigate, scopeHref(scope))}
+              href={scopeHref('title')}
+              className={'chip ' + (initialScope === 'title' ? 'active' : '')}
+              onClick={(event) => navigateClick(event, navigate, scopeHref('title'))}
             >
-              {label}
+              {t('标题')}
             </a>
-          ))}
-        </div>
-      </details>
+            {(
+              [
+                ['summary', t('简介')],
+                ['id', t('编号')],
+                ['link', t('链接')],
+                ['metadata', t('资料')],
+              ] as const
+            ).map(([scope, label]) => (
+              <a
+                key={scope}
+                className={'chip ' + (initialScope === scope ? 'active' : '')}
+                href={scopeHref(scope)}
+                onClick={(event) => navigateClick(event, navigate, scopeHref(scope))}
+              >
+                {label}
+              </a>
+            ))}
+          </div>
+        </details>
 
-      <div className="filter-row">
-        <Button aria-pressed={view === 'grouped'} onClick={() => setViewInUrl('grouped')}>
-          {t('站点分组')}
-        </Button>
-        <Button aria-pressed={view === 'grid'} onClick={() => setViewInUrl('grid')}>
-          {t('网格')}
-        </Button>
-        <Button aria-pressed={view === 'list'} onClick={() => setViewInUrl('list')}>
-          {t('列表')}
-        </Button>
+        <div className="filter-row">
+          {!initialSource && <Button aria-pressed={view === 'grouped'} onClick={() => setViewInUrl('grouped')}>
+            {t('站点分组')}
+          </Button>}
+          <Button aria-pressed={view === 'grid'} onClick={() => setViewInUrl('grid')}>
+            {t('网格')}
+          </Button>
+          <Button aria-pressed={view === 'list'} onClick={() => setViewInUrl('list')}>
+            {t('列表')}
+          </Button>
+        </div>
       </div>
 
+      {locallyEmpty && <p role="status">
+        {t('已加载的作品中没有符合条件的结果。')}{' '}
+        <button className="chip" type="button" onClick={resultFilter.reset}>{t('清除本组')} · {t('当前结果')}</button>
+      </p>}
       {cancelled ? <StatusMessage title={t('搜索已取消')}>{t('可以重新提交当前关键词。')}</StatusMessage> : null}
       {[...searchFailures(sourceResults)].map(([source, errors]) => (
           <StatusMessage
@@ -1106,15 +1175,15 @@ export function SearchPage({
       <StateView
         loading={loading && !results.length}
         error={error}
-        empty={!loading && !error && !cancelled && Boolean(initialQuery || initialFilters) && !results.length && !sourceResults.some(row => row.status === 'error')}
+        empty={check.ready && !emptyScope && !locallyEmpty && !loading && !error && !cancelled && Boolean(initialQuery || initialFilters) && !results.length && !sourceResults.some(row => row.status === 'error')}
         emptyDetail={t('没有匹配结果，可修改关键词或筛选条件后重试。')}
       >
         {view === 'grouped'
           ? [...new Set(results.map((work) => work.source))].map((src) => {
               const groupItems = results.filter((work) => work.source === src);
               const batch = groupBatches.current.get(src);
-              const fullSourceHref = submitUrl(initialQuery, initialScope, src, '', batch ? 12 : initialLimit, 'grid', initialFilters)
-                + (initialFilters || dateParams.has('filters') ? '' : '&filters=');
+              const fullSourceHref = submitUrl(initialQuery, initialScope, src, '', batch ? 12 : initialLimit, defaultLayout(sourceCatalog.data?.find(item => item.source === src)?.manifest), initialFilters)
+                + (initialFilters || dateParams.has('filters') ? '' : '&filters=') + groupKeywords(batch);
               return (
                 <section className="section-block" key={src} aria-label={sourceLabel(src)}>
                   <div className="section-header" style={{ marginBottom: 12 }}>
@@ -1122,7 +1191,7 @@ export function SearchPage({
                     <a href={fullSourceHref} onClick={event => navigateClick(event, href => {
                       navigate(href);
                       if (batch && location.href === new URL(href, location.origin).href) {
-                        saveVisit(ensureVisitKey(initialFilters), batch);
+                        saveVisit(ensureVisitKey(cacheScope(src)), batch);
                       }
                     }, fullSourceHref)}>
                       {t('查看此站全部')} ({groupItems.length}+)
@@ -1142,6 +1211,15 @@ export function SearchPage({
       </StateView>
 
       <nav className="action-row" aria-label={t('搜索分页')}>
+        {view !== 'grouped' && fanOut && [...groupBatches.current].map(([src, batch]) => {
+          if (!batch.nextCursor) return null;
+          const href = submitUrl(initialQuery, initialScope, src, '', 12, view, initialFilters)
+            + (initialFilters || dateParams.has('filters') ? '' : '&filters=') + groupKeywords(batch);
+          return <a key={src} className="chip" href={href} onClick={event => navigateClick(event, url => {
+            navigate(url);
+            if (location.href === new URL(url, location.origin).href) saveVisit(ensureVisitKey(cacheScope(src)), batch);
+          }, href)}>{sourceLabel(src)} · {t('查看此站全部')}</a>;
+        })}
         {initialCursor ? (
           <a className="chip" href={firstHref} onClick={(event) => navigateClick(event, navigate, firstHref)}>
             {t('返回首页')}

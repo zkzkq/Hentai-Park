@@ -13,7 +13,7 @@ import { PreferenceSettingsContext } from '../preferences.js';
 type SimilarFavorite = NonNullable<Awaited<ReturnType<typeof api.similarFavorite>>['match']>;
 
 export function FavoriteButton({ work, navigate, className, disabled }: {
-  work: ApiWork; navigate: (to: string) => void; className: string; disabled?: boolean;
+  work: Pick<ApiWork, 'source' | 'workId' | 'title'>; navigate: (to: string) => void; className: string; disabled?: boolean;
 }) {
   const { source, workId, title } = work;
   const shared = useSharedState();
@@ -55,7 +55,6 @@ export function FavoriteButton({ work, navigate, className, disabled }: {
         onAction: async () => {
           try {
             await api.setLibrary({ source, workId, favorite: previousFavorite });
-            window.dispatchEvent(new Event('hp:invalidate'));
           } catch (reason) {
             showToast(errorMessage(reason), 'danger');
           }

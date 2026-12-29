@@ -1,21 +1,32 @@
-use gtk::{gdk, prelude::*};
-use std::{cell::RefCell, sync::OnceLock};
+use gtk::{gdk, gio, prelude::*};
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    static THEME_MODE: Cell<i64> = const { Cell::new(0) };
+    static APPLYING: Cell<bool> = const { Cell::new(false) };
+    static PORTAL_SETTINGS: RefCell<Option<gio::Settings>> = const { RefCell::new(None) };
 }
 
-static SYSTEM_DARK: OnceLock<bool> = OnceLock::new();
-
 fn detect_system_dark(settings: &gtk::Settings) -> bool {
-    *SYSTEM_DARK.get_or_init(|| {
-        let prefer = settings.property::<bool>("gtk-application-prefer-dark-theme");
-        let name = settings
-            .property::<Option<String>>("gtk-theme-name")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        prefer || name.contains("dark")
-    })
+    let gnome_dark = PORTAL_SETTINGS.with(|slot| {
+        slot.borrow().as_ref().and_then(|gs| {
+            let scheme = gs.string("color-scheme");
+            match scheme.as_str() {
+                "prefer-dark" => Some(true),
+                "prefer-light" | "default" => Some(false),
+                _ => None,
+            }
+        })
+    });
+    if let Some(dark) = gnome_dark {
+        return dark;
+    }
+    let name = settings
+        .property::<Option<String>>("gtk-theme-name")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.contains("dark") || settings.property::<bool>("gtk-application-prefer-dark-theme")
 }
 
 pub fn install(theme_mode: i64) {
@@ -31,20 +42,44 @@ pub fn install(theme_mode: i64) {
                 );
             }
             *guard = Some(provider);
+
+            // Observe GNOME color-scheme changes dynamically when available.
+            if let Some(schema) = gio::SettingsSchemaSource::default()
+                .and_then(|src| src.lookup("org.gnome.desktop.interface", true))
+            {
+                if schema.has_key("color-scheme") {
+                    let gs = gio::Settings::new("org.gnome.desktop.interface");
+                    gs.connect_changed(Some("color-scheme"), |_, _| {
+                        if THEME_MODE.with(|m| m.get()) == 0 {
+                            apply(0);
+                        }
+                    });
+                    PORTAL_SETTINGS.with(|p| *p.borrow_mut() = Some(gs));
+                }
+            }
+            if let Some(settings) = gtk::Settings::default() {
+                settings.connect_gtk_theme_name_notify(|_| {
+                    if !APPLYING.with(|a| a.get()) && THEME_MODE.with(|m| m.get()) == 0 {
+                        apply(0);
+                    }
+                });
+            }
         }
     });
     apply(theme_mode);
 }
 
 pub fn apply(theme_mode: i64) {
+    THEME_MODE.with(|m| m.set(theme_mode));
     let dark = if let Some(settings) = gtk::Settings::default() {
-        let system = detect_system_dark(&settings);
         let is_dark = match theme_mode {
             1 => false,
             2 => true,
-            _ => system,
+            _ => detect_system_dark(&settings),
         };
+        APPLYING.with(|a| a.set(true));
         settings.set_gtk_application_prefer_dark_theme(is_dark);
+        APPLYING.with(|a| a.set(false));
         is_dark
     } else {
         theme_mode != 1
@@ -52,7 +87,7 @@ pub fn apply(theme_mode: i64) {
     let css = build_css(dark);
     PROVIDER.with(|slot| {
         if let Some(provider) = slot.borrow().as_ref() {
-            provider.load_from_data(&css);
+            provider.load_from_string(&css);
         }
     });
 }
@@ -76,7 +111,6 @@ fn build_css(dark: bool) -> String {
         danger_soft,
         toast_bg,
         toast_fg,
-        skeleton_bg,
         shadow,
     ) = if dark {
         (
@@ -97,7 +131,6 @@ fn build_css(dark: bool) -> String {
             "rgba(229, 107, 111, 0.18)",
             "#2B2926",
             "#F5F2EC",
-            "#2A2825",
             "rgba(0, 0, 0, 0.45)",
         )
     } else {
@@ -110,8 +143,8 @@ fn build_css(dark: bool) -> String {
             "#1F1E1C",
             "#625E57",
             "#E0DCD4",
-            "#C96442",
-            "#B85434",
+            "#B54F31",
+            "#A3462B",
             "#FFFFFF",
             "rgba(201, 100, 66, 0.14)",
             "#A34829",
@@ -119,7 +152,6 @@ fn build_css(dark: bool) -> String {
             "rgba(198, 61, 61, 0.12)",
             "#242220",
             "#FAF8F5",
-            "#E6E2DA",
             "rgba(31, 30, 28, 0.16)",
         )
     };
@@ -144,6 +176,60 @@ headerbar {{
     background-color: {surface};
     padding: 6px 12px;
     border-bottom: 1px solid {outline};
+}}
+
+.park-sidebar {{
+    background-color: {surface};
+    padding: 10px 8px;
+}}
+
+button.park-sidebar-row {{
+    border-radius: 10px;
+    padding: 7px 12px;
+    min-height: 36px;
+    background-color: transparent;
+    color: {on_surface};
+    border: 1px solid transparent;
+    font-weight: 500;
+}}
+
+button.park-sidebar-row:hover {{
+    background-color: {high};
+}}
+
+button.park-sidebar-active {{
+    background-color: {accent_soft};
+    color: {accent_soft_fg};
+    font-weight: 600;
+}}
+
+button.park-sidebar-active:hover {{
+    background-color: {accent_soft};
+}}
+
+.park-directory-grid > flowboxchild {{
+    padding: 0;
+    margin: 0;
+}}
+
+button.park-directory-item {{
+    background-color: {card};
+    color: {on_surface};
+    border: 1px solid {outline};
+    border-radius: 10px;
+    padding: 10px 14px;
+    min-height: 40px;
+    font-weight: 500;
+}}
+
+button.park-directory-item:hover {{
+    background-color: {high};
+    border-color: {accent};
+}}
+
+checkbutton {{
+    margin-start: 0;
+    padding: 4px 0;
 }}
 
 .park-workspace {{
@@ -177,6 +263,7 @@ button {{
 }}
 
 button.suggested-action {{
+    background-image: none;
     background-color: {accent};
     color: {accent_fg};
     border: 1px solid {accent};
@@ -186,6 +273,14 @@ button.suggested-action {{
 button.suggested-action:hover {{
     background-color: {accent_hover};
     border-color: {accent_hover};
+}}
+
+button.suggested-action:disabled,
+.park-onboarding button.suggested-action:disabled {{
+    background-color: {high};
+    border-color: {outline};
+    color: {on_variant};
+    box-shadow: none;
 }}
 
 button.park-pill {{
@@ -410,24 +505,6 @@ button.park-card:hover {{
     border-color: {accent};
 }}
 
-.park-skeleton {{
-    background-color: {skeleton_bg};
-    border: 1px solid {outline};
-    border-radius: 12px;
-    padding: 8px;
-}}
-
-.park-skeleton-thumb {{
-    background-color: {highest};
-    border-radius: 8px;
-}}
-
-.park-skeleton-line {{
-    background-color: {highest};
-    border-radius: 4px;
-    min-height: 12px;
-}}
-
 .park-toast {{
     background-color: {toast_bg};
     color: {toast_fg};
@@ -442,11 +519,16 @@ button.park-card:hover {{
 }}
 
 .park-toast button {{
+    background-image: none;
     background-color: {accent};
     color: {accent_fg};
     border-radius: 8px;
     padding: 3px 10px;
     font-weight: 600;
+}}
+
+.park-toast button label {{
+    color: {accent_fg};
 }}
 
 .park-lock-overlay {{
@@ -574,7 +656,33 @@ separator {{
     background-color: {outline};
 }}
 
+gridview.park-library {{
+    background: transparent;
+    color: {on_surface};
+}}
+
+.park-ranking-row {{
+    padding: 12px 4px;
+}}
+
+.park-ranking-rank {{
+    color: {on_surface};
+    font-size: 16px;
+    font-weight: 600;
+}}
+
+.park-ranking-title {{
+    color: {on_surface};
+    font-size: 14px;
+    font-weight: 600;
+}}
+
+.park-ranking-actions {{
+    margin-top: 2px;
+}}
+
 .dim-label {{
+    opacity: 1;
     color: {on_variant};
 }}
 "#

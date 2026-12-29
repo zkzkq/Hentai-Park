@@ -16,19 +16,34 @@ namespace Park.App.Views;
 
 internal static class DetailTagMenu
 {
-    public static async Task<Dictionary<(string, string), string>> ReadLabelsAsync(WorkDetail work)
+    public static Task<Dictionary<(string, string), string>> ReadLabelsAsync(WorkDetail work, CancellationToken ct = default) =>
+        ReadLabelsAsync(work.Item.Source, work.TagGroups.SelectMany(group => group.Tags
+            .Select(tag => new DictionaryTerm(tag.Name, group.Namespace))), ct);
+
+    internal static Task<Dictionary<(string, string), string>> ReadChoicesAsync(string source,
+        IEnumerable<(string Key, string Label)> choices, CancellationToken ct) =>
+        ReadLabelsAsync(source, choices.Where(row => row.Key is "genre" or "category" or "categories" or "tag" or "tags")
+            .Select(row => new DictionaryTerm(row.Label, row.Key)), ct);
+
+    internal static async Task<Dictionary<(string, string), string>> ReadLabelsAsync(string source,
+        IEnumerable<DictionaryTerm> input, CancellationToken ct)
     {
         var result = new Dictionary<(string, string), string>();
-        var source = work.Item.Source;
+        var terms = input.Distinct().ToArray();
+        if (terms.Length == 0) return result;
         var locale = L.CurrentLocale;
         try
         {
-            var bytes = await AppHost.Instance.Database.DictionaryAsync(source, locale, CancellationToken.None);
+            var bytes = await AppHost.Instance.Database.DictionaryAsync(source, locale, ct).ConfigureAwait(false);
             if (bytes == null) return result;
-            using var pack = new SearchDictionary(bytes, source, locale);
-            foreach (var group in work.TagGroups)
-                foreach (var tag in group.Tags)
-                    if (pack.Translation(tag.Name,group.Namespace) is { } text) result[(group.Namespace,tag.Name)] = text;
+            await Task.Run(() =>
+            {
+                using var pack = new SearchDictionary(bytes, source, locale);
+                ct.ThrowIfCancellationRequested();
+                var translated = pack.Translations(terms);
+                for (int i = 0; i < terms.Length; i++)
+                    if (translated[i] is { } text) result[(terms[i].Namespace, terms[i].Name)] = text;
+            }, ct).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or PreferenceException) { }
         return result;

@@ -18,9 +18,6 @@
 
 ## 下载与平台
 
-- **稳定版**：[v0.18.1](https://github.com/twobirdsfly/Hentai-Park/releases/tag/v0.18.1)
-- **体验版**：[v0.17.6](https://github.com/twobirdsfly/Hentai-Park/releases/tag/v0.17.6)
-
 HentaiPark 最初只为 Android 手机开发。**目前唯一推荐日常使用的是 Android 手机版。** 只有手机版的界面布局和操作体验经过真机实测与反复微调。Android 平板和其他各端都还处于原型验证阶段。
 
 - **Android 手机、Android 平板**：均可安装 Android 7.0+ APK，多数设备选 `arm64-v8a`。平板的大屏布局与交互仍在验证中。
@@ -106,6 +103,8 @@ Web 备份默认包含模型连接设置和参数。导出模型 API 密钥需�
 **如何反馈问题？**
 
 通过 Issues 提供应用版本、站点名称和复现步骤。请隐藏账号、Cookie、Token、备份文件与完整签名链接。
+
+**请尽量不要在本仓库提交要求新增或删除插件的 Issue 或 PR。** 增删插件的 PR 无法通过合并检查。欢迎反馈已有插件的故障或提交修复。
 
 [日志说明](docs/DIAGNOSTICS.md)
 

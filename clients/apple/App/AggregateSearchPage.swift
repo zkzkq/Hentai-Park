@@ -11,6 +11,7 @@ import SwiftUI
   var category: String? = nil
   var preferred: String? = nil
   var metadataOnly = false
+  @StateObject private var translationPage = TranslationPage()
   @State private var history: [String] = []
   @State private var historyError = false
   @State private var historyEpoch=UUID()
@@ -55,21 +56,25 @@ import SwiftUI
   @State private var suggestions:[String:[SiteQuerySuggestion]]=[:]
   @State private var suggestionsFor:[String]=[]
   @FocusState private var queryFocused:Bool
+  @Environment(\.onlineSearchSuggestions) private var suggestionsEnabled
+  @State private var composing = false
   private var suggestionSites:[InstalledSite]{
     guard let scope,!metadataOnly else{return []}
     return scope.included.filter(\.searchSuggestions)
   }
-  private var suggestionKey:[String]{
-    guard queryFocused,suggestedRoute==nil,selected==nil,group==nil else{return []}
-    let word=query.trimmingCharacters(in:.whitespacesAndNewlines)
-    guard !word.isEmpty, !word.contains("://") else{return []}
-    return [word,locale]+suggestionSites.map(\.key)
+  private var suggestionKey: [String] {
+    guard suggestedRoute == nil, selected == nil, group == nil, direct == nil else { return [] }
+    return SearchSuggestionInput.key(query, locale: locale, sites: suggestionSites.map(\.key),
+      enabled: suggestionsEnabled, incognito: incognito, focused: queryFocused, composing: composing)
   }
   @State private var choosing = false
   @State private var excluded = Set<String>()
   @State private var saving = false
   @State private var revealBlocked=false
   @State private var hidePreviews=false
+  private var previewsAvailable: Bool {
+    scope?.included.contains { (group == nil || group == $0.key) && $0.previewContent } == true
+  }
   @State private var translatePrompt=false
   @State private var translatedWords:[String]=[]
   @State private var confirmReveal=false
@@ -86,25 +91,30 @@ import SwiftUI
       if let group, let row = rows.first(where: { $0.id == group }) {
         Text(row.site.name ?? row.id).font(.headline)
       } else {
-        ParkSearchCapsule(text: $query, placeholder: tr("搜索"), accessibilityID: "aggregate-keyword") { submit() }
-          .focused($queryFocused)
+        ParkSearchCapsule(text: $query, placeholder: tr(metadataOnly ? "搜索作品资料" : "搜索"),
+          clearLabel: tr("清空"), accessibilityID: "aggregate-keyword", focus: $queryFocused,
+          clearID: metadataOnly ? "reference-clear-search" : nil, onClear: {
+            if metadataOnly { initialConsumed = true; resetResults() }
+          }, onSubmit: { submit() })
+          .modifier(SearchComposition(focused: queryFocused, marked: $composing))
           .submitLabel(.search)
         Button { submit() } label: {
           Label(tr("搜索"), systemImage: "arrow.up").labelStyle(.iconOnly)
         }.buttonStyle(ParkCircleGlassButtonStyle())
           .accessibilityIdentifier("aggregate-submit").disabled(scope == nil)
-        if metadataOnly && (!query.isEmpty || !term.isEmpty) {
-          Button(tr("清空")) { query = ""; initialConsumed = true; resetResults() }
-            .accessibilityIdentifier("reference-clear-search")
-        }
       }
     }.padding(.horizontal, 16).padding(.top, 8)
   }
 
+  private var scopeCaption: String {
+    let count = scope?.included.count ?? 0
+    return tr("参与搜索的站点") + " · " + String(count) + "/" + String(scope?.sites.count ?? 0)
+  }
+
   private var searchTools: some View {
     ParkAdaptiveToolbar { compact in
-        if group == nil && category == nil {
-          if !metadataOnly && !availableDomains.isEmpty {
+        if group == nil {
+          if category == nil && !metadataOnly && !availableDomains.isEmpty {
             Menu {
               Picker(tr("内容分类"), selection: $selectedDomain) {
                 Text(tr("全部分类")).tag("")
@@ -116,17 +126,22 @@ import SwiftUI
               Label(tr(selectedDomain.isEmpty ? "全部分类" : label), systemImage: "square.grid.2x2")
             }.buttonStyle(ParkGlassPillButtonStyle()).accessibilityIdentifier("aggregate-domain")
           }
-          Button { excluded = scope?.excluded ?? []; choosing = true } label: {
-            if compact { Image(systemName: "globe") } else { Label(tr("站点"), systemImage: "globe") }
-          }.buttonStyle(ParkGlassPillButtonStyle()).disabled(scope == nil)
-            .accessibilityLabel(Text(tr("站点")))
+          if preferred == nil {
+            Button { excluded = scope?.excluded ?? []; choosing = true } label: {
+              let count = String(scope?.included.count ?? 0)
+              Label(compact ? count : tr("站点") + " · " + count, systemImage: "globe")
+            }.buttonStyle(ParkGlassPillButtonStyle()).disabled(scope?.sites.isEmpty != false)
+              .accessibilityLabel(Text(scopeCaption))
+          }
         }
         if !metadataOnly {
           Menu {
             Button(tr(revealBlocked ? "隐藏被过滤内容" : "显示被过滤内容")) {
               if revealBlocked { setReveal(false) } else { confirmReveal = true }
             }
-            Button(tr(hidePreviews ? "显示预览内容" : "隐藏预览内容")) { hidePreviews.toggle() }
+            if previewsAvailable {
+              Button(tr(hidePreviews ? "显示预览内容" : "隐藏预览内容")) { hidePreviews.toggle() }
+            }
           } label: {
             if compact { Image(systemName: "slider.horizontal.3") } else { Label(tr("筛选"), systemImage: "slider.horizontal.3") }
           }.buttonStyle(ParkGlassPillButtonStyle()).disabled(scope == nil)
@@ -190,7 +205,7 @@ import SwiftUI
   private struct ResultGroup: Identifiable {
     let row: SiteSearchSection
     let items: [SiteWork]
-    let exact: Bool
+    let rank: Int
     var id: String { row.id }
   }
 
@@ -198,17 +213,24 @@ import SwiftUI
     let ids = matches
     let sections = rows.compactMap { row -> ResultGroup? in
       guard group == nil || group == row.id else { return nil }
-      var visible = hidePreviews ? row.items.filter { !$0.onlyPreviews } : row.items
+      let visible = hidePreviews && row.site.previewContent ? row.items.filter { !$0.onlyPreviews } : row.items
       guard !visible.isEmpty || group != nil else { return nil }
       let target = ids[row.id] ?? term
-      let index = visible.firstIndex { $0.id == target }
-      if let index, index > 0 {
-        let exact = visible.remove(at: index)
-        visible.insert(exact, at: 0)
+      let terms = row.terms.isEmpty ? [term] : row.terms
+      func rank(_ item: SiteWork) -> Int {
+        if item.id == target || terms.contains(where: {
+          item.workCode?.caseInsensitiveCompare($0) == .orderedSame || item.title.caseInsensitiveCompare($0) == .orderedSame
+        }) { return 0 }
+        if terms.contains(where: { word in
+          item.title.localizedCaseInsensitiveContains(word) ||
+            item.tags?.contains(where: { $0.localizedCaseInsensitiveContains(word) }) == true
+        }) { return 1 }
+        return 2
       }
-      return ResultGroup(row: row, items: visible, exact: index != nil)
+      let ranked = visible.map { (item: $0, rank: rank($0)) }.sorted { $0.rank < $1.rank }
+      return ResultGroup(row: row, items: ranked.map(\.item), rank: ranked.first?.rank ?? 3)
     }
-    return sections.filter(\.exact) + sections.filter { !$0.exact }
+    return sections.sorted { $0.rank < $1.rank }
   }
 
   @ViewBuilder private var results: some View {
@@ -227,7 +249,7 @@ import SwiftUI
       }.listRowBackground(Color.clear)
     }
     ForEach(sections) { section in
-      SearchResultSection(session: session, section: section.row, items: section.items,
+      SearchResultSection(session: session, locale: locale, translationPage: translationPage, section: section.row, items: section.items,
         compact: group == nil && rows.count > 1, metadataOnly: metadataOnly, tr: tr,
         open: { selected = (section.row.site, $0) },
         expand: { group = section.id }, more: { requestMore(section.id) })
@@ -308,6 +330,15 @@ import SwiftUI
             else if referenceError{Button(tr("重试")){statusReset();revision+=1}}
           } else if scope == nil { ProgressView() }
           List {
+            if group == nil, let scope, scope.included.isEmpty {
+              if scope.sites.isEmpty {
+                Text(tr("暂无可用的搜索站点")).foregroundStyle(.secondary)
+                Button(tr("刷新")) { reload += 1 }
+              } else {
+                Text(tr("没有可参与本次聚合搜索的站点，请重新选择范围。")).foregroundStyle(.secondary)
+                Button(scopeCaption) { excluded = scope.excluded; choosing = true }
+              }
+            }
             if group == nil {
               if !links.isEmpty {
                 Section(header: Text(tr("选择作品"))) {
@@ -353,7 +384,7 @@ import SwiftUI
                 Button(tr("清空"),role: .destructive) { editHistory(.clear) }
               }
             }
-            if !term.isEmpty && term == input && !referenceError {
+            if !term.isEmpty && term == input && !referenceError && scope?.included.isEmpty == false {
               results
             }
           }.id(revision).parkPageSurface()
@@ -384,6 +415,7 @@ import SwiftUI
       let key=suggestionKey;suggestions=[:];suggestionsFor=key
       guard key.count>2,let library=InstalledSources.library,let word=key.first else{return}
       do{try await Task.sleep(nanoseconds:300_000_000)}catch{return}
+      guard !Task.isCancelled, key == suggestionKey else { return }
       let sites=suggestionSites
       // At most four active suggestion requests. One failing site does not remove another's rows.
       for i in stride(from:0,to:sites.count,by:4){
@@ -441,7 +473,7 @@ import SwiftUI
         status = nil
       } catch { if !Task.isCancelled { status = "站点加载失败，请重试" } }
     }.task(id: revision) {
-      guard let library = InstalledSources.library, let scope, !term.isEmpty else { return }
+      guard let library = InstalledSources.library, let scope, !scope.included.isEmpty, !term.isEmpty else { return }
       if !metadataOnly {
         let word = term
         // Pure manifest lookup happens before an ordinary search can transmit a recognized work URL.
@@ -456,7 +488,10 @@ import SwiftUI
           }
         }catch {if !Task.isCancelled{referenceError=true;status="站点加载失败，请重试"};return}
       }
-      let batch = AggregateSearch(session: session, library: library, keyword: term, scope: scope,revealBlocked:revealBlocked && !metadataOnly,translatedKeywords:translatedWords)
+      let settings = try? await session.privacySettings()
+      guard !Task.isCancelled else { return }
+      let automatic = !metadataOnly && !incognito && settings?.incognito != true && settings?.autoTranslateSearch == true
+      let batch = AggregateSearch(session: session, library: library, keyword: term, scope: scope,revealBlocked:revealBlocked && !metadataOnly,translatedKeywords:translatedWords, autoTranslate:automatic)
       active = batch
       await batch.start()
       for await snapshot in batch.updates {
@@ -472,8 +507,10 @@ import SwiftUI
     }
     .sheet(isPresented: $choosing) {
       VStack(alignment: .leading) {
-        Text(tr("站点")).font(.headline)
-        List(scope?.sites ?? []) { site in
+        let sites = scope?.sites ?? []
+        let count = sites.filter { !excluded.contains($0.key) }.count
+        Text(tr("参与搜索的站点") + " · " + String(count) + "/" + String(sites.count)).font(.headline)
+        List(sites) { site in
           Toggle(site.name ?? site.key, isOn: Binding(get: { !excluded.contains(site.key) }, set: { include in
             if include { excluded.remove(site.key) } else { excluded.insert(site.key) }
           }))
@@ -483,7 +520,7 @@ import SwiftUI
           Button(tr("取消")) { choosing = false }
           Spacer()
           Button(tr("应用")) {
-            guard !saving else { return }
+            guard !saving, count > 0 else { return }
             saving = true
             Task {
               defer { saving = false }
@@ -493,10 +530,10 @@ import SwiftUI
                 scope = try await session.searchScope(library,category: domain,preferred: preferred,metadataOnly: metadataOnly)
                 status = nil
                 choosing = false
-                restartSearch()
+                if term.isEmpty && !input.isEmpty { submit() } else { restartSearch() }
               } catch { status = "保存失败，请重试" }
             }
-          }
+          }.disabled(count == 0 || excluded == scope?.excluded)
         }
       }.padding().disabled(saving).interactiveDismissDisabled(saving)
     }
@@ -525,7 +562,11 @@ import SwiftUI
   }
 
   private func submit(translations:[String]=[]) {
-    guard scope != nil else { return }
+    guard !composing, let scope else { return }
+    guard !scope.included.isEmpty else {
+      if !scope.sites.isEmpty { excluded = scope.excluded; choosing = true }
+      return
+    }
     statusReset()
     translatedWords=translations
     queryFocused=false;suggestions=[:]
@@ -560,6 +601,8 @@ import SwiftUI
 // Keep a short preview per site. Expanding reuses the same page, cursor and filters.
 @MainActor private struct SearchResultSection: View {
   let session: ProgressSession
+  let locale: String
+  @ObservedObject var translationPage: TranslationPage
   let section: SiteSearchSection
   let items: [SiteWork]
   let compact: Bool
@@ -636,7 +679,10 @@ import SwiftUI
 
   private func content(_ item: SiteWork, grid: Bool, aspect: CGFloat) -> some View {
     ParkResultPreview(session: session, site: site, item: item, tr: tr, gridAspect: grid ? aspect : nil) {
-      Text(item.title)
+      if let library = InstalledSources.library {
+        RemoteText(original: item.title, dictionary: nil, session: session, library: library,
+                   locale: locale, page: translationPage)
+      } else { Text(item.title) }
     }
   }
 }

@@ -59,29 +59,60 @@ internal fun TavernSettings(prefs:ReaderPreferences,leave:()->Unit) {
     var choices by remember { mutableStateOf<List<String>>(emptyList()) }
     var catalogError by remember(base,key,clear) { mutableStateOf("") }
     var retry by remember {mutableIntStateOf(0)}
+    var saved by remember { mutableStateOf(emptyList<String>()) }
+    var pendingExit by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun fields() = listOf(base.trim().trimEnd('/'), model.trim(), prompt.ifBlank { "" },
+        temperature.trim().toDoubleOrNull()?.toString() ?: temperature,
+        maxTokens.trim().toIntOrNull()?.toString() ?: maxTokens,
+        contextTokens.trim().toIntOrNull()?.toString() ?: contextTokens)
+    val dirty = ready && (key.isNotBlank() || clear || fields() != saved)
+    val navigation = LocalSettingsNavigation.current
+    val currentDirty by rememberUpdatedState(dirty)
+    fun requestExit(action: () -> Unit) {
+        if (busy) return
+        if (currentDirty) pendingExit = action else action()
+    }
+    fun goBack() = requestExit(leave)
+    DisposableEffect(navigation) {
+        navigation?.beforeLeave = ::requestExit
+        onDispose { navigation?.beforeLeave = null }
+    }
+    pendingExit?.let { action ->
+        AlertDialog(onDismissRequest = { pendingExit = null },
+            title = { Text(prefs.tr("放弃未保存的更改？")) },
+            dismissButton = { TextButton(onClick = { pendingExit = null }) { Text(prefs.tr("继续编辑")) } },
+            confirmButton = { TextButton(onClick = { key = ""; pendingExit = null; action() }) { Text(prefs.tr("放弃更改")) } })
+    }
     LaunchedEffect(retry) {
         try {val config=TavernService.config(context);base=config.optString("baseUrl");model=config.optString("model")
             prompt=config.optString("systemPrompt");temperature=config.optDouble("temperature",0.7).toString()
             maxTokens=config.optInt("maxTokens",4096).toString();contextTokens=config.optInt("contextTokens",65536).toString()
-            storedKey=config.optString("secretRef").isNotBlank();clear=false;ready=true;failed=false}
+            storedKey=config.optString("secretRef").isNotBlank();clear=false;saved=fields();ready=true;failed=false}
         catch (_:Exception) {failed=true}
     }
     if (choices.isNotEmpty()) AlertDialog(onDismissRequest={choices=emptyList()},title={Text(prefs.tr("选择模型"))},
         text={ androidx.compose.foundation.lazy.LazyColumn { items(choices.size) { i ->
             TextButton(onClick={model=choices[i];choices=emptyList()}) {Text(choices[i])}
         } } },confirmButton={},dismissButton={TextButton(onClick={choices=emptyList()}){Text(prefs.tr("取消"))}})
-    BackHandler {leave()}
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()
+    val embedded = LocalEmbeddedSettingsPane.current
+    BackHandler(enabled = !embedded) { goBack() }
+    Column(Modifier.fillMaxSize().then(if (embedded) Modifier else Modifier.systemBarsPadding()).imePadding()
         .then(if (ready || failed) Modifier.verticalScroll(rememberScrollState()) else Modifier)
         .padding(horizontal = ParkGap.page).padding(bottom = ParkGap.page),
         verticalArrangement=Arrangement.spacedBy(12.dp)) {
-        TavernBar(prefs, prefs.tr("AI 服务设置"), leave)
+        if (embedded) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                ParkBarTitle(prefs.tr("AI 服务设置"))
+            }
+        } else {
+            TavernBar(prefs, prefs.tr("AI 服务设置"), ::goBack)
+        }
         Text(prefs.tr("酒馆需要自行配置兼容 OpenAI 的 AI 服务；对话内容会发送到所选服务。"),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if(failed && !ready){TextButton(onClick={retry++}){Text(prefs.tr("加载失败"))};return@Column}
         if (!ready) { PageLoading(); return@Column }
         OutlinedTextField(base,{base=it},Modifier.fillMaxWidth(),enabled=!loadingModels && !busy,label={Text(prefs.tr("接口地址"))},singleLine=true)
-        OutlinedTextField(model,{model=it},Modifier.fillMaxWidth(),label={Text(prefs.tr("模型名称"))},singleLine=true)
+        OutlinedTextField(model,{model=it},Modifier.fillMaxWidth(),enabled=!busy,label={Text(prefs.tr("模型名称"))},singleLine=true)
         TextButton(enabled=!busy && !loadingModels && base.isNotBlank(),onClick={
             loadingModels=true;catalogError=""
             scope.launch {
@@ -94,22 +125,23 @@ internal fun TavernSettings(prefs:ReaderPreferences,leave:()->Unit) {
             }
         }) { Text(prefs.tr("获取模型")) }
         if(catalogError.isNotBlank()) Text(prefs.tr(catalogError))
-        OutlinedTextField(key,{key=it},Modifier.fillMaxWidth(),enabled=!loadingModels && !busy,label={Text("API Key")},supportingText={Text(prefs.tr("留空保留已保存的密钥；更换服务地址时需重新填写。"))},
+        OutlinedTextField(key,{key=it;if(it.isNotEmpty())clear=false},Modifier.fillMaxWidth(),enabled=!loadingModels && !busy,label={Text(prefs.tr("API 密钥"))},supportingText={Text(prefs.tr("留空保留已保存的密钥；更换服务地址时需重新填写。"))},
             visualTransformation=PasswordVisualTransformation(),singleLine=true)
-        if(storedKey) Row {Checkbox(clear,{clear=it},enabled=!loadingModels && !busy);Text(prefs.tr("清除已保存的密钥"))}
-        OutlinedTextField(prompt,{prompt=it},Modifier.fillMaxWidth(),label={Text(prefs.tr("系统 Prompt"))},minLines=2,
+        if(storedKey) Row {Checkbox(clear,{clear=it;if(it)key=""},enabled=!loadingModels && !busy);Text(prefs.tr("清除已保存的密钥"))}
+        OutlinedTextField(prompt,{prompt=it},Modifier.fillMaxWidth(),enabled=!busy,label={Text(prefs.tr("系统 Prompt"))},minLines=2,
             placeholder={Text(prefs.tr("生成的所有内容请使用简体中文回复。"))})
-        OutlinedTextField(temperature,{temperature=it},Modifier.fillMaxWidth(),label={Text(prefs.tr("温度"))},singleLine=true)
-        OutlinedTextField(maxTokens,{maxTokens=it},Modifier.fillMaxWidth(),label={Text(prefs.tr("最大输出 Token 数"))},singleLine=true)
-        OutlinedTextField(contextTokens,{contextTokens=it},Modifier.fillMaxWidth(),label={Text(prefs.tr("上下文 Token 数"))},singleLine=true)
-        if(notice.isNotEmpty()) Text(prefs.tr(notice))
+        OutlinedTextField(temperature,{temperature=it},Modifier.fillMaxWidth(),enabled=!busy,label={Text(prefs.tr("温度"))},singleLine=true)
+        OutlinedTextField(maxTokens,{maxTokens=it},Modifier.fillMaxWidth(),enabled=!busy,label={Text(prefs.tr("最大输出 Token 数"))},singleLine=true)
+        OutlinedTextField(contextTokens,{contextTokens=it},Modifier.fillMaxWidth(),enabled=!busy,label={Text(prefs.tr("上下文 Token 数"))},singleLine=true)
+        if(notice.isNotEmpty() && (notice != "已保存" || !dirty)) Text(prefs.tr(notice))
         if(failed) Text(prefs.tr("保存失败，请重试"))
-        Button(enabled=!busy && !loadingModels,onClick={scope.launch {
+        Button(enabled=dirty && !busy && !loadingModels,onClick={
             busy=true
+            scope.launch {
             try {
                 failed=false;notice=""
                 TavernService.save(context,base,model,key,clear,prompt,temperature.trim().toDouble(),maxTokens.trim().toInt(),contextTokens.trim().toInt())
-                key="";clear=false;storedKey=TavernService.config(context).optString("secretRef").isNotEmpty();notice="已保存"
+                key="";clear=false;saved=fields();storedKey=TavernService.config(context).optString("secretRef").isNotEmpty();notice="已保存"
             } catch(e:CancellationException) { throw e }
             catch(_:IllegalArgumentException) { notice="模型配置无效" }
             catch (_:Exception) {failed=true} finally {busy=false}

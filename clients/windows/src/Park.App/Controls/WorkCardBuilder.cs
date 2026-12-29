@@ -32,6 +32,12 @@ public static class WorkCardBuilder
     private static readonly SolidColorBrush PillTextBrush = new(Windows.UI.Color.FromArgb(255, 245, 243, 239));
     private static readonly SolidColorBrush ProgressTrackBrush = new(Windows.UI.Color.FromArgb(150, 0, 0, 0));
 
+    private static string SourceLabel(string key, SourceManifest? manifest) => key switch
+    {
+        "local" => L.Tr("本地导入"),
+        "tavern-session" => L.Tr("酒馆") + " · " + L.Tr("会话"),
+        _ => manifest?.Name ?? key,
+    };
     // UTF-8 FNV-1a keeps the same artwork across devices and translated titles.
     private static BitmapImage BookPaper(WorkItem item)
     {
@@ -292,7 +298,7 @@ public static class WorkCardBuilder
                         TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis });
                 else metaParts.Add(authors);
             }
-            if (showSource) metaParts.Add(srcManifest?.Name ?? item.Source);
+            if (showSource) metaParts.Add(SourceLabel(item.Source, srcManifest));
             if (!string.IsNullOrEmpty(shelfStatus)) metaParts.Add(shelfStatus);
             if (item.Pages is > 0) metaParts.Add(L.Tr("{count} 页", new Dictionary<string, object?> { ["count"] = item.Pages }));
             if (!showDurationOnCover && !string.IsNullOrEmpty(item.Duration)) metaParts.Add(item.Duration);
@@ -318,7 +324,7 @@ public static class WorkCardBuilder
         if (title is not null)
         {
             // Translation binds to the unmodified site value. Only the displayed line break is local.
-            bindTitle?.Invoke(button, title);
+            if (item.Source is not ("local" or "tavern-session") && item.MediaKind != "bundle") bindTitle?.Invoke(button, title);
             if (book)
             {
                 void FormatTitle()
@@ -338,7 +344,8 @@ public static class WorkCardBuilder
         WorkNavigationCallbacks callbacks,
         bool showSource = true,
         string? shelfStatus = null,
-        double? progressRatio = null)
+        double? progressRatio = null,
+        Action<Button, TextBlock>? bindTitle = null)
     {
         var c = ParkTheme.Current;
         var srcManifest = AppHost.Instance.Sources.GetSource(item.Source)?.Manifest;
@@ -418,7 +425,7 @@ public static class WorkCardBuilder
         }
 
         var info = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
-        info.Children.Add(new TextBlock
+        var title = new TextBlock
         {
             Text = item.Title,
             FontFamily = item.MediaKind is "article" or "novel" ? ParkTheme.SerifFont : ParkTheme.SansFont,
@@ -428,7 +435,8 @@ public static class WorkCardBuilder
             MaxLines = 2,
             TextTrimming = TextTrimming.CharacterEllipsis,
             TextWrapping = TextWrapping.Wrap,
-        });
+        };
+        info.Children.Add(title);
 
         if (!string.IsNullOrEmpty(item.Subtitle))
         {
@@ -445,7 +453,7 @@ public static class WorkCardBuilder
         }
 
         var meta = new List<string>();
-        if (showSource) meta.Add(srcManifest?.Name ?? item.Source);
+        if (showSource) meta.Add(SourceLabel(item.Source, srcManifest));
         if (!string.IsNullOrEmpty(shelfStatus)) meta.Add(shelfStatus);
         if (!string.IsNullOrEmpty(item.Language)) meta.Add(item.Language);
         if (item.Authors.Count > 0) meta.Add(string.Join(", ", item.Authors));
@@ -471,7 +479,9 @@ public static class WorkCardBuilder
         Grid.SetColumn(info, textCol);
         grid.Children.Add(info);
 
-        return WorkButton(item, callbacks, grid, card: false);
+        var button = WorkButton(item, callbacks, grid, card: false);
+        if (item.Source is not ("local" or "tavern-session") && item.MediaKind != "bundle") bindTitle?.Invoke(button, title);
+        return button;
     }
 
     private static Button WorkButton(
