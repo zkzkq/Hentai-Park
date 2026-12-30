@@ -1,5 +1,5 @@
 Park.register({
-  key: 'metadata-javdb', name: 'JavDB', version: '0.0.6', minAppVersion: '0.11.0',
+  key: 'metadata-javdb', name: 'JavDB', version: '0.0.7', minAppVersion: '0.11.0',
   type: 'video', category: 'jav', metadataOnly: true,
   description: '作品资料与磁链', homepage: 'https://javdb.com/',
   domains: ['javdb.com'],
@@ -154,7 +154,8 @@ Park.register({
       releaseDate: fields['日期'] || fields['ReleasedDate'] || '', duration: fields['時長'] || fields['时长'] || fields.Duration || '',
       director: fields['導演'] || fields['导演'] || fields.Director || '', studio: fields['片商'] || fields.Maker || '',
       publisher: fields['發行商'] || fields['发行商'] || fields.Publisher || '', series: fields['系列'] || fields.Series || '',
-      rating: fields['評分'] || fields['评分'] || fields.Rating || '',
+      // The score may be followed by a localized unit and the number of votes.
+      rating: /^\s*(\d+(?:\.\d+)?)(?=\s|分|$)/.exec(fields['評分'] || fields['评分'] || fields.Rating || '')?.[1] || '',
       actors: names('.movie-panel-info a[href^="/actors/"]'),
       tags: names('.movie-panel-info a[href^="/tags"]'),
       images: [...doc.querySelectorAll('.preview-images a.tile-item[href]')].map(row => ({
