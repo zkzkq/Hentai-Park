@@ -663,8 +663,23 @@ private struct ReverseCropView:View {
     }
   }
 
-  private func makeReverseBody() -> AnyView {
-    AnyView(Group {
+  #if os(macOS)
+  private var refreshAction: (() -> Void)? {
+    guard canReload else { return nil }
+    return { reloadEngines() }
+  }
+  #endif
+
+  private func uploadMessage(_ request: ReverseUploadConfirmation) -> String {
+    let names = request.services.compactMap { key -> String? in
+      guard let engine = draft.engines.first(where: { $0.key == key }) else { return nil }
+      return engine.name ?? key
+    }
+    return tr("点击搜索后，图片会上传至所选服务；请勿上传私人或敏感图片") + "\n" + names.joined(separator: "、")
+  }
+
+  var body:some View {
+    Group {
       if let keyword {
         AggregateSearchPage(session:session,locale:locale,incognito:incognito,tr:tr,back:{self.keyword=nil},initialKeyword:keyword)
       } else {
@@ -677,7 +692,7 @@ private struct ReverseCropView:View {
           }
         }
         #if os(macOS)
-        .libraryPageCommands(refresh: canReload ? reloadEngines : nil, back: back)
+        .libraryPageCommands(refresh: refreshAction, back: back)
         #endif
       }
     }
@@ -708,8 +723,10 @@ private struct ReverseCropView:View {
       switch result {case .success(let p): replace(p);case .failure:draft.note="图片无法处理"}
     }}
     #else
-    .fileImporter(isPresented:$choosing,allowedContentTypes:[.image],
-                  onCompletion: handleImportedFile)
+    .fileImporter(isPresented:$choosing,allowedContentTypes:[.image]) {r in
+      guard case .success(let url)=r else{return}
+      do {replace(try SearchInputPicture.from(url))} catch {draft.note="图片无法处理"}
+    }
     #endif
     .parkSheet(isPresented: $cropping) {
       if let input = draft.input {
@@ -723,14 +740,12 @@ private struct ReverseCropView:View {
            presenting: upload) { request in
       Button(tr("取消"),role:.cancel){}
       Button(tr("开始反搜")) { submit(request) }.accessibilityIdentifier("reverse-confirm")
-    } message:{request in Text(tr("点击搜索后，图片会上传至所选服务；请勿上传私人或敏感图片")+"\n"+request.services.compactMap{key in draft.engines.first(where:{$0.key==key}).map{$0.name ?? key}}.joined(separator:"、"))}
+    } message: { request in Text(uploadMessage(request)) }
     .parkSheet(isPresented:$showHistory){historyView}
     .parkSheet(item:$detail){item in matchView(item.row)}
     .onChange(of:incognito){_ in clearInFlight(); history = []; erase = nil; showHistory = false }
     .onDisappear{clearInFlight()}
-    )
   }
-  var body: some View { makeReverseBody() }
   private func clearInFlight() {
     pendingDrop = nil
     upload = nil
@@ -738,14 +753,6 @@ private struct ReverseCropView:View {
     query?.cancel()
     query = nil
   }
-
-  #if os(macOS)
-  private func handleImportedFile(_ result: Result<URL, Error>) {
-    guard case .success(let url) = result else { return }
-    do { replace(try SearchInputPicture.from(url)) }
-    catch { draft.note = "图片无法处理" }
-  }
-  #endif
   private func clearResults(){clearInFlight();draft.positions.clearResults();draft.batches=[:];draft.rows=[:];draft.failures=[:];draft.active=nil;draft.note=nil}
   private func replace(_ new:SearchInputPicture?){clearResults();draft.input=new}
   private func paste(){

@@ -2603,86 +2603,71 @@ struct DirectoryVisit {
   }
 
   #if os(macOS)
-  private var authorSearchButton: AnyView {
-    AnyView(Button {
-      authorProfile = nil
-      showAuthors = true
-    } label: { Label(tr("作者"), systemImage: "person.crop.circle") }
-      .padding(.trailing)
-      .parkSheet(isPresented: $showAuthors) {
-        SiteAuthors(session: session, library: library, site: site, locale: locale,
-          incognito: incognito, tr: tr, initial: authorProfile, close: { showAuthors = false })
-      })
+  private var refreshAction: (() -> Void)? {
+    guard canRefreshResults, !showAuthors else { return nil }
+    return { refreshResults() }
   }
   #endif
 
-  private func selectedDirectoryBody(_ target: String) -> AnyView {
-    if referenceDomain != nil {
-      return AnyView(ReferenceDetailPage(session: session, library: library, site: site, id: target, locale: locale,
-        incognito: incognito, domain: referenceDomain, tr: tr) {
-          selected = nil; randomTarget = nil
-        }.id(target))
-    }
-    if site.category == "aiDrama" {
-      let siblings = works.filter { !blockedIDs.contains($0.id) && (!site.previewContent || !hidePreviewItems || !$0.onlyPreviews) }
-      return AnyView(SitePlaybackEntry(session: session, library: library, site: site, workId: target,
-        preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath,
-        siblings: siblings) { selected = nil; randomTarget = nil }.id(target))
-    }
-    return AnyView(SiteDetails(session: session, library: library, site: site, workId: target,
-      preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath) {
-        selected = nil; randomTarget = nil
-      }.id(target))
-  }
-
-  private func listingDirectoryBody() -> AnyView {
-    let header = AnyView(headerBar)
-    let controls = AnyView(controlsBar)
-    let surface = AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
-      header
-      if showsSearchField { searchArea() }
-      controls
-      if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
-      resultsArea()
-    }
-    .parkPageSurface())
-    #if os(macOS)
-    return AnyView(surface.libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
-                         refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack))
-    #else
-    return surface
-    #endif
-  }
-
-  private func searchArea() -> AnyView {
-    AnyView(HStack(spacing: 0) {
-      searchField.onAppear {
-        if startInSearch && input.isEmpty && !filterSearch { inputFocused = true }
-      }
-      #if os(macOS)
-      if site.searchAuthors && referenceDomain == nil { authorSearchButton }
-      #endif
-    })
-  }
-
-  private func resultsArea() -> AnyView {
-    AnyView(ZStack {
-      if directoryStage != .choosing { GeometryReader { proxy in resultsList(width: proxy.size.width) } }
-      if directoryStage != .closed, let catalog, let channel, let option = channel.directoryOption {
-        categoryDirectory(catalog, feed: channel, option: option)
-          .id(channel.key).opacity(directoryStage == .choosing ? 1 : 0)
-          .allowsHitTesting(directoryStage == .choosing)
-          .accessibilityHidden(directoryStage != .choosing)
-      }
-    })
-  }
-
-  private func makeDirectoryBody() -> AnyView {
-    AnyView(Group {
+  var body: some View {
+    Group {
       if let target = selected?.id ?? randomTarget {
-        selectedDirectoryBody(target)
+        if referenceDomain != nil {
+          ReferenceDetailPage(session: session, library: library, site: site, id: target, locale:locale, incognito:incognito, domain:referenceDomain, tr: tr) {
+            selected = nil; randomTarget = nil
+          }.id(target)
+        } else if site.category == "aiDrama" {
+          SitePlaybackEntry(session: session, library: library, site: site, workId: target,
+            preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath,
+            siblings: works.filter { !blockedIDs.contains($0.id) && (!site.previewContent || !hidePreviewItems || !$0.onlyPreviews) }
+          ) { selected = nil; randomTarget = nil }.id(target)
+        } else { SiteDetails(
+          session: session, library: library, site: site, workId: target,
+          preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath
+        ) { selected = nil; randomTarget = nil }.id(target) }
       } else {
-        listingDirectoryBody()
+        VStack(alignment: .leading, spacing: ParkGap.s) {
+          headerBar
+          if showsSearchField {
+            HStack(spacing: 0) {
+              searchField.onAppear {
+                if startInSearch && input.isEmpty && !filterSearch { inputFocused = true }
+              }
+              #if os(macOS)
+              if site.searchAuthors && referenceDomain == nil {
+                Button {
+                  authorProfile = nil
+                  showAuthors = true
+                } label: { Label(tr("作者"), systemImage: "person.crop.circle") }
+                .padding(.trailing)
+                .parkSheet(isPresented: $showAuthors) {
+                  SiteAuthors(session: session, library: library, site: site, locale: locale,
+                    incognito: incognito, tr: tr, initial: authorProfile, close: { showAuthors = false })
+                }
+              }
+              #endif
+            }
+          }
+          controlsBar
+          if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
+          ZStack {
+            if directoryStage != .choosing {
+              GeometryReader { proxy in resultsList(width: proxy.size.width) }
+            }
+            if directoryStage != .closed, let catalog, let channel, let option = channel.directoryOption {
+              categoryDirectory(catalog, feed: channel, option: option)
+                .id(channel.key)
+                .opacity(directoryStage == .choosing ? 1 : 0)
+                .allowsHitTesting(directoryStage == .choosing)
+                .accessibilityHidden(directoryStage != .choosing)
+            }
+          }
+        }
+        .parkPageSurface()
+        #if os(macOS)
+        .libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
+                             refresh: refreshAction, back: goBack)
+        #endif
       }
     }
     .modifier(LoadedCardRules(session: session, source: site.key,
@@ -2988,10 +2973,7 @@ struct DirectoryVisit {
                       incognito: incognito, tr: tr, close: { self.albumScope = nil })
       }
     }
-    )
   }
-
-  var body: some View { makeDirectoryBody() }
 
   private var unboundedDirectory: Bool {
     (limits[scope]?.isEmpty ?? true) && dateRanges[scope] == nil && !revealBlocked
@@ -3189,66 +3171,52 @@ struct DirectoryVisit {
     selected = rows[index + delta]
   }
 
-  private func loadShortVideoPage(_ number: Int, cursor token: String?, reveal: Bool,
-                                  confirmation ticket: ManualRead?) async throws -> SiteWorkPage {
-    if let aggregate {
-      let result = try await aggregate.playbackPage(site: site.key, page: number)
-      let hidden = try await session.hiddenSiteIDs(source: site.key, works: result.items)
-      let items = result.items.filter {
-        !$0.id.isEmpty && (reveal || !hidden.contains($0.id)) && !(hideSearchPreviews && $0.onlyPreviews)
-      }
-      return SiteWorkPage(items: items, hasNext: result.hasNext, cursor: nil, receivedCount: result.items.count)
-    }
-    if favorites {
-      return try await session.siteFavorites(library, site: site, folder: folder,
-        page: number, cursor: token, confirmation: ticket)
-    }
-    if homePage != nil {
-      return try await session.sitePage(library, site: site, keyword: "", page: number,
-        cursor: token, confirmation: ticket, revealBlocked: reveal)
-    }
-    return SiteWorkPage(items: rows ?? [], hasNext: false, cursor: nil, receivedCount: rows?.count ?? 0)
-  }
-
-  private func shortVideoContent(_ rows: [SiteWork]) -> AnyView {
-    AnyView(ShortVideoSequence(session: session, library: library, site: site, locale: locale, initialID: workId,
-      seed: rows, seedPage: homePage ?? searchPage, seedCursor: cursor, seedCursors: visited,
-      seedNext: more, seedReveal: false, filter: { items in
-        items.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)
-          || $0.subtitle?.localizedCaseInsensitiveContains(search) == true }
-      }, incognito: incognito, tr: tr,
-      close: close, showDetails: { detail = $0 }, remember: { _ in },
-      load: { number, token, reveal, ticket in
-        try await loadShortVideoPage(number, cursor: token, reveal: reveal, confirmation: ticket)
-      }))
-  }
-
-  private func detailsContent() -> AnyView {
-    let workID = detail?.id ?? id
-    let workPreview = detail ?? selected ?? preview
-    let startChapter = selected == nil ? resume : nil
-    let canMove = site.category == "aiDrama" && (rows?.count ?? 0) > 1 && rows?.contains(where: { $0.id == id }) == true
-    let moveHandler: ((Int) -> Void)? = canMove ? { delta in move(delta) } : nil
-    let page = SiteDetails(session: session, library: library, site: site, workId: workID,
-      preview: workPreview, locale: locale, incognito: incognito, tr: tr,
-      startChapter: startChapter, libraryPath: libraryPath,
-      startVertical: selected != nil, moveWork: moveHandler, close: close)
-    return AnyView(page.id(workID))
-  }
-
-  @ViewBuilder private var playbackContent: some View {
-    if vertical && rows == nil {
-      ParkPageLoading()
-    } else if let rows, site.category == "shortvideo", detail == nil,
-              rows.contains(where: { $0.id == workId }) {
-      shortVideoContent(rows)
-    } else {
-      detailsContent()
-    }
+  private var moveHandler: ((Int) -> Void)? {
+    guard site.category == "aiDrama", let rows, rows.count > 1,
+          rows.contains(where: { $0.id == id }) else { return nil }
+    return { delta in move(delta) }
   }
 
   var body: some View {
-    playbackContent.task {
+    Group {
+      if vertical && rows == nil {
+        ParkPageLoading()
+      } else if let rows, site.category == "shortvideo", detail == nil,
+                rows.contains(where: { $0.id == workId }) {
+        ShortVideoSequence(session: session, library: library, site: site, locale: locale, initialID: workId,
+          seed: rows, seedPage: homePage ?? searchPage, seedCursor: cursor, seedCursors: visited,
+          seedNext: more, seedReveal: false, filter: { items in
+            items.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)
+              || $0.subtitle?.localizedCaseInsensitiveContains(search) == true }
+          }, incognito: incognito, tr: tr,
+          close: close, showDetails: { detail = $0 }, remember: { _ in }) { number, token, reveal, ticket in
+            if let aggregate {
+              let result = try await aggregate.playbackPage(site: site.key, page: number)
+              let hidden = try await session.hiddenSiteIDs(source: site.key, works: result.items)
+              let items = result.items.filter {
+                !$0.id.isEmpty && (reveal || !hidden.contains($0.id)) && !(hideSearchPreviews && $0.onlyPreviews)
+              }
+              return SiteWorkPage(items: items, hasNext: result.hasNext, cursor: nil, receivedCount: result.items.count)
+            }
+            if favorites {
+              return try await session.siteFavorites(library, site: site, folder: folder,
+                page: number, cursor: token, confirmation: ticket)
+            }
+            if homePage != nil {
+              return try await session.sitePage(library, site: site, keyword: "", page: number,
+                cursor: token, confirmation: ticket, revealBlocked: reveal)
+            }
+            return SiteWorkPage(items: rows, hasNext: false, cursor: nil, receivedCount: rows.count)
+          }
+      } else {
+        SiteDetails(session: session, library: library, site: site, workId: detail?.id ?? id,
+          preview: detail ?? selected ?? preview, locale: locale, incognito: incognito, tr: tr,
+          startChapter: selected == nil ? resume : nil, libraryPath: libraryPath,
+          startVertical: selected != nil,
+          moveWork: moveHandler, close: close)
+          .id(detail?.id ?? id)
+      }
+    }.task {
       guard vertical, rows == nil else { return }
       do {
         let hidden = try await session.hiddenSiteIDs(source: site.key, works: siblings)

@@ -27,7 +27,7 @@ def main(arch="x64"):
         and (output / "park_ffi.cs").is_file()
         and fingerprint_file.read_text(encoding="utf8").strip() == fingerprint
     ):
-        print(f"复用匹配的 Windows ({arch}) 核心产物（指纹命中：{fingerprint[:12]}）", flush=True)
+        print(f"Reusing Windows ({arch}) core artifacts (fingerprint: {fingerprint[:12]})", flush=True)
         return
     if fingerprint_file.exists():
         fingerprint_file.unlink()
