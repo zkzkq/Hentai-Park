@@ -67,8 +67,12 @@ jobs:
             echo "上游新增 $count 个提交，合并到 fork main。"
             git merge --no-ff --no-commit -m "chore(sync): merge upstream ${upstream_sha:0:7} [skip ci]" upstream/main || true
 
-            # 保留 fork 的源码构建与发布 workflow
-            git checkout HEAD -- .github/workflows/release-android.yml .github/workflows/release-windows.yml .github/workflows/daily-sync-release.yml 2>/dev/null || true
+            # 保持 fork 的 workflows 目录完全不变：既使用 fork 定制构建脚本，
+            # 也避免 GITHUB_TOKEN 缺少 workflows 权限导致推送被拒
+            git checkout HEAD -- .github/workflows/
+            git diff --name-only --diff-filter=A --cached -- .github/workflows/ | while IFS= read -r added; do
+              [ -n "$added" ] && git rm -f "$added" >/dev/null 2>&1 || true
+            done
 
             unresolved=$(git diff --name-only --diff-filter=U)
             if [ -n "$unresolved" ]; then
