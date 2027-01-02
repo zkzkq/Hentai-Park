@@ -122,6 +122,7 @@ jobs:
     uses: ./.github/workflows/release-android.yml
     with:
       ref: ${{ needs.sync.outputs.sha }}
+      skip_release: true
     secrets: inherit
 
   build_windows:
@@ -130,6 +131,7 @@ jobs:
     uses: ./.github/workflows/release-windows.yml
     with:
       ref: ${{ needs.sync.outputs.sha }}
+      skip_release: true
     secrets: inherit
 
   release:
