@@ -3,6 +3,13 @@ name: Release Android APK (fork 源码构建)
 # fork 专用：内联 build.yml 的 Android 编译步骤（release 签名门槛关闭），
 # 编译完上传三个 ABI 的无签名 APK，并自动发布到 GitHub Release。
 on:
+ workflow_call:
+  inputs:
+   ref:
+    description: '要构建的提交 SHA（默认触发时的 HEAD）'
+    type: string
+    default: ''
+    required: false
  workflow_dispatch:
 
 permissions:
@@ -17,6 +24,7 @@ jobs:
    steps:
      - uses: actions/checkout@v4
        with:
+         ref: ${{ inputs.ref || github.sha }}
          persist-credentials: false
      - uses: actions/setup-node@v4
        with:
@@ -43,6 +51,7 @@ jobs:
 
  release:
    needs: android
+   if: github.event_name != 'workflow_call'
    runs-on: ubuntu-latest
    permissions:
      contents: write

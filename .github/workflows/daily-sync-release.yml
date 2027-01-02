@@ -1,0 +1,246 @@
+name: Daily Sync Upstream & Release
+
+on:
+  schedule:
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '无上游新提交时也强制构建并发布'
+        type: boolean
+        default: false
+      keep_days:
+        description: '保留最近 N 天的每日构建 Release 与资产'
+        type: number
+        default: 10
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-sync-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+      sha: ${{ steps.sync.outputs.sha }}
+      short_sha: ${{ steps.sync.outputs.short_sha }}
+      version: ${{ steps.sync.outputs.version }}
+      version_suffix: ${{ steps.sync.outputs.version_suffix }}
+      full_version: ${{ steps.sync.outputs.full_version }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+      upstream_commits: ${{ steps.sync.outputs.upstream_commits }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Sync upstream repository
+        id: sync
+        env:
+          UPSTREAM_REPO: twobirdsfly/Hentai-Park
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || true
+          git fetch --quiet upstream main
+
+          upstream_sha=$(git rev-parse upstream/main)
+          base_sha=$(git rev-parse HEAD)
+          count=$(git rev-list --count HEAD..upstream/main)
+          final_sha=$base_sha
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if [ "$count" -eq 0 ]; then
+            echo "上游无新提交（${upstream_sha:0:7}），跳过同步。"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "upstream_commits=0" >> "$GITHUB_OUTPUT"
+            echo "### 每日同步：无需更新" >> "$GITHUB_STEP_SUMMARY"
+            echo "上游 \`${UPSTREAM_REPO}\` 与当前 main 一致（\`${upstream_sha:0:7}\`）。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "上游新增 $count 个提交，合并到 fork main。"
+            git merge --no-ff --no-commit -m "chore(sync): merge upstream ${upstream_sha:0:7} [skip ci]" upstream/main || true
+
+            # 保留 fork 的源码构建与发布 workflow
+            git checkout HEAD -- .github/workflows/release-android.yml .github/workflows/release-windows.yml .github/workflows/daily-sync-release.yml 2>/dev/null || true
+
+            unresolved=$(git diff --name-only --diff-filter=U)
+            if [ -n "$unresolved" ]; then
+              echo "存在自动合并未解决的冲突：$unresolved" >&2
+              exit 1
+            fi
+
+            if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              git commit -m "chore(sync): merge upstream ${upstream_sha:0:7} [skip ci]" >/dev/null
+            fi
+            merged_sha=$(git rev-parse HEAD)
+            if [ "$merged_sha" = "$base_sha" ]; then
+              echo "合并后代码无变化，跳过推送。"
+              echo "updated=false" >> "$GITHUB_OUTPUT"
+              echo "upstream_commits=$count" >> "$GITHUB_OUTPUT"
+            else
+              git push origin main
+              echo "合并提交 ${merged_sha:0:7} 已推送到 main。"
+              echo "updated=true" >> "$GITHUB_OUTPUT"
+              echo "upstream_commits=$count" >> "$GITHUB_OUTPUT"
+              final_sha=$merged_sha
+              {
+                echo "### 每日同步：已合并上游 ${count} 个提交"
+                echo ""
+                echo "- 上游：\`${UPSTREAM_REPO}@${upstream_sha:0:7}\`"
+                echo "- fork：\`${merged_sha:0:7}\`"
+                echo "- 已保留 fork 的 Android + Windows 构建与发布策略"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          build_date=$(TZ=Asia/Shanghai date +%Y%m%d)
+          short_sha=${final_sha:0:7}
+          version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n1)
+          version_suffix="-pre.${build_date}.${short_sha}"
+          {
+            echo "sha=$final_sha"
+            echo "short_sha=$short_sha"
+            echo "version=$version"
+            echo "version_suffix=$version_suffix"
+            echo "full_version=${version}${version_suffix}"
+          } >> "$GITHUB_OUTPUT"
+
+  build_android:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true' || inputs.force_build
+    uses: ./.github/workflows/release-android.yml
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
+    secrets: inherit
+
+  build_windows:
+    needs: sync
+    if: needs.sync.outputs.updated == 'true' || inputs.force_build
+    uses: ./.github/workflows/release-windows.yml
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
+    secrets: inherit
+
+  release:
+    needs: [sync, build_android, build_windows]
+    if: (needs.sync.outputs.updated == 'true' || inputs.force_build) && needs.build_android.result == 'success' && needs.build_windows.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: distribution-*
+          merge-multiple: true
+
+      - name: Publish daily release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.sync.outputs.full_version }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          SHORT_SHA: ${{ needs.sync.outputs.short_sha }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          UPSTREAM_COMMITS: ${{ needs.sync.outputs.upstream_commits }}
+          KEEP_DAYS: ${{ inputs.keep_days || 10 }}
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          find release -type f \( -name '*.apk' -o -name '*.exe' -o -name '*.zip' \) -exec cp -f {} upload/ \;
+          count=$(find upload -maxdepth 1 -type f | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "未找到任何 APK / EXE / ZIP 产物。" >&2
+            exit 1
+          fi
+          build_date=$(TZ=Asia/Shanghai date +%Y%m%d)
+          base_tag="nightly-${build_date}-${SHORT_SHA}"
+          tag="$base_tag"
+          index=2
+          while gh release view "$tag" >/dev/null 2>&1; do
+            tag="${base_tag}-r${index}"
+            index=$((index + 1))
+          done
+          title="HentaiPark ${VERSION} 每日构建"
+
+          cat > notes.md <<EOF
+          由 \`main\` 分支每日自动同步上游并构建的发布版（版本 ${VERSION}，日期 ${build_date}，提交 \`${SHORT_SHA}\`）。
+          上游同步提交：\`${UPSTREAM_SHA:0:7}\`（新增 ${UPSTREAM_COMMITS} 个提交）。
+          本次构建使用独立 tag \`${tag}\`，历史 Release 与资产保留最近 ${KEEP_DAYS} 天。
+
+          Android：
+          - 三个 ABI 的 unsigned APK（arm64-v8a / armeabi-v7a / x86_64），可直接安装，签名请自行处理。
+
+          Windows：
+          - x64 / arm64 便携版 ZIP 与 Inno Setup 安装包（无 PFX 时为 unsigned）。
+
+          <!-- daily-sha:${SHA} -->
+          EOF
+
+          gh release create "$tag" upload/* --target "$SHA" --title "$title" --notes-file notes.md
+
+          {
+            echo "### 已发布 ${tag}"
+            echo ""
+            echo "- 标题：${title}"
+            echo "- 地址：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+            echo "- 资产：$(ls -1 upload | tr '\n' ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup:
+    needs: [sync, release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Prune old daily releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_DAYS: ${{ inputs.keep_days || 10 }}
+        run: |
+          set -euo pipefail
+          keep_days="${KEEP_DAYS:-10}"
+          cutoff=$(date -u -d "${keep_days} days ago" +%s)
+          gh release list --limit 100 --json tagName,createdAt > releases.json
+          python - releases.json "$cutoff" "$GITHUB_STEP_SUMMARY" "$keep_days" <<'PY' > expired.txt
+          import datetime, json, sys
+          releases_path, cutoff_raw, summary_path, keep_days = sys.argv[1:5]
+          cutoff = int(cutoff_raw)
+          expired = []
+          for item in json.load(open(releases_path, encoding='utf-8')):
+              tag = item.get('tagName', '')
+              if not tag.startswith('nightly-'):
+                  continue
+              created = datetime.datetime.fromisoformat(item['createdAt'].replace('Z', '+00:00')).timestamp()
+              if created < cutoff:
+                  expired.append(tag)
+          with open(summary_path, 'a', encoding='utf-8') as fp:
+              fp.write(f'\n### 清理超过 {keep_days} 天的每日构建 Release\n\n')
+              fp.write('\n'.join(f'- `{tag}`' for tag in expired) if expired else '无需清理。')
+              fp.write('\n')
+          print('\n'.join(expired))
+          PY
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "删除过期 Release：$tag"
+            if ! gh release delete "$tag" --yes --cleanup-tag; then
+              gh release delete "$tag" --yes || true
+              git tag -d "$tag" >/dev/null 2>&1 || true
+              git push origin --delete "refs/tags/$tag" >/dev/null 2>&1 || true
+            fi
+          done < expired.txt
