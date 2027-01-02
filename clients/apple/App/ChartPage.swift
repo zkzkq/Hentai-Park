@@ -8,6 +8,7 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
 }
 
 @MainActor struct ChartPage: View {
+  @Environment(\.windowToasts) private var toasts
   @Environment(\.colorScheme) private var scheme
   let session: ProgressSession
   let locale: String
@@ -79,6 +80,7 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
       }
     }
     .background(ParkPalette.surface(scheme).ignoresSafeArea())
+    .onReceive(NotificationCenter.default.publisher(for: .parkDomainVisibilityChanged)) { _ in attempt += 1 }
     .task(id: attempt) {
       do {
         guard let library = InstalledSources.library else { throw SiteReadError.malformed }
@@ -108,13 +110,13 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
         settings = try await session.rememberChart(board)
         active = board
       } catch {
-        ParkToastCenter.shared.show(tr("保存失败，请重试"))
+        toasts?.show(tr("保存失败，请重试"))
       }
     }
   }
 }
 
-@MainActor private struct ChartDropdownField: View {
+@MainActor private struct ChartCompactMenu: View {
   @Environment(\.colorScheme) private var scheme
   let label: String
   let value: String
@@ -137,38 +139,117 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
         }
       }
     } label: {
-      HStack(spacing: ParkGap.s) {
-        VStack(alignment: .leading, spacing: 2) {
-          Text(label)
-            .font(.caption)
-            .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
-            .lineLimit(1)
-          Text(value.isEmpty ? label : value)
-            .font(.body)
-            .foregroundColor(enabled ? ParkPalette.onSurface(scheme) : ParkPalette.onSurfaceVariant(scheme))
-            .lineLimit(1)
-        }
-        Spacer(minLength: 0)
-        Image(systemName: "chevron.down")
-          .font(.caption.weight(.semibold))
+      HStack(spacing: 5) {
+        Text(label)
+          .font(.caption.weight(.medium))
           .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
+          .lineLimit(1)
+        Text(value.isEmpty ? label : value)
+          .font(.subheadline.weight(.medium))
+          .foregroundColor(enabled ? ParkPalette.onSurface(scheme) : ParkPalette.onSurfaceVariant(scheme))
+          .lineLimit(1)
+        if options.count > 1 {
+          Image(systemName: "chevron.down")
+            .font(.caption2.weight(.semibold))
+            .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
+        }
       }
-      .padding(.horizontal, ParkGap.l)
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+      .padding(.horizontal, 12)
+      .frame(minHeight: 34)
+      #if os(iOS)
+      .frame(minHeight: 44)
+      #endif
       .background(
-        RoundedRectangle(cornerRadius: ParkRadii.medium, style: .continuous)
+        Capsule(style: .continuous)
           .fill(scheme == .dark ? ParkPalette.surfaceHighest(.dark) : ParkPalette.surfaceHigh(.light))
       )
-      .contentShape(RoundedRectangle(cornerRadius: ParkRadii.medium, style: .continuous))
+      .overlay(
+        Capsule(style: .continuous)
+          .strokeBorder(ParkPalette.outlineVariant(scheme).opacity(0.5), lineWidth: 0.5)
+      )
+      .contentShape(Capsule(style: .continuous))
     }
     .buttonStyle(.plain)
-    .disabled(!enabled)
+    .disabled(!enabled || options.count < 2)
     .accessibilityLabel(Text(value.isEmpty || value == label ? label : "\(label) · \(value)"))
   }
 }
 
+@MainActor private struct ChartSegmentedSwitch: View {
+  @Environment(\.colorScheme) private var scheme
+  let label: String
+  let options: [(id: String, label: String)]
+  let selectedID: String
+  var enabled: Bool = true
+  let onSelect: (String) -> Void
+
+  private var compactMenu: some View {
+    ChartCompactMenu(label: label, value: options.first { $0.id == selectedID }?.label ?? label,
+                     options: options, selectedID: selectedID, enabled: enabled, onSelect: onSelect)
+  }
+
+  var body: some View {
+    if #available(iOS 16, macOS 13, *) {
+      ViewThatFits(in: .horizontal) {
+        segments.fixedSize(horizontal: true, vertical: false)
+        compactMenu
+      }
+    } else {
+      compactMenu
+    }
+  }
+
+  private var segments: some View {
+    HStack(spacing: 2) {
+      ForEach(options, id: \.id) { option in
+        let active = option.id == selectedID
+        Button {
+          if !active {
+            ParkHaptics.selection()
+            onSelect(option.id)
+          }
+        } label: {
+          Text(option.label)
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .hidden()
+            .overlay {
+              Text(option.label)
+                .font(.subheadline.weight(active ? .semibold : .regular))
+                .lineLimit(1)
+            }
+            .foregroundColor(active ? ParkPalette.onSurface(scheme) : ParkPalette.onSurfaceVariant(scheme))
+            .padding(.horizontal, 11)
+            .frame(minHeight: 28)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .background(
+              Capsule(style: .continuous)
+                .fill(active ? ParkPalette.card(scheme) : Color.clear)
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+        .accessibilityLabel(Text("\(label) · \(option.label)"))
+      }
+    }
+    .padding(3)
+    .background(
+      Capsule(style: .continuous)
+        .fill(ParkPalette.surfaceHigh(scheme))
+    )
+    .overlay(
+      Capsule(style: .continuous)
+        .strokeBorder(ParkPalette.outlineVariant(scheme).opacity(0.45), lineWidth: 0.5)
+    )
+  }
+}
+
 @MainActor private struct ChartResults: View {
+  @Environment(\.windowToasts) private var toasts
   @Environment(\.openURL) private var openURL
   @Environment(\.colorScheme) private var scheme
   let session: ProgressSession
@@ -258,8 +339,11 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
         AggregateSearchPage(session: session, locale: locale, incognito: incognito, tr: tr, back: { self.search = nil },
                             initialKeyword: search, category: chart.category, preferred: settings.searchSources?[chart.category])
       } else if let work {
-        SiteDetails(session: session, library: library, site: chart.site, workId: work, preview: nil,
-                    locale: locale, incognito: incognito, tr: tr) { self.work = nil }
+        SitePlaybackEntry(session: session, library: library, site: chart.site, workId: work, preview: nil,
+                    locale: locale, incognito: incognito, tr: tr,
+                    siblings: rows.compactMap { row in
+                      chart.workID(for: row).flatMap { row.playbackItem(source: chart.site.key, workID: $0) }
+                    }) { self.work = nil }
       } else if let info {
         ChartInformation(session: session, library: library, chart: chart, row: info, sites: candidates,
                          preferred: settings.detailSources?[chart.category], locale: locale,
@@ -280,39 +364,25 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
         VStack(spacing: 0) {
           ParkSubpageHeader(title: tr("排行榜"), backLabel: tr("返回"), back: back) {
             TranslationControls(page: translationPage, tr: tr)
-            Button {
+            chartAction(revealBlocked ? "隐藏已屏蔽内容" : "显示已屏蔽内容",
+                        symbol: revealBlocked ? "eye" : "eye.slash") {
               if revealBlocked {
                 setReveal(false)
-                ParkToastCenter.shared.show(tr("已隐藏屏蔽内容"))
+                toasts?.show(tr("已隐藏屏蔽内容"))
               } else {
                 confirmReveal = true
               }
-            } label: {
-              Image(systemName: revealBlocked ? "eye" : "eye.slash")
-                .foregroundColor(revealBlocked ? ParkPalette.defaultAccent(scheme) : ParkPalette.onSurface(scheme))
             }
-            .buttonStyle(ParkCircleGlassButtonStyle())
-            .accessibilityLabel(Text(tr(revealBlocked ? "隐藏已屏蔽内容" : "显示已屏蔽内容")))
             .accessibilityIdentifier("chart-reveal-this-board")
 
-            Button {
+            chartAction("刷新", symbol: "arrow.clockwise") {
               replacing = true
               revision += 1
-            } label: {
-              Image(systemName: "arrow.clockwise")
             }
-            .buttonStyle(ParkCircleGlassButtonStyle())
             .disabled(loading)
-            .accessibilityLabel(Text(tr("刷新")))
             .accessibilityIdentifier("chart-refresh-current")
 
-            Button {
-              configuring = true
-            } label: {
-              Image(systemName: "gearshape")
-            }
-            .buttonStyle(ParkCircleGlassButtonStyle())
-            .accessibilityLabel(Text(tr("排行榜配置")))
+            chartAction("排行榜配置", symbol: "gearshape") { configuring = true }
           }
 
           ScrollView {
@@ -351,7 +421,7 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
                         original = url
                       } else {
                         openURL(url) { ok in
-                          if !ok { ParkToastCenter.shared.show(tr("无法打开原站")) }
+                          if !ok { toasts?.show(tr("无法打开原站")) }
                         }
                       }
                     }
@@ -448,10 +518,10 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
       Button(tr("取消"), role: .cancel) {}
       Button(tr("继续")) {
         setReveal(true)
-        ParkToastCenter.shared.show(tr("已显示屏蔽内容"))
+        toasts?.show(tr("已显示屏蔽内容"))
       }
     }
-    .sheet(isPresented: $filters) {
+    .parkSheet(isPresented: $filters) {
       PluginFilterForm(localize: chart.localized, definitions: definitions ?? [], values: values, tr: tr,
                        choiceLabel: filterChoiceLabel) { next, _, _, _, _ in
         let state = try await session.rememberChart(chart, values: next)
@@ -461,77 +531,93 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
     }
   }
 
+  #if os(iOS)
+  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  #endif
+  private var compactActions: Bool {
+    #if os(iOS)
+    return horizontalSizeClass != .regular
+    #else
+    return false
+    #endif
+  }
+
+  @ViewBuilder private func chartAction(_ title: String, symbol: String,
+                                        action: @escaping () -> Void) -> some View {
+    let button = Button(action: action) { Label(tr(title), systemImage: symbol) }
+    if compactActions {
+      button.labelStyle(.iconOnly).buttonStyle(ParkCircleGlassButtonStyle())
+    } else {
+      button.labelStyle(.titleAndIcon).buttonStyle(ParkGlassPillButtonStyle())
+    }
+  }
+
   private var headerSection: some View {
-    VStack(alignment: .leading, spacing: ParkGap.s) {
-      ChartDropdownField(
-        label: tr("分类"),
-        value: chartCategoryLabel(chart.category, tr: tr),
-        options: categories.map { ($0, chartCategoryLabel($0, tr: tr)) },
-        selectedID: chart.category,
-        enabled: !busy
-      ) { selectBoard(settings.board(in: charts, category: $0)) }
+    let simpleSelectOptions = (definitions ?? []).filter { $0.type != "multi" && !($0.values ?? []).isEmpty }
+    let multiOptions = (definitions ?? []).filter { $0.type == "multi" && !($0.values ?? []).isEmpty }
+    let inlineSingleOption = (simpleSelectOptions.count == 1 && multiOptions.isEmpty && !hasExtraOptions)
+      ? simpleSelectOptions.first : nil
+    let hasSecondaryStrip = (simpleSelectOptions.count >= 2) || !multiOptions.isEmpty || hasExtraOptions
 
-      if !sectionOptions.isEmpty {
-        ChartDropdownField(
-          label: tr("来源"),
-          value: sectionName(chart.section),
-          options: sectionOptions,
-          selectedID: chart.section,
+    return VStack(alignment: .leading, spacing: ParkGap.s) {
+      ParkFlowLayout(spacing: ParkGap.s, lineSpacing: ParkGap.s) {
+        ChartCompactMenu(
+          label: tr("分类"),
+          value: chartCategoryLabel(chart.category, tr: tr),
+          options: categories.map { ($0, chartCategoryLabel($0, tr: tr)) },
+          selectedID: chart.category,
           enabled: !busy
-        ) { selectBoard(settings.board(in: charts, category: chart.category, section: $0)) }
-      }
+        ) { selectBoard(settings.board(in: charts, category: $0)) }
 
-      if !kindOptions.isEmpty {
-        ChartDropdownField(
-          label: tr("类型"),
-          value: kindName(chart.kind),
-          options: kindOptions,
-          selectedID: chart.kind,
+        if sectionOptions.count >= 2 && sectionOptions.count <= 3 {
+          ChartSegmentedSwitch(
+            label: tr("来源"),
+            options: sectionOptions,
+            selectedID: chart.section,
+            enabled: !busy
+          ) { selectBoard(settings.board(in: charts, category: chart.category, section: $0)) }
+        } else if sectionOptions.count > 3 {
+          ChartCompactMenu(
+            label: tr("来源"),
+            value: sectionName(chart.section),
+            options: sectionOptions,
+            selectedID: chart.section,
+            enabled: !busy
+          ) { selectBoard(settings.board(in: charts, category: chart.category, section: $0)) }
+        }
+
+        if kindOptions.count >= 2 && kindOptions.count <= 4 {
+          ChartSegmentedSwitch(
+            label: tr("类型"),
+            options: kindOptions,
+            selectedID: chart.kind,
+            enabled: !busy
+          ) { selectBoard(settings.board(in: charts, category: chart.category, section: chart.section, kind: $0)) }
+        } else if kindOptions.count > 4 {
+          ChartCompactMenu(
+            label: tr("类型"),
+            value: kindName(chart.kind),
+            options: kindOptions,
+            selectedID: chart.kind,
+            enabled: !busy
+          ) { selectBoard(settings.board(in: charts, category: chart.category, section: chart.section, kind: $0)) }
+        }
+
+        ChartCompactMenu(
+          label: tr("榜单"),
+          value: boardLabel(chart),
+          options: boardOptions,
+          selectedID: chart.id,
           enabled: !busy
-        ) { selectBoard(settings.board(in: charts, category: chart.category, section: chart.section, kind: $0)) }
-      }
+        ) { id in selectBoard(charts.first { $0.id == id }) }
 
-      ChartDropdownField(
-        label: tr("榜单"),
-        value: boardLabel(chart),
-        options: boardOptions,
-        selectedID: chart.id,
-        enabled: !busy
-      ) { id in selectBoard(charts.first { $0.id == id }) }
-
-      if let definitions {
-        ForEach(definitions) { option in
+        if let option = inlineSingleOption, let choices = option.values {
           let optionLabel = chart.localized(option.label ?? option.key)
-          if option.type == "multi", let choices = option.values, !choices.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-              HStack(spacing: 6) {
-                if definitions.count > 1 {
-                  Text(optionLabel)
-                    .font(.subheadline)
-                    .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
-                    .padding(.trailing, 4)
-                }
-                let selectedList: [PluginOptionValue] = {
-                  if case .list(let items) = values[option.key] { return items }
-                  return []
-                }()
-                ForEach(choices, id: \.value) { choice in
-                  let isSelected = selectedList.contains(choice.value)
-                  ParkFilterPill(label: choiceLabel(option, choice.label), selected: isSelected) {
-                    var next = values
-                    let updated = isSelected
-                      ? selectedList.filter { $0 != choice.value }
-                      : selectedList + [choice.value]
-                    next[option.key] = .list(updated)
-                    commitOptions(next)
-                  }
-                }
-              }
-            }
-          } else if let choices = option.values, !choices.isEmpty {
-            let currentValue = values[option.key] ?? option.defaultValue
-            let selectedIdx = choices.firstIndex { $0.value == currentValue } ?? 0
-            ChartDropdownField(
+          let currentValue = values[option.key] ?? option.defaultValue
+          let selectedIdx = choices.firstIndex { $0.value == currentValue } ?? 0
+          HStack(spacing: ParkGap.s) {
+            Divider().frame(height: 20).opacity(0.6)
+            ChartCompactMenu(
               label: optionLabel,
               value: choiceLabel(option, choices[selectedIdx].label),
               options: choices.enumerated().map { (String($0.offset), choiceLabel(option, $0.element.label)) },
@@ -545,13 +631,79 @@ private func chartCategoryLabel(_ id: String, tr: (String) -> String) -> String 
             }
           }
         }
-        if hasExtraOptions {
-          Button { filters = true } label: {
-            Label(tr("筛选"), systemImage: "line.3.horizontal.decrease.circle")
-              .font(.subheadline.weight(.medium))
+      }
+
+      if hasSecondaryStrip {
+        VStack(alignment: .leading, spacing: ParkGap.s) {
+          ParkFlowLayout(spacing: ParkGap.s, lineSpacing: ParkGap.s) {
+            Text(tr("筛选"))
+              .font(.caption.weight(.medium))
+              .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
+              .padding(.trailing, 2)
+            ForEach(simpleSelectOptions) { option in
+              if let choices = option.values {
+                let optionLabel = chart.localized(option.label ?? option.key)
+                let currentValue = values[option.key] ?? option.defaultValue
+                let selectedIdx = choices.firstIndex { $0.value == currentValue } ?? 0
+                ChartCompactMenu(
+                  label: optionLabel,
+                  value: choiceLabel(option, choices[selectedIdx].label),
+                  options: choices.enumerated().map { (String($0.offset), choiceLabel(option, $0.element.label)) },
+                  selectedID: String(selectedIdx),
+                  enabled: !busy
+                ) { idxStr in
+                  guard let idx = Int(idxStr), choices.indices.contains(idx) else { return }
+                  var next = values
+                  next[option.key] = choices[idx].value
+                  commitOptions(next)
+                }
+              }
+            }
+            if hasExtraOptions {
+              Button { filters = true } label: {
+                Label(tr("筛选"), systemImage: "line.3.horizontal.decrease.circle")
+                  .font(.subheadline.weight(.medium))
+              }
+              .buttonStyle(ParkGlassPillButtonStyle())
+            }
           }
-          .buttonStyle(ParkGlassPillButtonStyle())
+          ForEach(multiOptions) { option in
+            if let choices = option.values {
+              let optionLabel = chart.localized(option.label ?? option.key)
+              ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                  Text(optionLabel)
+                    .font(.subheadline)
+                    .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
+                    .padding(.trailing, 4)
+                  let selectedList: [PluginOptionValue] = {
+                    if case .list(let items) = values[option.key] { return items }
+                    return []
+                  }()
+                  ForEach(choices, id: \.value) { choice in
+                    let isSelected = selectedList.contains(choice.value)
+                    ParkFilterPill(label: choiceLabel(option, choice.label), selected: isSelected, multiple: true) {
+                      var next = values
+                      let updated = isSelected
+                        ? selectedList.filter { $0 != choice.value }
+                        : selectedList + [choice.value]
+                      next[option.key] = .list(updated)
+                      commitOptions(next)
+                    }
+                    .disabled(busy)
+                  }
+                }
+              }
+            }
+          }
         }
+        .padding(.horizontal, ParkGap.m)
+        .padding(.vertical, ParkGap.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+          RoundedRectangle(cornerRadius: ParkRadii.medium, style: .continuous)
+            .fill(scheme == .dark ? ParkPalette.surfaceHighest(.dark).opacity(0.65) : ParkPalette.surfaceHigh(.light))
+        )
       }
 
       if !chart.metric.isEmpty {
@@ -962,6 +1114,9 @@ struct SiteResultFilters: Equatable {
   @State var remember: Bool? = nil
   var directory: PluginOption? = nil
   var directoryKeys: Set<String> = []
+  var directoryFeed: String? = nil
+  var directoryVisit: DirectoryVisit? = nil
+  var directoryEdited: ((DirectoryVisit?) -> Void)? = nil
   var presented = true
   var directoryLabel: ((String) -> Void)? = nil
   @State var resultFilters: SiteResultFilters? = nil
@@ -971,6 +1126,8 @@ struct SiteResultFilters: Equatable {
   @State private var choices: [SiteFilterQuery: [PluginOption.Choice]] = [:]
   @State private var searches: [String: String] = [:]
   @State private var choiceLookup: PluginOption?
+  @State private var directoryTouched = false
+  @State private var directoryUnavailable = false
   @State private var expiry: [SiteFilterQuery: Date] = [:]
   @State private var failures = Set<SiteFilterQuery>()
   @State private var retry = 0
@@ -1015,6 +1172,7 @@ struct SiteResultFilters: Equatable {
   }
 
   private var canApply: Bool {
+    if directoryUnavailable { return false }
     for option in fields {
       if !stale(option).isEmpty { return false }
       if option.dynamic == true, query != nil, !selected(option).isEmpty || directory?.key == option.key {
@@ -1039,6 +1197,34 @@ struct SiteResultFilters: Equatable {
     return Lookup(requests: requests, retry: retry)
   }
 
+  private func restoreDirectory() {
+    guard presented, !directoryTouched, let directoryVisit else { return }
+    var next = values
+    let unavailable = directoryVisit.restore(into: &next, definitions: definitions) { field, parents in
+      guard let request = query?(field, parents), !failures.contains(request),
+            let end = expiry[request], end > Date() else { return nil }
+      return choices[request]
+    }
+    if next != values { values = next }
+    directoryUnavailable = unavailable
+  }
+
+  private func rememberDirectory() {
+    guard let directory, let directoryFeed, let directoryEdited else { return }
+    let draft = DirectoryVisit(feed: directoryFeed, option: directory.key, keys: directoryKeys,
+      definitions: definitions, values: values, unbounded: false, anchor: nil, page: 1,
+      offered: { field in self.offered(field) })
+    directoryEdited(draft)
+  }
+
+  private func clearRestoredDirectory() {
+    directoryTouched = true
+    directoryUnavailable = false
+    SiteBrowseOptions.reset(directoryKeys, in: definitions, values: &values)
+    searches.removeAll()
+    directoryEdited?(nil)
+  }
+
   private func fetchChoices(_ lookup: Lookup) async {
     guard let load else { return }
     for request in lookup.requests {
@@ -1051,6 +1237,7 @@ struct SiteResultFilters: Equatable {
         guard !Task.isCancelled, self.lookup == lookup else { return }
         choices[request] = rows
         expiry[request] = Date().addingTimeInterval(120)
+        restoreDirectory()
       } catch {
         if !Task.isCancelled && self.lookup == lookup { failures.insert(request) }
       }
@@ -1065,6 +1252,11 @@ struct SiteResultFilters: Equatable {
     values[option.key] = value
     for field in definitions where field.key != option.key && values[field.key] != previous[field.key] {
       searches[field.key] = nil
+    }
+    if directory != nil {
+      directoryTouched = true
+      directoryUnavailable = false
+      rememberDirectory()
     }
   }
 
@@ -1314,6 +1506,12 @@ struct SiteResultFilters: Equatable {
         }
       }
       if failed { Text(tr("保存失败，请重试")) }
+      if directoryUnavailable {
+        VStack(alignment: .leading) {
+          Text(tr("上次选择的目录选项已失效，请重新选择或重置。"))
+          Button(tr("重置")) { clearRestoredDirectory() }
+        }
+      }
       HStack {
         if directory == nil {
           Button(tr("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -1334,7 +1532,7 @@ struct SiteResultFilters: Equatable {
       }
     }
     .padding(directory == nil ? ParkGap.page : ParkGap.s)
-    .sheet(item: $choiceLookup) { option in
+    .parkSheet(item: $choiceLookup) { option in
       VStack(spacing: ParkGap.m) {
         HStack {
           Text(localize(option.label ?? option.key)).font(.headline)
@@ -1357,7 +1555,10 @@ struct SiteResultFilters: Equatable {
     }
     .disabled(busy || !presented)
     .interactiveDismissDisabled(busy)
-    .task(id: lookup) { await fetchChoices(lookup) }
+    .task(id: lookup) {
+      restoreDirectory()
+      await fetchChoices(lookup)
+    }
   }
 
   private func commit() {
@@ -1383,6 +1584,7 @@ struct SiteResultFilters: Equatable {
         }
         _ = try SiteCommonRule.validated(limits, rules: commonRules)
         if let directory {
+          rememberDirectory()
           let labels = (offered(directory) ?? []).filter { selected(directory).contains($0.value) }.map { row in
             choiceLabel?(directory.key, row.label) ?? (directory.dynamic == true ? row.label : localize(row.label))
           }

@@ -1,7 +1,8 @@
 /* Desktop layout and spatial materials. Shared tokens live in tokens.css. */
 @layer base {
-.desktop-navigation-toggle, .desktop-scroll-top, .shelf-side, .desktop-link-arrow, .desktop-preferences { display: none; }
+.desktop-navigation-toggle, .desktop-scroll-top, .shelf-side, .desktop-link-arrow { display: none; }
 @media (min-width: 840px) {
+  .app-shell[data-navigation-collapsed='true'] .navigation-domains { display: none; }
   html .app-shell {
     font-size: 14px;
     line-height: 1.5;
@@ -9,7 +10,7 @@
   html .app-shell .sidebar {
     inset: 0 auto 0 0;
     width: 232px;
-    padding: 22px 14px 16px;
+    padding: 16px 14px 12px;
     border: none;
     border-inline-end: 1px solid var(--browse-border);
     border-radius: 0;
@@ -17,22 +18,29 @@
     box-shadow: none;
     backdrop-filter: none;
   }
-  html .sidebar > nav { min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 4px; margin-inline: -4px; }
-  html .sidebar .brand { justify-content: flex-start; padding: 4px 8px 18px; font-size: 14px; }
+  html .sidebar > nav { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 4px; margin-inline: -4px; }
+  html .sidebar .navigation-group-manage { margin-top: auto; padding-top: 4px; border-top: 1px solid var(--browse-border); }
+  html .sidebar .brand { justify-content: flex-start; padding: 4px 8px 8px; font-size: 14px; }
   html .sidebar .brand-copy { display: grid; min-width: 0; gap: 1px; }
   html .sidebar .brand-copy strong { font-size: 15px; font-weight: 750; line-height: 1.25; }
   html .sidebar .brand-copy small { color: var(--browse-muted); font-size: 12px; line-height: 1.25; }
   html .sidebar .brand-mark { flex-shrink: 0; width: 34px; height: 34px; border-radius: 11px; background: var(--browse-text); color: var(--desktop-solid); box-shadow: 0 4px 12px rgb(0 0 0 / 16%); }
-  html .sidebar .nav-heading { margin: 16px 10px 6px; font-size: 11px; letter-spacing: 0; color: var(--browse-muted); }
-  html .sidebar .nav-link { flex-direction: row; justify-content: flex-start; gap: 10px; min-height: 40px; margin-block: 3px; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; font-size: 14px; color: var(--browse-text); }
+  html .sidebar .nav-heading { margin: 12px 10px 4px; font-size: 11px; letter-spacing: 0; color: var(--browse-muted); }
+  html .sidebar .nav-link { flex-direction: row; justify-content: flex-start; gap: 10px; min-height: 40px; margin-block: 2px; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; font-size: 14px; color: var(--browse-text); }
   html .sidebar .nav-link.active { color: var(--browse-text); background: var(--navigation-selected); border-color: transparent; box-shadow: none; }
-  html .sidebar .nav-link:hover { color: var(--browse-text); background-color: var(--desktop-selected); }
-  .sidebar-footer { padding: 14px 10px 0; font-size: 12px; text-align: start; color: var(--browse-muted); border-top: 1px solid var(--desktop-rim); }
-  .desktop-preferences { display: grid; gap: 10px; }
-  .desktop-theme-options { display: flex; padding: 3px; border: 1px solid var(--desktop-rim); border-radius: 10px; background: var(--desktop-fill); }
-  html .app-shell .desktop-theme-options button { flex: 1; min-height: 36px; padding: 6px; border: 1px solid transparent; border-radius: 7px; color: var(--browse-muted); background: transparent; font-size: 12px; }
-  html .app-shell .desktop-theme-options button[aria-pressed='true'] { color: var(--browse-text); background: var(--desktop-selected); border-color: var(--desktop-rim); box-shadow: var(--desktop-shadow); }
-  .desktop-language { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding: 8px; border: 1px solid var(--desktop-rim); border-radius: 8px; background: var(--desktop-fill); color: var(--browse-text); text-decoration: none; }
+  @media (hover: hover) and (pointer: fine) {
+    html .sidebar .nav-link:hover, html .sidebar .navigation-domains > summary:hover {
+      color: var(--browse-text); background-color: var(--desktop-selected);
+    }
+  }
+  @media (max-height: 780px) {
+    html .app-shell .sidebar { padding-block: 10px; }
+    html .sidebar .brand { padding-block: 0 6px; }
+    html .sidebar .nav-heading { margin-block: 8px 3px; }
+    html .sidebar .nav-link, html .sidebar .navigation-domains > summary {
+      min-height: 36px; margin-block: 1px; padding-block: 5px;
+    }
+  }
   .main-column { margin-left: 232px; }
   html .app-shell .desktop-navigation-toggle { display: inline-flex; flex: 0 0 32px; align-items: center; justify-content: center; min-height: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--browse-text); }
   html .app-shell .desktop-navigation-toggle:hover { background: var(--desktop-selected); }
@@ -50,10 +58,9 @@
   html .app-shell[data-navigation-collapsed='true'] .main-column { margin-left: 80px; }
   html .app-shell[data-navigation-collapsed='true'] .brand { justify-content: center; padding-inline: 0; }
   html .app-shell[data-navigation-collapsed='true'] .sidebar .nav-link { justify-content: center; padding-inline: 0; }
-  .app-shell[data-navigation-collapsed='true'] .sidebar :is(.nav-label,.brand > span:last-child,.sidebar-footer,.nav-heading) { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-  html .app-shell[data-navigation-collapsed='true'] .sidebar-footer { display: none; }
+  .app-shell[data-navigation-collapsed='true'] .sidebar :is(.nav-label,.brand > span:last-child,.nav-heading) { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
   html[dir='rtl'] .app-shell[data-navigation-collapsed='true'] .main-column { margin-left: 0; margin-right: 80px; }
-  [dir='rtl'] .desktop-navigation-toggle svg, [dir='rtl'] .desktop-language svg { transform: scaleX(-1); }
+  [dir='rtl'] .desktop-navigation-toggle svg { transform: scaleX(-1); }
   html .app-shell .topbar {
     width: 100%; max-width: none; min-height: 56px;
     margin: 0; padding: 8px 24px; gap: 12px; flex-wrap: nowrap;
@@ -64,9 +71,9 @@
   }
   .breadcrumbs { font-size: 12px; color: var(--browse-muted); line-height: 1.25; }
   .breadcrumbs strong { color: var(--browse-text); }
-  .top-actions { flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
-  html .app-shell .top-actions .top-preference { display: none; }
-  html .app-shell .top-actions :is(.chip,.icon-button,.avatar) { min-height: 32px; height: auto; width: auto; padding: 6px 10px; border-radius: 8px; font-size: 12px; background: var(--desktop-selected); color: var(--browse-text); border: 1px solid var(--desktop-rim); }
+  .top-actions { flex-wrap: nowrap; align-items: center; gap: 8px; margin-inline-start: auto; }
+  html .app-shell .top-actions :is(.workspace-search,.chip,.icon-button,.avatar) { min-height: 40px; height: 40px; width: auto; padding: 0 12px; display: inline-flex; align-items: center; gap: 6px; border-radius: 10px; font-size: 12px; line-height: 1; white-space: nowrap; }
+  html .app-shell .top-actions :is(.chip,.icon-button,.avatar) { background: var(--desktop-selected); color: var(--browse-text); border: 1px solid var(--desktop-rim); }
   .content { width: min(100% - 64px, 1416px); max-width: 1416px; padding: 28px 0 52px; }
   .page-header { gap: 16px; align-items: center; margin-bottom: 20px; }
   .page-header h1 { font-size: 28px; font-weight: 600; line-height: 1.25; letter-spacing: -.02em; margin-block: 0 6px; }
@@ -98,7 +105,7 @@
   html .app-shell :is(.source-heading > a,.domain-heading > a,.shelf-entry-link,.navigation-link) { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 8px; border: 1px solid transparent; border-radius: 8px; color: var(--browse-muted); background: transparent; font-size: 13px; font-weight: 600; text-decoration: none; box-shadow: none; }
   html .app-shell :is(.source-heading > a,.domain-heading > a,.shelf-entry-link,.navigation-link):hover { color: var(--browse-text); background: var(--desktop-selected); }
   .content-shelf h3 { font-size: 15px; }
-  .work-meta h3 { font-size: 14px; }
+  .work-meta :is(h2, h3) { font-size: 14px; }
   .work-meta p { font-size: 12px; color: var(--browse-muted); }
   .domain-nav, .feed-tabs { margin-block: 8px 20px; padding-block: 4px 12px; gap: 4px; }
   .domain-nav a, .feed-tabs a { min-height: 38px; padding: 8px 12px; border: 1px solid transparent; }
@@ -156,6 +163,13 @@
  .detail-metadata .detail-cover { aspect-ratio: 3 / 2; background: var(--desktop-panel); }
  .detail-metadata .cover-image img { object-fit: contain; }
  .detail-body { margin-top: 32px; }
+ .desktop-action-label { display: inline; font-size: 12px; white-space: nowrap; }
+}
+@media (max-width: 839px) {
+ .desktop-action-label {
+   position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+   clip-path: inset(50%); white-space: nowrap;
+ }
 }
 
 @media (min-width:840px) { html .app-shell[data-navigation-collapsed='true'] .desktop-back { inset-inline-start: 96px; } }

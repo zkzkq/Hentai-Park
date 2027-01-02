@@ -29,6 +29,16 @@ fn append_action(group: &gtk::Box, action: &gtk::Button, icon: &str) {
 
 pub(super) fn open(shell: Rc<Shell>) {
     let page = shell.page(&shell.tr("更多"), true);
+    search_page(shell, page, true);
+}
+
+pub(super) fn open_search(shell: Rc<Shell>) {
+    let page = shell.page(&shell.tr("搜索"), false);
+    search_page(shell, page, false);
+}
+
+fn search_page(shell: Rc<Shell>, page: Page, show_actions: bool) {
+    page.global_search.set(true);
     let query = gtk::SearchEntry::new();
     query.set_placeholder_text(Some(&shell.tr("在所有站点搜索标题")));
     page.body.append(&query);
@@ -64,10 +74,11 @@ pub(super) fn open(shell: Rc<Shell>) {
                         return;
                     }
                 };
+                let hidden = s.app.hidden_domains();
                 let keys = Rc::new(
                     rows(&sites)
                         .iter()
-                        .filter(|v| searchable(v))
+                        .filter(|v| visible_search_site(v, &hidden))
                         .map(|v| v["key"].clone())
                         .collect::<Vec<_>>(),
                 );
@@ -99,7 +110,7 @@ pub(super) fn open(shell: Rc<Shell>) {
                     choices.append(&dim_label(&s.tr("暂无可用的搜索站点")));
                     let open = s.clone();
                     choices.append(&button(&s.tr("站点管理"), move || {
-                        sites::manage(open.clone())
+                        open.switch_tab(Tab::Sites)
                     }));
                     return;
                 }
@@ -115,7 +126,7 @@ pub(super) fn open(shell: Rc<Shell>) {
                         }
                     }
                 });
-                for site in rows(&sites).iter().filter(|v| searchable(v)) {
+                for site in rows(&sites).iter().filter(|v| visible_search_site(v, &hidden)) {
                     let check = gtk::CheckButton::with_label(&string(site, "name"));
                     let key = site["key"].clone();
                     let excluded = s.app.exclusions.clone();
@@ -168,25 +179,39 @@ pub(super) fn open(shell: Rc<Shell>) {
     page.scroll
         .connect_unrealize(move |_| editor_scope.cancel());
     let shortcuts = column(14);
-    page.body.append(&shortcuts);
-    let actions = action_group();
-    shortcuts.append(&actions);
-    for (key, icon, open) in [
-        (
-            "订阅更新",
-            "mail-unread-symbolic",
-            subscriptions as fn(Rc<Shell>),
-        ),
-        ("书库更新", "view-refresh-symbolic", updates),
-        ("播放列表", "view-list-symbolic", author_lists::saved),
-    ] {
-        let next = shell.clone();
-        let action = button(&shell.tr(key), move || open(next.clone()));
-        append_action(&actions, &action, icon);
+    if show_actions {
+        page.body.append(&shortcuts);
+        let actions = action_group();
+        shortcuts.append(&actions);
+        for (key, icon, open) in [
+            (
+                "订阅更新",
+                "mail-unread-symbolic",
+                subscriptions as fn(Rc<Shell>),
+            ),
+            ("书库更新", "view-refresh-symbolic", updates),
+            ("播放列表", "view-list-symbolic", author_lists::saved),
+        ] {
+            let next = shell.clone();
+            let action = button(&shell.tr(key), move || open(next.clone()));
+            append_action(&actions, &action, icon);
+        }
+        files::controls(shell.clone(), page.clone(), &shortcuts);
     }
-    files::controls(shell.clone(), page.clone(), &shortcuts);
     let out = column(8);
     page.body.append(&out);
+    let initial = RefCell::new(shell.app.hidden_domains());
+    let (weak, results, active) = (Rc::downgrade(&shell), out.clone(), page.scope.clone());
+    page.scroll.connect_map(move |_| {
+        if let Some(shell) = weak.upgrade() {
+            let hidden = shell.app.hidden_domains();
+            if *initial.borrow() != hidden {
+                initial.replace(hidden);
+                active.cancel();
+                clear(&results);
+            }
+        }
+    });
     let (results, active) = (out.clone(), page.scope.clone());
     query.connect_changed(move |entry| {
         shortcuts.set_visible(entry.text().trim().is_empty());
@@ -214,10 +239,11 @@ pub(super) fn open(shell: Rc<Shell>) {
                 match result {
                     Err(key) => out.append(&label(&s.tr(key))),
                     Ok(sites) => {
-                        let available = rows(&sites).iter().filter(|v| searchable(v)).count();
+                        let hidden = s.app.hidden_domains();
+                        let available = rows(&sites).iter().filter(|v| visible_search_site(v, &hidden)).count();
                         let sites: VecDeque<_> = rows(&sites)
                             .iter()
-                            .filter(|v| searchable(v) && !excluded.contains(&v["key"]))
+                            .filter(|v| visible_search_site(v, &hidden) && !excluded.contains(&v["key"]))
                             .cloned()
                             .collect();
                         out.append(&label(&format!(
@@ -256,6 +282,10 @@ pub(super) fn open(shell: Rc<Shell>) {
     });
 }
 
+pub(crate) fn visible_search_site(site: &Value, hidden: &HashSet<String>) -> bool {
+    searchable(site) && !hidden.contains(site["category"].as_str().unwrap_or("other"))
+}
+
 pub(crate) fn searchable(site: &Value) -> bool {
     site["search"] == true
         && site["enabled"] != false
@@ -285,7 +315,11 @@ pub(super) fn search_next(
     word: String,
     sites: Rc<RefCell<VecDeque<Value>>>,
 ) {
-    let Some(site) = sites.borrow_mut().pop_front() else {
+    // A queued group may have been selected before the user hid its category.
+    let hidden = shell.app.hidden_domains();
+    let Some(site) = std::iter::from_fn(|| sites.borrow_mut().pop_front())
+        .find(|site| !hidden.contains(site["category"].as_str().unwrap_or("other")))
+    else {
         return;
     };
     let key = string(&site, "key");
@@ -424,193 +458,517 @@ pub(super) fn search_next(
     );
 }
 
+#[derive(Clone)]
+struct SubscriptionList {
+    view: gtk::Box,
+    check: glib::WeakRef<gtk::Button>,
+    revision: Rc<Cell<u64>>,
+}
+
+pub(super) fn open_subscriptions(shell: Rc<Shell>) {
+    subscriptions_inner(shell, true);
+}
+
 fn subscriptions(shell: Rc<Shell>) {
-    let page = shell.page(&shell.tr("订阅更新"), false);
+    subscriptions_inner(shell, false);
+}
+
+fn subscriptions_inner(shell: Rc<Shell>, root: bool) {
+    let page = shell.page(&shell.tr("订阅更新"), root);
     let status = label("");
-    let list = column(8);
-    let target = gtk::ComboBoxText::new();
-    let input = gtk::Entry::new();
-    input.set_placeholder_text(Some(&shell.tr("订阅目标")));
-    page.body.append(&target);
-    page.body.append(&input);
-    let service = shell.app.service.clone();
-    let locale = shell.app.locale();
-    let dims = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
-    let (d, selector) = (dims.clone(), target.clone());
-    let (msg, s) = (status.clone(), shell.clone());
-    page.scope.run(
-        move |r| service.subscription_sites(locale, r).map_err(source_error),
-        move |result| match result {
-            Ok(sites) => {
-                for site in sites {
-                    for dim in site.dimensions {
-                        selector.append_text(&format!("{} · {}", site.name, dim.label));
-                        d.borrow_mut().push((site.key.clone(), dim.key));
-                    }
-                }
-                selector.set_active(Some(0));
-            }
-            Err(key) => msg.set_text(&s.tr(key)),
-        },
-    );
-    let bar = row(8);
-    for add in [true, false] {
-        let key = if add {
-            "添加订阅"
-        } else {
-            "检查订阅更新"
-        };
-        let (s, p, out, msg, dims, target, input) = (
-            shell.clone(),
-            page.clone(),
-            list.clone(),
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    status.set_visible(false);
+    let check = gtk::Button::with_label(&shell.tr("检查订阅更新"));
+    check.set_halign(gtk::Align::Start);
+    check.set_visible(false);
+    let list = SubscriptionList {
+        check: check.downgrade(),
+        view: column(12),
+        revision: Rc::new(Cell::new(0)),
+    };
+    let editor = column(8);
+    page.body.append(&editor);
+    page.body.append(&check);
+    page.body.append(&status);
+    page.body.append(&list.view);
+
+    let (s, p, out) = (shell.clone(), page.clone(), list.clone());
+    check.connect_clicked(move |button| {
+        if !button.is_sensitive() || !button.is_visible() {
+            return;
+        }
+        button.set_sensitive(false);
+        status.set_visible(true);
+        status.set_text(&s.tr("加载中…"));
+        let (service, store) = (s.app.service.clone(), s.app.store.clone());
+        let (s, p, out, msg, b) = (
+            s.clone(),
+            p.clone(),
+            out.clone(),
             status.clone(),
-            dims.clone(),
-            target.clone(),
-            input.clone(),
+            button.clone(),
         );
-        let action = gtk::Button::with_label(&shell.tr(key));
-        action.connect_clicked(move |b| {
-            let selected = target
-                .active()
-                .and_then(|i| dims.borrow().get(i as usize).cloned());
-            let value = input.text().to_string();
-            if add && (selected.is_none() || value.trim().is_empty()) {
-                return;
-            }
-            let (service, store) = (s.app.service.clone(), s.app.store.clone());
-            let (s, p, out, msg, b) = (s.clone(), p.clone(), out.clone(), msg.clone(), b.clone());
-            b.set_sensitive(false);
-            msg.set_text(&s.tr("加载中…"));
-            p.scope.clone().run(
-                move |r| {
-                    if let Some((key, dimension)) = selected.filter(|_| add) {
-                        service
-                            .save_subscription(store, None, key, dimension, value, String::new(), r)
-                            .map_err(source_error)?;
-                    } else {
-                        let stats = parse(
-                            &service
-                                .check_subscriptions(store, true, r)
-                                .map_err(source_error)?,
-                        )?;
-                        if stats["failed"].as_u64().unwrap_or(0) > 0 {
-                            return Err("操作失败，请重试");
+        p.scope.clone().run(
+            move |r| {
+                let stats = parse(
+                    &service
+                        .check_subscriptions(store, true, r)
+                        .map_err(source_error)?,
+                )?;
+                Ok((stats["checked"].as_u64().unwrap_or(0), stats["failed"].as_u64().unwrap_or(0)))
+            },
+            move |result| {
+                b.set_sensitive(true);
+                match result {
+                    Ok((checked, failed)) => {
+                        let summary = s.tr("订阅检查成功 {checked} 项，失败 {failed} 项")
+                            .replace("{checked}", &checked.to_string())
+                            .replace("{failed}", &failed.to_string());
+                        msg.set_text(&summary);
+                        if checked + failed > 0 {
+                            show_system_notification(&s.window, &s.tr("订阅更新"), &summary);
                         }
                     }
-                    Ok(())
-                },
-                move |result| {
-                    b.set_sensitive(true);
-                    let succeeded = result.is_ok();
-                    msg.set_text(&s.tr(result.err().unwrap_or("完成")));
-                    if succeeded && !add {
-                        // This is an explicit foreground action.  Keep the
-                        // notification generic so shell history never gets a
-                        // work title or source name.
-                        show_system_notification(
-                            &s.window,
-                            &s.tr("订阅更新"),
-                            &s.tr("订阅更新检查完成"),
-                        );
-                    }
-                    load_subscriptions(s, p, out);
-                },
-            );
-        });
-        bar.append(&action);
-    }
-    page.body.append(&bar);
-    page.body.append(&status);
-    page.body.append(&list);
+                    Err(key) => msg.set_text(&s.tr(key)),
+                }
+                load_subscriptions(s, p, out);
+            },
+        );
+    });
+    let (s, p, current) = (shell.clone(), page.clone(), list.clone());
+    page.set_refresh(move || load_subscriptions(s.clone(), p.clone(), current.clone()));
+    subscription_editor(shell.clone(), page.clone(), editor, list.clone());
     load_subscriptions(shell, page, list);
 }
 
-fn load_subscriptions(shell: Rc<Shell>, page: Page, out: gtk::Box) {
+fn subscription_editor(shell: Rc<Shell>, page: Page, editor: gtk::Box, list: SubscriptionList) {
+    clear(&editor);
+    let state = label(&shell.tr("加载中…"));
+    state.set_accessible_role(gtk::AccessibleRole::Status);
+    editor.append(&state);
+    let service = shell.app.service.clone();
+    let locale = shell.app.locale();
+    page.scope.clone().run(
+        move |r| service.subscription_sites(locale, r).map_err(source_error),
+        move |result| {
+            let sites = match result {
+                Ok(sites) if sites.iter().any(|site| !site.dimensions.is_empty()) => sites,
+                Ok(_) => {
+                    clear(&editor);
+                    let empty = crate::ui::page_message("mail-unread-symbolic", &shell.tr("暂无订阅"));
+                    editor.append(&empty);
+                    state.set_text(&shell.tr("在站点管理中启用或安装站点"));
+                    state.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
+                    editor.append(&state);
+                    let manage = button(&shell.tr("站点管理"), move || {
+                        let root = shell.active_tab.get() == Tab::Subscriptions;
+                        shell.switch_tab(Tab::Sites);
+                        // The empty editor has no draft. Re-read available sites on return.
+                        if root {
+                            shell.reset_tab(Tab::Subscriptions);
+                        }
+                    });
+                    editor.append(&manage);
+                    // The local list can finish before or after the site catalogue.
+                    let align = move |view: &gtk::Box| {
+                        let alone = !view.is_visible();
+                        let alignment = if alone { gtk::Align::Center } else { gtk::Align::Start };
+                        empty.set_visible(alone);
+                        state.set_halign(alignment);
+                        manage.set_halign(alignment);
+                        if alone {
+                            manage.add_css_class("suggested-action");
+                        } else {
+                            manage.remove_css_class("suggested-action");
+                        }
+                    };
+                    align(&list.view);
+                    list.view.connect_visible_notify(align);
+                    return;
+                }
+                Err(_) => {
+                    state.set_text(&shell.tr("站点加载失败，请重试"));
+                    let weak = editor.downgrade();
+                    let retry = button(&shell.tr("重试"), move || {
+                        if let Some(editor) = weak.upgrade() {
+                            subscription_editor(shell.clone(), page.clone(), editor, list.clone());
+                        }
+                    });
+                    retry.set_halign(gtk::Align::Start);
+                    editor.append(&retry);
+                    return;
+                }
+            };
+            let options = gtk::StringList::new(&[]);
+            let mut dims = Vec::new();
+            let mut initial = None;
+            for site in sites {
+                for dim in site.dimensions {
+                    if !dim.tag_only && initial.is_none() {
+                        initial = Some(options.n_items());
+                    }
+                    options.append(&format!("{} · {}", site.name, dim.label));
+                    dims.push((site.key.clone(), dim));
+                }
+            }
+            let target = gtk::DropDown::builder()
+                .model(&options)
+                .enable_search(true)
+                .build();
+            let factory = gtk::SignalListItemFactory::new();
+            factory.connect_bind(|_, object| {
+                let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let Some(text) = item.item().and_downcast::<gtk::StringObject>() else {
+                    return;
+                };
+                let title = label(&text.string());
+                title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                title.set_max_width_chars(28);
+                item.set_child(Some(&title));
+            });
+            target.set_factory(Some(&factory));
+            target.set_selected(initial.unwrap_or(0));
+            target.update_property(&[gtk::accessible::Property::Label(&shell.tr("订阅维度"))]);
+            let input = gtk::Entry::new();
+            input.set_placeholder_text(Some(&shell.tr("订阅目标")));
+            input.update_property(&[gtk::accessible::Property::Label(&shell.tr("订阅目标"))]);
+            let help = label("");
+            help.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            let add = gtk::Button::with_label(&shell.tr("添加订阅"));
+            wrap_chip(&add);
+            add.add_css_class("suggested-action");
+            let error = label("");
+            error.set_accessible_role(gtk::AccessibleRole::Status);
+            error.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            input.update_relation(&[gtk::accessible::Relation::ErrorMessage(&[
+                error.upcast_ref()
+            ])]);
+            editor.remove(&state);
+            editor.append(&target);
+            editor.append(&input);
+            editor.append(&help);
+            editor.append(&error);
+            editor.append(&add);
+
+            let dims = Rc::new(dims);
+            let refresh = {
+                let (target, input, add) = (target.downgrade(), input.downgrade(), add.downgrade());
+                let (s, dims, error) = (shell.clone(), dims.clone(), error.clone());
+                Rc::new(move || {
+                    let (Some(target), Some(input), Some(add)) =
+                        (target.upgrade(), input.upgrade(), add.upgrade())
+                    else {
+                        return;
+                    };
+                    let selected = dims.get(target.selected() as usize);
+                    let tag = selected.is_some_and(|(_, dim)| dim.tag_only);
+                    let hint = if tag {
+                        s.tr("打开作品详情页，在标签菜单中选择“{action}”。")
+                            .replace("{action}", &s.tr("订阅此标签更新"))
+                    } else {
+                        selected
+                            .map(|(_, dim)| {
+                                dim.hint.clone().unwrap_or_else(|| {
+                                    s.tr("输入所选站点的{type}，例如名称或原站 ID。")
+                                        .replace("{type}", &dim.label)
+                                })
+                            })
+                            .unwrap_or_default()
+                    };
+                    help.set_text(&hint);
+                    input.update_property(&[gtk::accessible::Property::Description(&hint)]);
+                    let text = input.text();
+                    let value = text.trim();
+                    let invalid = if value.encode_utf16().count() > 2048 {
+                        Some("订阅目标无效")
+                    } else if !value.is_empty()
+                        && (tag
+                            || selected.is_some_and(|(_, dim)| {
+                                dim.key == "filter" && value.starts_with('{')
+                            }))
+                        && !parse(value)
+                            .is_ok_and(|v| v["keyword"].is_string() && v["filters"].is_object())
+                    {
+                        Some("订阅筛选无效")
+                    } else {
+                        None
+                    };
+                    if let Some(key) = invalid {
+                        error.add_css_class("error");
+                        error.set_text(&s.tr(key));
+                    } else {
+                        error.remove_css_class("error");
+                        error.set_text("");
+                    }
+                    error.set_visible(invalid.is_some());
+                    input.update_state(&[gtk::accessible::State::Invalid(if invalid.is_some() {
+                        gtk::AccessibleInvalidState::True
+                    } else {
+                        gtk::AccessibleInvalidState::False
+                    })]);
+                    add.set_sensitive(
+                        selected.is_some()
+                            && !value.is_empty()
+                            && invalid.is_none()
+                            && input.is_sensitive(),
+                    );
+                })
+            };
+            refresh();
+            let validate = refresh.clone();
+            target.connect_selected_notify(move |_| validate());
+            let validate = refresh.clone();
+            input.connect_changed(move |_| validate());
+            let submit = add.downgrade();
+            input.connect_activate(move |_| {
+                if let Some(b) = submit.upgrade().filter(|b| b.is_sensitive()) {
+                    b.emit_clicked()
+                }
+            });
+            add.connect_clicked(move |button| {
+                if !button.is_sensitive() {
+                    return;
+                }
+                let Some((key, dim)) = dims.get(target.selected() as usize) else {
+                    return;
+                };
+                let (key, dimension, value) =
+                    (key.clone(), dim.key.clone(), input.text().trim().to_owned());
+                button.set_sensitive(false);
+                input.set_sensitive(false);
+                target.set_sensitive(false);
+                error.remove_css_class("error");
+                error.set_visible(true);
+                error.set_text(&shell.tr("正在保存…"));
+                let (s, p, out, msg) = (shell.clone(), page.clone(), list.clone(), error.clone());
+                let (input, target, refresh) = (input.clone(), target.clone(), refresh.clone());
+                let (service, store) = (s.app.service.clone(), s.app.store.clone());
+                page.scope.run(
+                    move |r| {
+                        if service
+                            .save_subscription(store, None, key, dimension, value, String::new(), r)
+                            .map_err(|error| match error {
+                                SourceFailure::Configuration => "订阅目标无效",
+                                SourceFailure::Unsupported => "不支持此订阅维度",
+                                error => source_error(error),
+                            })?
+                        {
+                            Ok(())
+                        } else {
+                            Err("该订阅目标已存在")
+                        }
+                    },
+                    move |result| {
+                        input.set_sensitive(true);
+                        target.set_sensitive(true);
+                        if result.is_ok() {
+                            input.set_text("");
+                            load_subscriptions(s.clone(), p, out);
+                        }
+                        refresh();
+                        msg.set_visible(true);
+                        if result.is_err() {
+                            msg.add_css_class("error");
+                        }
+                        msg.set_text(&s.tr(result.err().unwrap_or("已添加更新订阅")));
+                        input.grab_focus();
+                    },
+                );
+            });
+        },
+    );
+}
+
+fn load_subscriptions(shell: Rc<Shell>, page: Page, out: SubscriptionList) {
+    let revision = out.revision.get().wrapping_add(1);
+    out.revision.set(revision);
     let store = shell.app.store.clone();
     page.scope.clone().run(
         move |_| parse(&store.subscription_updates().map_err(source_error)?),
         move |result| {
-            clear(&out);
+            if revision != out.revision.get() {
+                return;
+            }
+            clear(&out.view);
             let data = match result {
                 Ok(v) => v,
                 Err(key) => {
-                    out.append(&label(&shell.tr(key)));
+                    out.view.set_visible(true);
+                    if let Some(check) = out.check.upgrade() {
+                        check.set_visible(false);
+                    }
+                    out.view.append(&label(&shell.tr(key)));
+                    let again = out.clone();
+                    let retry = button(&shell.tr("重试"), move || {
+                        load_subscriptions(shell.clone(), page.clone(), again.clone());
+                    });
+                    retry.set_halign(gtk::Align::Start);
+                    out.view.append(&retry);
                     return;
                 }
             };
+            out.view.set_visible(!rows(&data["events"]).is_empty() || !rows(&data["targets"]).is_empty());
+            let enabled = rows(&data["targets"])
+                .iter()
+                .filter(|target| target["enabled"] == true)
+                .map(|target| string(target, "id"))
+                .collect::<std::collections::HashSet<_>>();
+            if let Some(check) = out.check.upgrade() {
+                check.set_visible(!enabled.is_empty());
+            }
+            let enabled = Rc::new(std::cell::RefCell::new(enabled));
             for target in rows(&data["targets"]) {
-                let line = row(6);
-                line.append(&label(&format!(
-                    "{} · {}",
-                    string(target, "source"),
-                    string(target, "label")
-                )));
-                let (s, p, list, id) = (
-                    shell.clone(),
-                    page.clone(),
-                    out.clone(),
-                    string(target, "id"),
+                let line = column(6);
+                let title = format!("{} · {}", string(target, "source"), string(target, "label"));
+                let heading = label(&title);
+                heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                heading.add_css_class("heading");
+                line.append(&heading);
+                let active = target["errorKey"].as_str().map_or_else(
+                    || shell.tr("检查已开启"),
+                    |key| shell.tr("检查失败：{code}").replace("{code}", &shell.tr(key)),
                 );
-                for (field, caption) in [("enabled", "自动检查订阅"), ("notify", "订阅通知")]
+                let paused = shell.tr("检查已暂停");
+                let state = dim_label(if target["enabled"] == true { &active } else { &paused });
+                state.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                state.set_accessible_role(gtk::AccessibleRole::Status);
+                line.append(&state);
+                let notice = label("");
+                notice.set_accessible_role(gtk::AccessibleRole::Status);
+                notice.add_css_class("error");
+                notice.set_visible(false);
+                let id = string(target, "id");
+                let remove = gtk::Button::with_label(&shell.tr("移除订阅"));
+                remove.add_css_class("park-danger");
+                remove.set_halign(gtk::Align::Start);
+                for (field, caption) in [("enabled", "自动检查订阅"), ("notify", "接收订阅更新通知")]
                 {
-                    let toggle = gtk::CheckButton::with_label(&s.tr(caption));
+                    let toggle = gtk::CheckButton::new();
+                    let text = label(&shell.tr(caption));
+                    text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    toggle.set_child(Some(&text));
+                    toggle.update_property(&[gtk::accessible::Property::Label(&format!(
+                        "{} · {title}",
+                        shell.tr(caption)
+                    ))]);
                     toggle.set_active(target[field] == true);
-                    let (store, p, id, msg, s) = (
-                        s.app.store.clone(),
+                    if field == "enabled" {
+                        let (state, active, paused) = (state.clone(), active.clone(), paused.clone());
+                        toggle.connect_toggled(move |b| {
+                            state.set_text(if b.is_active() { &active } else { &paused });
+                        });
+                    }
+                    let (s, p, id, msg) = (
+                        shell.clone(),
+                        page.clone(),
+                        id.clone(),
+                        notice.clone(),
+                    );
+                    let (store, button, view) = (s.app.store.clone(), toggle.downgrade(), out.clone());
+                    let active = enabled.clone();
+                    let target_id = id.clone();
+                    let save = page.scope.choice(
+                        toggle.is_active(),
+                        move |on, _| {
+                            store
+                                .set_subscription_option(
+                                    id.clone(),
+                                    (field == "enabled").then_some(on),
+                                    (field == "notify").then_some(on),
+                                )
+                                .map_err(source_error)
+                        },
+                        move |saved, result| {
+                            if let Err(e) = result {
+                                if let Some(b) = button.upgrade() {
+                                    b.set_active(saved);
+                                }
+                                msg.set_text(&s.tr(e));
+                                msg.set_visible(true);
+                            } else {
+                                msg.set_visible(false);
+                            }
+                            if field == "enabled" && result.is_ok() && view.revision.get() == revision {
+                                let mut active = active.borrow_mut();
+                                if saved {
+                                    active.insert(target_id.clone());
+                                } else {
+                                    active.remove(&target_id);
+                                }
+                                if let Some(check) = view.check.upgrade() {
+                                    check.set_visible(!active.is_empty());
+                                }
+                            }
+                            if view.revision.get() != revision {
+                                // 刷新可能先读取了写入前的值，写入结束后以书库当前状态为准。
+                                load_subscriptions(s.clone(), p.clone(), view.clone());
+                            }
+                        },
+                    );
+                    toggle.connect_toggled(move |b| save(b.is_active()));
+                    line.append(&toggle);
+                }
+                let (s, p, list) = (shell.clone(), page.clone(), out.clone());
+                let guard = line.downgrade();
+                let msg = notice.clone();
+                remove.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "{} · {title}",
+                    s.tr("移除订阅")
+                ))]);
+                remove.connect_clicked(move |button| {
+                    let Some(line) = guard.upgrade().filter(|v| v.is_sensitive()) else {
+                        return;
+                    };
+                    let (s, p, id, list, msg, b) = (
+                        s.clone(),
                         p.clone(),
                         id.clone(),
                         list.clone(),
-                        s.clone(),
+                        msg.clone(),
+                        button.clone(),
                     );
-                    toggle.connect_toggled(move |b| {
-                        let (store, id, b, msg, s) =
-                            (store.clone(), id.clone(), b.clone(), msg.clone(), s.clone());
-                        let on = b.is_active();
-                        b.set_sensitive(false);
-                        p.scope.run(
-                            move |_| {
-                                store
-                                    .set_subscription_option(
-                                        id,
-                                        (field == "enabled").then_some(on),
-                                        (field == "notify").then_some(on),
-                                    )
-                                    .map_err(source_error)
-                            },
-                            move |r| {
-                                b.set_sensitive(true);
-                                if let Err(e) = r {
-                                    msg.prepend(&label(&s.tr(e)));
+                    let token = p.scope.token();
+                    let dlg = gtk::AlertDialog::builder()
+                        .message(s.tr("移除订阅"))
+                        .detail(&title)
+                        .buttons([s.tr("取消"), s.tr("移除")])
+                        .default_button(0)
+                        .cancel_button(0)
+                        .build();
+                    glib::spawn_future_local(async move {
+                        if dlg.choose_future(Some(&s.window)).await != Ok(1)
+                            || !p.scope.current(&token)
+                            || line.parent().is_none()
+                        {
+                            return;
+                        }
+                        line.set_sensitive(false);
+                        msg.set_visible(false);
+                        let store = s.app.store.clone();
+                        p.scope.clone().run(
+                            move |_| store.remove_subscription(id).map_err(source_error),
+                            move |result| {
+                                if result.is_ok() {
+                                    load_subscriptions(s, p, list);
+                                } else {
+                                    line.set_sensitive(true);
+                                    msg.set_text(&s.tr("操作失败，请重试"));
+                                    msg.set_visible(true);
+                                    b.grab_focus();
                                 }
                             },
                         );
                     });
-                    line.append(&toggle);
-                }
-                line.append(&button(&s.tr("删除"), move || {
-                    let (store, id, s, p, list) = (
-                        s.app.store.clone(),
-                        id.clone(),
-                        s.clone(),
-                        p.clone(),
-                        list.clone(),
-                    );
-                    p.scope.clone().run(
-                        move |_| store.remove_subscription(id).map_err(source_error),
-                        move |r| {
-                            if r.is_ok() {
-                                load_subscriptions(s, p, list);
-                            } else {
-                                list.append(&label(&s.tr("操作失败，请重试")));
-                            }
-                        },
-                    );
-                }));
-                out.append(&line);
+                });
+                line.append(&remove);
+                line.append(&notice);
+                out.view.append(&line);
             }
-            if rows(&data["events"]).is_empty() {
-                out.append(&crate::ui::page_message(
+            if rows(&data["events"]).is_empty() && !rows(&data["targets"]).is_empty() {
+                out.view.append(&crate::ui::page_message(
                     "mail-unread-symbolic",
                     &shell.tr("暂无订阅更新"),
                 ));
@@ -618,9 +976,12 @@ fn load_subscriptions(shell: Rc<Shell>, page: Page, out: gtk::Box) {
             for event in rows(&data["events"]) {
                 let line = row(4);
                 let (sh, entry) = (shell.clone(), event.clone());
-                line.append(&button(&string(event, "title"), move || {
+                let open = button(&string(event, "title"), move || {
                     browse::event(sh.clone(), entry.clone())
-                }));
+                });
+                wrap_chip(&open);
+                open.set_hexpand(true);
+                line.append(&open);
                 if event["unread"] == true {
                     let (s, p, dest, key) = (
                         shell.clone(),
@@ -640,12 +1001,12 @@ fn load_subscriptions(shell: Rc<Shell>, page: Page, out: gtk::Box) {
                             move |_| store.read_subscription_event(key).map_err(source_error),
                             move |v| match v {
                                 Ok(()) => load_subscriptions(s, p, dest),
-                                Err(k) => dest.prepend(&label(&s.tr(k))),
+                                Err(k) => dest.view.prepend(&label(&s.tr(k))),
                             },
                         );
                     }));
                 }
-                out.append(&line);
+                out.view.append(&line);
             }
         },
     );
@@ -653,20 +1014,27 @@ fn load_subscriptions(shell: Rc<Shell>, page: Page, out: gtk::Box) {
 
 fn updates(s: Rc<Shell>) {
     let p = s.page(&s.tr("书库更新"), false);
-    let groups = gtk::ComboBoxText::new();
+    let group_names = gtk::StringList::new(&[]);
+    let group_ids: Rc<RefCell<Vec<Option<i64>>>> = Rc::default();
+    let groups = gtk::DropDown::builder().model(&group_names).build();
     let list = column(6);
     let status = label("");
     p.body.append(&groups);
-    let (sh, pg, selector, msg, out) = (
+    let (sh, pg, selector, ids_for_check, msg, out) = (
         s.clone(),
         p.clone(),
         groups.clone(),
+        group_ids.clone(),
         status.clone(),
         list.clone(),
     );
     let check = gtk::Button::with_label(&s.tr("检查更新"));
     check.connect_clicked(move |b| {
-        let category = selector.active_id().and_then(|id| id.parse().ok());
+        let category = ids_for_check
+            .borrow()
+            .get(selector.selected() as usize)
+            .copied()
+            .flatten();
         let dir = sh
             .app
             .pref("downloadDirectory")
@@ -721,29 +1089,34 @@ fn updates(s: Rc<Shell>) {
     p.body.append(&check);
     p.body.append(&status);
     p.body.append(&list);
-    let (sh, pg, out) = (s.clone(), p.clone(), list.clone());
-    groups.connect_changed(move |selector| {
-        update_list(
-            sh.clone(),
-            pg.clone(),
-            out.clone(),
-            selector.active_id().and_then(|id| id.parse().ok()),
-        )
+    let (sh, pg, out, ids_for_change) = (s.clone(), p.clone(), list.clone(), group_ids.clone());
+    groups.connect_selected_notify(move |selector| {
+        let category = ids_for_change
+            .borrow()
+            .get(selector.selected() as usize)
+            .copied()
+            .flatten();
+        update_list(sh.clone(), pg.clone(), out.clone(), category)
     });
     let st = s.app.store.clone();
     p.scope.run(
         move |_| st.library_categories(None, None).map_err(|_| "加载失败"),
         move |v| {
-            groups.append(Some("all"), &s.tr("全部分类"));
+            let mut ids = vec![None];
+            let mut labels = vec![s.tr("全部分类")];
             match v {
                 Ok(cs) => {
                     for c in cs {
-                        groups.append(Some(&c.id.to_string()), &c.name)
+                        ids.push(Some(c.id));
+                        labels.push(c.name);
                     }
                 }
                 Err(k) => status.set_text(&s.tr(k)),
             };
-            groups.set_active(Some(0));
+            *group_ids.borrow_mut() = ids;
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            group_names.splice(0, group_names.n_items(), &refs);
+            groups.set_selected(0);
         },
     );
 }

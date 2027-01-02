@@ -16,19 +16,20 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.foundation.selection.triStateToggleable
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -380,7 +381,8 @@ private fun ReverseHistoryDialog(store: ProgressStore, prefs: ReaderPreferences,
     var snapshot by remember { mutableStateOf<uniffi.park_ffi.ReverseHistory?>(null) }
     var entries by remember { mutableStateOf(emptyList<JSONObject>()) }
     var version by remember { mutableIntStateOf(0) }
-    var pendingClear by remember { mutableStateOf<List<String>?>(null) }
+    var pendingDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingClear by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     DisposableEffect(snapshot) { val held = snapshot; onDispose { held?.close() } }
@@ -407,11 +409,7 @@ private fun ReverseHistoryDialog(store: ProgressStore, prefs: ReaderPreferences,
             finally { busy = false }
         }
     }
-    if (pendingClear != null) AlertDialog(onDismissRequest = { pendingClear = null },
-        title = { Text(prefs.tr("清空反搜历史")) },
-        confirmButton = { TextButton(onClick = { pendingClear?.let(::remove); pendingClear = null }) { Text(prefs.tr("清空")) } },
-        dismissButton = { TextButton(onClick = { pendingClear = null }) { Text(prefs.tr("取消")) } })
-    else AlertDialog(onDismissRequest = close, title = { Text(prefs.tr("反搜历史")) }, text = {
+    AlertDialog(onDismissRequest = close, title = { Text(prefs.tr("反搜历史")) }, text = {
         Column {
             if (error) Failure("加载失败", prefs::tr) { version++ }
             else if (snapshot == null) InlineLoading()
@@ -423,16 +421,22 @@ private fun ReverseHistoryDialog(store: ProgressStore, prefs: ReaderPreferences,
                     val thumb by produceState<Bitmap?>(null, current, id) {
                         value = withContext(Dispatchers.IO) { try { sampledBitmap(current.picture(id), 128) } catch (_: Exception) { null } }
                     }
-                    val date = remember(row) {
-                        albumDay(row.optString("time"))?.let {
-                            java.text.DateFormat.getDateInstance().apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(java.util.Date(it))
-                        } ?: row.optString("time")
+                    val date = remember(row, prefs.language) {
+                        val raw = row.optString("time")
+                        val locale = prefs.language.takeIf(String::isNotBlank)?.let(java.util.Locale::forLanguageTag)
+                            ?: java.util.Locale.getDefault()
+                        runCatching {
+                            val time = java.time.OffsetDateTime.parse(raw).atZoneSameInstant(java.time.ZoneId.systemDefault())
+                            java.time.format.DateTimeFormatter.ofLocalizedDateTime(
+                                java.time.format.FormatStyle.MEDIUM, java.time.format.FormatStyle.SHORT
+                            ).withLocale(locale).format(time)
+                        }.getOrDefault(raw)
                     }
                     ListItem(headlineContent = { Text(date) },
                         supportingContent = { Text(prefs.tr("载入图片后可重新搜索")) },
                         leadingContent = { thumb?.let { Image(it.asImageBitmap(), null, Modifier.size(48.dp)) } },
-                        trailingContent = { IconButton(enabled = !busy, onClick = { remove(listOf(id)) }) {
-                            Icon(androidx.compose.ui.res.painterResource(R.drawable.close_action), prefs.tr("删除"))
+                        trailingContent = { IconButton(enabled = !busy, onClick = { pendingDelete = id to date }) {
+                            Icon(painterResource(R.drawable.delete_action), prefs.tr("删除"))
                         } }, modifier = Modifier.clickable(enabled = !busy) {
                             busy = true
                             scope.launch {
@@ -450,17 +454,73 @@ private fun ReverseHistoryDialog(store: ProgressStore, prefs: ReaderPreferences,
         }
     }, confirmButton = { TextButton(onClick = close) { Text(prefs.tr("返回")) } },
        dismissButton = { TextButton(enabled = !busy && entries.isNotEmpty(), onClick = {
-           pendingClear = entries.map { it.getString("id") }
+           pendingClear = true
        }) { Text(prefs.tr("清空")) } })
+
+    // Keep the underlying list mounted so dismissal returns to the same row.
+    val entry = pendingDelete
+    if (pendingClear || entry != null) {
+        fun dismiss() { pendingClear = false; pendingDelete = null }
+        AlertDialog(
+            onDismissRequest = ::dismiss,
+            title = { Text(prefs.tr(if (entry == null) "清空反搜历史" else "删除这条反搜历史？")) },
+            text = {
+                if (entry == null) Text(prefs.tr("将删除全部 {count} 条记录及查询图片副本，原图不受影响。",
+                    mapOf("count" to entries.size.toString())))
+                else Text(entry.second + "\n" + prefs.tr("将同时删除保存的查询图片副本，原图不受影响。"))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    remove(if (entry == null) entries.map { it.getString("id") } else listOf(entry.first))
+                    dismiss()
+                }) { Text(prefs.tr(if (entry == null) "清空" else "删除"), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = ::dismiss) { Text(prefs.tr("取消")) } },
+        )
+    }
+}
+
+@Composable
+private fun ServiceSelection(
+    prefs: ReaderPreferences, group: String?, keys: Set<String>, selected: Set<String>,
+    select: (Set<String>) -> Unit,
+) {
+    val count = keys.count { it in selected }
+    val state = when (count) {
+        0 -> ToggleableState.Off
+        keys.size -> ToggleableState.On
+        else -> ToggleableState.Indeterminate
+    }
+    val action = prefs.tr(if (state == ToggleableState.On) "取消全选" else "全选")
+    val ratio = "\u2066$count/${keys.size}\u2069"
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).triStateToggleable(
+            state = state, role = Role.Checkbox,
+            onClick = { select(if (state == ToggleableState.On) selected - keys else selected + keys) },
+        ).padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(group ?: prefs.tr("选择服务（可多选）"),
+                style = if (group == null) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall)
+            Text(action + " · " + prefs.tr("已选 {count}", mapOf("count" to ratio)),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TriStateCheckbox(state = state, onClick = null)
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:List<JSONObject>,manageSites:()->Unit){
-    val resultList=androidx.compose.foundation.lazy.rememberLazyListState()
+    val imageList = rememberLazyListState()
+    val settingsList = rememberLazyListState()
+    val resultList = rememberLazyListState()
     val services=remember(catalog){catalog.filter{it.optBoolean("reverse")}}
     val context=LocalContext.current
     val scope=rememberCoroutineScope()
+    val available = remember(services) { services.map { it.getString("key") }.toSet() }
     var picture by remember{mutableStateOf<SearchPicture?>(null)}
     var preparing by remember{mutableStateOf(false)}
     var pictureError by remember{mutableStateOf(false)}
@@ -470,7 +530,8 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
     var preparation by remember{mutableStateOf<Job?>(null)}
     var crop by remember{mutableStateOf(false)}
     var keyword by remember{mutableStateOf<String?>(null)}
-    var selected by remember{mutableStateOf(emptySet<String>())}
+    var chosen by remember { mutableStateOf(emptySet<String>()) }
+    val selected = remember(chosen, available) { chosen.intersect(available) }
     val pages=remember{mutableStateMapOf<String,MatchPage>()}
     val handles=remember{mutableMapOf<String,ReverseQuery>()}
     val jobs=remember{mutableMapOf<String,Job>()}
@@ -506,7 +567,7 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.GetContent()){uri->
         if(uri!=null)prepare{readSearchPicture(context.contentResolver,uri)}
     }
-    fun select(keys:Set<String>){clear();selected=keys}
+    fun select(keys:Set<String>){clear();chosen=keys}
     fun fetch(key:String,more:Boolean=false){
         val image=picture ?: return
         val epoch=revision
@@ -595,6 +656,43 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
     val tr: (String) -> String = prefs::tr
     val colors = MaterialTheme.colorScheme
     val busy = pages.values.any { it.busy }
+    var confirmUpload by remember(picture, selected, services, prefs.incognito) { mutableStateOf(false) }
+    if (confirmUpload) {
+        val recipients = services.filter { it.getString("key") in selected }
+        AlertDialog(
+            onDismissRequest = { confirmUpload = false },
+            title = { Text(tr("图片反搜上传")) },
+            text = {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item { Text(tr("点击搜索后，图片会上传至所选服务；请勿上传私人或敏感图片")) }
+                    item { Text(prefs.tr("已选 {count}", mapOf("count" to recipients.size.toString())),
+                        style = MaterialTheme.typography.titleSmall) }
+                    items(recipients) { site -> Text(site.optString("name", site.getString("key"))) }
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmUpload = false }) { Text(tr("取消")) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (!confirmUpload || busy || preparing || selected.isEmpty()) return@TextButton
+                    confirmUpload = false
+                    val image = picture ?: return@TextButton
+                    val keys = selected.toList()
+                    clear()
+                    historyError = false
+                    if (!prefs.incognito) scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val time = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", java.util.Locale.ROOT).format(java.util.Date())
+                                store.rememberReverseImage(image.png, keys, time)
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { historyError = true }
+                    }
+                    keys.forEach { fetch(it) }
+                }) { Text(tr("上传并搜索")) }
+            },
+        )
+    }
     var info by remember { mutableStateOf<JSONObject?>(null) }
     info?.let { site ->
         AlertDialog(onDismissRequest = { info = null }, title = { Text(site.optString("name", site.getString("key"))) },
@@ -606,17 +704,178 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
     if (historyOpen) ReverseHistoryDialog(store, prefs, { historyOpen = false }) { restored, keys ->
         clear()
         picture = restored
-        selected = keys.intersect(services.map { it.getString("key") }.toSet())
+        chosen = keys.intersect(available)
         pictureError = false
         clipboardError = false
         historyOpen = false
     }
+    val imageContent: LazyListScope.() -> Unit = {
+        item(key = "intro") {
+            Text(tr("寻找图片出处"), style = MaterialTheme.typography.titleMedium)
+            Text(tr("从截图或插画查找出处，再用作品名或番号搜索资源"), Modifier.padding(top = 4.dp, bottom = 8.dp),
+                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        }
+        item(key = "picture") {
+            Column {
+                Surface(onClick = { picker.launch("image/*") }, enabled = !preparing,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+                    color = colors.surfaceContainerLow, border = BorderStroke(1.dp, colors.outlineVariant)) {
+                    Box(contentAlignment = Alignment.Center) {
+                        val current = picture
+                        if (current != null) Image(current.bitmap.asImageBitmap(), tr("选择图片"),
+                            Modifier.fillMaxWidth().height(220.dp))
+                        else Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(painterResource(R.drawable.image_search_action), null, Modifier.size(40.dp), tint = colors.primary)
+                            Text(tr("选择图片"), style = MaterialTheme.typography.titleMedium)
+                            Text(tr("支持截图、插画和照片"), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                        if (preparing) LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth())
+                    }
+                }
+                Text(tr("点击搜索后，图片会上传至所选服务；请勿上传私人或敏感图片"),
+                    Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+                FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
+                    ParkTool(tr("粘贴图片"), R.drawable.paste_action, enabled = !preparing) {
+                        val manager = context.getSystemService(android.content.ClipboardManager::class.java)
+                        val clip = manager?.primaryClip
+                        val uri = if (clip != null && clip.itemCount > 0 && clip.description.hasMimeType("image/*"))
+                            clip.getItemAt(0).uri?.takeIf { it.scheme == "content" } else null
+                        if (uri == null) clipboardError = true else prepare { readSearchPicture(context.contentResolver, uri) }
+                    }
+                    ParkTool(tr("反搜历史"), R.drawable.restore_order, enabled = !preparing && pages.values.none { it.busy }) { historyOpen = true }
+                    if(picture!=null){
+                        ParkTool(tr("裁剪图片"), R.drawable.crop_action, enabled = !preparing) { crop = true }
+                        ParkTool(tr("移除图片"), R.drawable.delete_action, enabled = !preparing) {
+                            picture = null; pictureError = false; clipboardError = false; clear()
+                        }
+                    }
+                }
+                if(pictureError)Text(tr("图片无法处理"))
+                if(clipboardError)Text(tr("剪贴板没有可粘贴的图片"))
+                if(historyError)Text(tr("保存失败，请重试"))
+            }
+        }
+    }
+    val groups = remember(services) {
+        listOf("general" to "通用", "gallery" to "本子", "anime" to "里番", "jav" to "JAV").mapNotNull { (group, name) ->
+            val members = services.filter { (it.opt("reverseCategory") as? String ?: "general") == group }
+            if (members.isEmpty()) null else Triple(group, name, members)
+        }
+    }
+    val serviceContent: LazyListScope.() -> Unit = {
+        item(key = "services") {
+            ServiceSelection(prefs, null, available, selected, ::select)
+        }
+        for ((group, name, members) in groups) {
+            val keys=members.map{it.getString("key")}.toSet()
+            item(key = "group/$group") { ServiceSelection(prefs, tr(name), keys, selected, ::select) }
+            item(key = "engines/$group") {
+                FlowRow(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+                    for (site in members) {
+                        val key = site.getString("key")
+                        val enabled = key in selected
+                        val explain = site.optBoolean("vpnHint") || !(site.opt("description") as? String).isNullOrBlank()
+                        ParkFilterChip(
+                            selected = enabled,
+                            onClick = { select(if (enabled) selected - key else selected + key) },
+                            label = { Text(site.optString("name", key)) },
+                            onLongClick = if (explain) ({ info = site }) else null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    val submit: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+            if (busy) ParkSecondaryButton(modifier = Modifier.weight(1f), onClick = ::cancel) { Text(tr("取消")) }
+            else ParkButton(modifier = Modifier.weight(1f), enabled = picture != null && selected.isNotEmpty() && !preparing,
+                onClick = { confirmUpload = true }) { Text(tr("开始反搜")) }
+        }
+    }
+    val resultsContent: LazyListScope.() -> Unit = {
+        val withResults=services.filter { pages[it.getString("key")]?.rows?.isNotEmpty()==true }
+        val active=visibleEngine?.takeIf { key->withResults.any { it.getString("key")==key } } ?: withResults.firstOrNull()?.getString("key")
+        val errors=services.filter { pages[it.getString("key")]?.problem!=null }
+        if(errors.isNotEmpty()) item(key = "errors") {
+            TextButton(onClick={showErrors=true}) { Text(prefs.tr("{count} 个站点搜索失败",mapOf("count" to errors.size.toString()))) }
+            if(showErrors) AlertDialog(onDismissRequest={showErrors=false},title={Text(tr("加载失败"))},text={LazyColumn {
+                items(errors) { site ->
+                    val key=site.getString("key")
+                    Text(site.optString("name",key))
+                    pages[key]?.let { page -> page.problem?.let { message ->
+                        Failure(message,tr){showErrors=false;fetch(key,page.more)}
+                    } }
+                }
+            }},confirmButton={TextButton(onClick={showErrors=false}) {Text(tr("返回"))}})
+        }
+        if(withResults.isNotEmpty()) item(key = "tabs") {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                for(site in withResults) {
+                    val key=site.getString("key")
+                    ParkTab(site.optString("name",key), key == active) { visibleEngine = key }
+                }
+            }
+        }
+        for(site in services){
+            val key=site.getString("key");val page=pages[key] ?: continue
+            if(key!=active && (page.rows.isNotEmpty() || page.problem!=null)) continue
+            item(key = "title/$key"){Text(site.optString("name",key),style=MaterialTheme.typography.titleMedium)}
+            if(page.initialResults)item(key = "initial/$key"){Text(tr("筛选结果加载超时，当前显示原始匹配结果"))}
+            itemsIndexed(page.rows, key = { index, _ -> "result/$key/$index" }) { _, row ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteText(row.getString("title"), prefs.autoTranslate, prefs, MaterialTheme.typography.titleMedium,
+                        selectable = true)
+                    if(!row.isNull("similarity"))Text(tr("相似度 {score}%").replace("{score}",row.get("similarity").toString()))
+                    if(row.optBoolean("uncertain"))Text(tr("服务标记为低可信候选，请核对"))
+                    if(row.optString("description").isNotBlank()) RemoteText(row.getString("description"),
+                        prefs.autoTranslate, prefs, MaterialTheme.typography.bodyMedium, selectable = true)
+                    val pictures = row.optJSONArray("images").objects()
+                    if (pictures.isNotEmpty()) {
+                        val cols = minOf(3, pictures.size)
+                        for (line in pictures.chunked(cols)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (picture in line) {
+                                val url = picture.getString("url")
+                                val label = picture.optString("label").ifBlank { row.getString("title") }
+                                ReverseMatchImage(store, prefs, key, url, label, Modifier.weight(1f).height(96.dp))
+                            }
+                            repeat(cols - line.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                    row.optJSONObject("details")?.takeIf { it.length()>0 }?.let { details ->
+                        key(row) { ReverseDetail(tr("原站信息"),details,tr) }
+                    }
+                    Row{
+                        if(row.optString("keyword").isNotBlank())TextButton(onClick={keyword=row.getString("keyword")}){Text(tr("搜索资源"))}
+                        reverseWebUri(row.optString("url"))?.let { uri ->
+                            TextButton(onClick={openReverseWebLink(context,uri,tr("无法打开原站"))}) {
+                                Text(tr(if(row.optBoolean("indirect"))"打开链接" else "打开原站"))
+                            }
+                        }
+                    }
+                }
+            }
+            item(key = "more/$key"){when{
+                page.busy->LinearProgressIndicator(Modifier.fillMaxWidth())
+                page.problem!=null->Failure(page.problem,tr){fetch(key,page.more)}
+                page.more->TextButton(onClick={fetch(key,true)}){
+                    Text(tr(if(handles[key]?.hasContinuation()==true)"加载更多" else "查看全部结果"))
+                }
+                page.cancelled->Text(tr("已取消"))
+                page.rows.isEmpty()->Text(tr("服务未返回候选结果"))
+            }}
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val inset = ((maxWidth - 728.dp) / 2).coerceAtLeast(16.dp)
-        LazyColumn(Modifier.fillMaxWidth(), state = resultList,
-            contentPadding = PaddingValues(horizontal = inset, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (services.isEmpty()) {
+        if (services.isEmpty()) {
+            val inset = ((maxWidth - 728.dp) / 2).coerceAtLeast(16.dp)
+            LazyColumn(
+                Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = inset, vertical = 16.dp),
+            ) {
                 item {
                     LibraryEmptyState(
                         prefs = prefs,
@@ -624,189 +883,83 @@ internal fun ReverseSearch(store:ProgressStore,prefs:ReaderPreferences,catalog:L
                         title = "没有启用的反搜服务",
                         hint = "从截图或插画查找出处，再用作品名或番号搜索资源",
                         action = {
-                            Button(onClick = manageSites) { Text(tr("站点管理")) }
+                            ParkButton(onClick = manageSites) { Text(tr("站点管理")) }
                         },
                     )
                 }
-                return@LazyColumn
             }
-            item {
-                Text(tr("寻找图片出处"), style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Serif)
-                Text(tr("从截图或插画查找出处，再用作品名或番号搜索资源"), Modifier.padding(top = 4.dp, bottom = 8.dp),
-                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        } else {
+            val split = maxWidth >= 840.dp || (maxHeight < 480.dp && maxWidth >= 720.dp)
+            val inset = if (split) ParkGap.page else ((maxWidth - 728.dp) / 2).coerceAtLeast(16.dp)
+            val paired = split && pages.isEmpty()
+            val padding = PaddingValues(horizontal = ParkGap.page, vertical = ParkGap.s)
+            val gap = Arrangement.spacedBy(4.dp)
+            // The same keyed settings list follows a service group across layouts.
+            // Results have a separate scroll origin in split view.
+            val prefix = 2 + 1 + groups.size * 2 + 1 // intro, picture, select all, groups, submit
+            var wasSplit by remember { mutableStateOf(split) }
+            // All groups can fit in the wider pane. In that case its zero offset
+            // tells us nothing about whether the user was at the top or at submit.
+            var narrowPosition by remember { mutableStateOf(0 to 0) }
+            val leavingNarrow = remember(split) {
+                if (!wasSplit && split && pages.isEmpty()) {
+                    if (settingsList.canScrollBackward && !settingsList.canScrollForward) (prefix - 1) to 0
+                    else settingsList.firstVisibleItemIndex to settingsList.firstVisibleItemScrollOffset
+                } else null
             }
-            item {
-                Column {
-                    Surface(onClick = { picker.launch("image/*") }, enabled = !preparing,
-                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-                        color = colors.surfaceContainerLow, border = BorderStroke(1.dp, colors.outlineVariant)) {
-                        Box(contentAlignment = Alignment.Center) {
-                            val current = picture
-                            if (current != null) Image(current.bitmap.asImageBitmap(), tr("选择图片"),
-                                Modifier.fillMaxWidth().height(220.dp))
-                            else Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Icon(painterResource(R.drawable.image_search_action), null, Modifier.size(40.dp), tint = colors.primary)
-                                Text(tr("选择图片"), style = MaterialTheme.typography.titleMedium)
-                                Text(tr("支持截图、插画和照片"), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                            }
-                            if (preparing) LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth())
-                        }
-                    }
-                    FlowRow(verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
-                        ParkTool(tr("粘贴图片"), R.drawable.paste_action, enabled = !preparing) {
-                            val manager = context.getSystemService(android.content.ClipboardManager::class.java)
-                            val clip = manager?.primaryClip
-                            val uri = if (clip != null && clip.itemCount > 0 && clip.description.hasMimeType("image/*"))
-                                clip.getItemAt(0).uri?.takeIf { it.scheme == "content" } else null
-                            if (uri == null) clipboardError = true else prepare { readSearchPicture(context.contentResolver, uri) }
-                        }
-                        ParkTool(tr("反搜历史"), R.drawable.restore_order, enabled = !preparing && pages.values.none { it.busy }) { historyOpen = true }
-                        if(picture!=null){
-                            ParkTool(tr("裁剪图片"), R.drawable.crop_action, enabled = !preparing) { crop = true }
-                            ParkTool(tr("移除图片"), R.drawable.delete_action, enabled = !preparing) {
-                                picture = null; pictureError = false; clipboardError = false; clear()
-                            }
-                        }
-                    }
-                    if(pictureError)Text(tr("图片无法处理"))
-                    if(clipboardError)Text(tr("剪贴板没有可粘贴的图片"))
-                    if(historyError)Text(tr("保存失败，请重试"))
+            val restore = remember(split) {
+                when {
+                    split == wasSplit -> null
+                    split && settingsList.firstVisibleItemIndex >= prefix ->
+                        (settingsList.firstVisibleItemIndex - prefix) to settingsList.firstVisibleItemScrollOffset
+                    !split && pages.isNotEmpty() && resultList.canScrollBackward ->
+                        (prefix + resultList.firstVisibleItemIndex) to resultList.firstVisibleItemScrollOffset
+                    !split && pages.isEmpty() && !settingsList.canScrollBackward ->
+                        if (settingsList.canScrollForward) 0 to 0 else narrowPosition
+                    !split && pages.isEmpty() && !settingsList.canScrollForward -> (prefix - 1) to 0
+                    else -> null
                 }
             }
-            item{Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically){
-                Text(tr("选择服务（可多选）"),Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
-                val all=services.map{it.getString("key")}.toSet()
-                TextButton(onClick={select(if(selected.containsAll(all))emptySet() else all)}){Text(tr(if(selected.containsAll(all))"取消全选" else "全选"))}
-            }}
-            for((group,name) in listOf("general" to "通用","gallery" to "本子","anime" to "里番","jav" to "JAV")){
-                val members=services.filter{(it.opt("reverseCategory") as? String ?: "general")==group}
-                if(members.isEmpty())continue
-                val keys=members.map{it.getString("key")}.toSet()
-                item{Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically){
-                    Text(tr(name),Modifier.weight(1f),style=MaterialTheme.typography.titleSmall)
-                    TextButton(onClick={select(if(selected.containsAll(keys))selected-keys else selected+keys)}){Text(tr(if(selected.containsAll(keys))"取消全选" else "全选"))}
-                }}
-                item(key = "engines/$group") {
-                    FlowRow(Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
-                        for (site in members) {
-                            val key = site.getString("key")
-                            val enabled = key in selected
-                            val explain = site.optBoolean("vpnHint") || !(site.opt("description") as? String).isNullOrBlank()
-                            Box(Modifier.heightIn(min = 48.dp).combinedClickable(
-                                role = Role.Checkbox,
-                                onLongClick = if (explain) ({ info = site }) else null,
-                                onClick = { select(if (enabled) selected - key else selected + key) }
-                            ).semantics { this.selected = enabled }, contentAlignment = Alignment.Center) {
-                                Surface(shape = RoundedCornerShape(10.dp),
-                                    color = if (enabled) colors.secondaryContainer else colors.surfaceContainer,
-                                    contentColor = if (enabled) colors.onSecondaryContainer else colors.onSurface) {
-                                    Row(Modifier.heightIn(min = 34.dp).padding(horizontal = 12.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically) {
-                                        if (enabled) Icon(painterResource(R.drawable.check_action), null, Modifier.padding(end = 4.dp).size(16.dp))
-                                        Text(site.optString("name", key), Modifier.padding(horizontal = if (enabled) 0.dp else 10.dp),
-                                            style = MaterialTheme.typography.labelLarge)
-                                    }
-                                }
-                            }
-                        }
-                    }
+            SideEffect {
+                if (wasSplit != split) {
+                    narrowPosition = leavingNarrow ?: (0 to 0)
+                    wasSplit = split
                 }
             }
-            item{
-                Text(tr("点击搜索后，图片会上传至所选服务；请勿上传私人或敏感图片"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(ParkGap.s)){
-                    if (busy) OutlinedButton(modifier = Modifier.weight(1f), onClick = ::cancel) { Text(tr("取消")) }
-                    else Button(modifier = Modifier.weight(1f), enabled=picture!=null && selected.isNotEmpty() && !preparing,
-                        onClick={
-                            val image = picture ?: return@Button
-                            val keys = selected.toList()
-                            clear()
-                            historyError = false
-                            if (!prefs.incognito) scope.launch {
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        val time = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", java.util.Locale.ROOT).format(java.util.Date())
-                                        store.rememberReverseImage(image.png, keys, time)
-                                    }
-                                } catch (e: CancellationException) { throw e }
-                                catch (_: Exception) { historyError = true }
-                            }
-                            keys.forEach { fetch(it) }
-                        }){Text(tr("开始反搜"))}
+            LaunchedEffect(split) {
+                restore?.let { (index, offset) ->
+                    if (split) {
+                        resultList.scrollToItem(index, offset)
+                        settingsList.scrollToItem(prefix - 1)
+                    } else settingsList.scrollToItem(index, offset)
                 }
             }
-            val withResults=services.filter { pages[it.getString("key")]?.rows?.isNotEmpty()==true }
-            val active=visibleEngine?.takeIf { key->withResults.any { it.getString("key")==key } } ?: withResults.firstOrNull()?.getString("key")
-            val errors=services.filter { pages[it.getString("key")]?.problem!=null }
-            if(errors.isNotEmpty()) item {
-                TextButton(onClick={showErrors=true}) { Text(prefs.tr("{count} 个站点搜索失败",mapOf("count" to errors.size.toString()))) }
-                if(showErrors) AlertDialog(onDismissRequest={showErrors=false},title={Text(tr("加载失败"))},text={LazyColumn {
-                    items(errors) { site ->
-                        val key=site.getString("key")
-                        Text(site.optString("name",key))
-                        pages[key]?.let { page -> page.problem?.let { message ->
-                            Failure(message,tr){showErrors=false;fetch(key,page.more)}
-                        } }
-                    }
-                }},confirmButton={TextButton(onClick={showErrors=false}) {Text(tr("返回"))}})
-            }
-            if(withResults.isNotEmpty()) item {
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    for(site in withResults) {
-                        val key=site.getString("key")
-                        ParkTab(site.optString("name",key), key == active) { visibleEngine = key }
-                    }
+            Row(Modifier.fillMaxSize()) {
+                if (paired) {
+                    LazyColumn(Modifier.weight(.42f).fillMaxHeight(), state = imageList,
+                        contentPadding = padding, verticalArrangement = gap, content = imageContent)
+                    VerticalDivider(color = colors.outlineVariant)
                 }
-            }
-            for(site in services){
-                val key=site.getString("key");val page=pages[key] ?: continue
-                if(key!=active && (page.rows.isNotEmpty() || page.problem!=null)) continue
-                item{Text(site.optString("name",key),style=MaterialTheme.typography.titleMedium)}
-                if(page.initialResults)item{Text(tr("筛选结果加载超时，当前显示原始匹配结果"))}
-                items(page.rows){row->
-                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        RemoteText(row.getString("title"), prefs.autoTranslate, prefs, MaterialTheme.typography.titleMedium,
-                            selectable = true)
-                        if(!row.isNull("similarity"))Text(tr("相似度 {score}%").replace("{score}",row.get("similarity").toString()))
-                        if(row.optBoolean("uncertain"))Text(tr("服务标记为低可信候选，请核对"))
-                        if(row.optString("description").isNotBlank()) RemoteText(row.getString("description"),
-                            prefs.autoTranslate, prefs, MaterialTheme.typography.bodyMedium, selectable = true)
-                        val pictures = row.optJSONArray("images").objects()
-                        if (pictures.isNotEmpty()) {
-                            val cols = minOf(3, pictures.size)
-                            for (line in pictures.chunked(cols)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (picture in line) {
-                                    val url = picture.getString("url")
-                                    val label = picture.optString("label").ifBlank { row.getString("title") }
-                                    ReverseMatchImage(store, prefs, key, url, label, Modifier.weight(1f).height(96.dp))
-                                }
-                                repeat(cols - line.size) { Spacer(Modifier.weight(1f)) }
-                            }
-                        }
-                        row.optJSONObject("details")?.takeIf { it.length()>0 }?.let { details ->
-                            key(row) { ReverseDetail(tr("原站信息"),details,tr) }
-                        }
-                        Row{
-                            if(row.optString("keyword").isNotBlank())TextButton(onClick={keyword=row.getString("keyword")}){Text(tr("搜索资源"))}
-                            reverseWebUri(row.optString("url"))?.let { uri ->
-                                TextButton(onClick={openReverseWebLink(context,uri,tr("无法打开原站"))}) {
-                                    Text(tr(if(row.optBoolean("indirect"))"打开链接" else "打开原站"))
-                                }
-                            }
+                Column(Modifier.weight(if (paired) .58f else .42f).fillMaxHeight()) {
+                    LazyColumn(
+                        Modifier.weight(1f).fillMaxWidth(), state = settingsList,
+                        contentPadding = PaddingValues(horizontal = inset, vertical = ParkGap.s),
+                        verticalArrangement = gap,
+                    ) {
+                        if (!paired) imageContent()
+                        serviceContent()
+                        if (!split) {
+                            item(key = "submit") { submit() }
+                            resultsContent()
                         }
                     }
+                    if (split) Box(Modifier.padding(horizontal = inset, vertical = ParkGap.s)) { submit() }
                 }
-                item{when{
-                    page.busy->LinearProgressIndicator(Modifier.fillMaxWidth())
-                    page.problem!=null->Failure(page.problem,tr){fetch(key,page.more)}
-                    page.more->TextButton(onClick={fetch(key,true)}){
-                        Text(tr(if(handles[key]?.hasContinuation()==true)"加载更多" else "查看全部结果"))
-                    }
-                    page.cancelled->Text(tr("已取消"))
-                    page.rows.isEmpty()->Text(tr("服务未返回候选结果"))
-                }}
+                if (split && !paired) {
+                    VerticalDivider(color = colors.outlineVariant)
+                    LazyColumn(Modifier.weight(.58f).fillMaxHeight(), state = resultList,
+                        contentPadding = padding, verticalArrangement = gap, content = resultsContent)
+                }
             }
         }
     }

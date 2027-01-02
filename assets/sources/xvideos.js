@@ -9,9 +9,10 @@ Park.register({
     "ru": {"标清": "Стандартное качество", "综合成人视频，支持排行、搜索和高清播放": "Видео для взрослых с рейтингами, поиском и высоким качеством", "高清": "Высокое качество"},
     "ar": {"标清": "جودة قياسية", "综合成人视频，支持排行、搜索和高清播放": "فيديوهات للبالغين مع تصنيفات وبحث وتشغيل بجودة عالية", "高清": "جودة عالية"},
   },
-  key: 'xvideos', name: 'XVideos', version: '0.0.15', minAppVersion: '0.13.6', type: 'video', category: 'adult', color: '#E31B23',
+  key: 'xvideos', name: 'XVideos', version: '0.0.16', minAppVersion: '0.13.6', type: 'video', category: 'adult', color: '#E31B23',
   description: '综合成人视频，支持排行、搜索和高清播放', homepage: 'https://www.xvideos.com', domains: ['xvideos.com'], language: 'en',
-  network: {mode: 'native', vpnHint: true}, imageHeaders: {Referer: 'https://www.xvideos.com/'},
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://www.xvideos.com'}], mode: 'native', vpnHint: true}, imageHeaders: {Referer: 'https://www.xvideos.com/'},
   media: {mode: 'native', scope: 'session', origin: 'https://www.xvideos.com'},
   linkPatterns: ['xvideos\\.com/(video\\.[a-z0-9]+/[^?#\\s]+)(?:[?#]|$)'],
   defaultFeed: 'ranking', feeds: [{key: 'ranking', label: '排行榜'}, {key: 'latest', label: '最新'}, {key: 'categories', label: '标签', directory: {option: 'tag', mode: 'page'}, options: [

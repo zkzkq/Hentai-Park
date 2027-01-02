@@ -1,8 +1,9 @@
 Park.register({
-  key: 'google_lens', name: '谷歌智能镜头', version: '0.0.15', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'google_lens', name: '谷歌智能镜头', version: '0.0.16', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'general', homepage: 'https://lens.google.com/',
   description: '综合图片反搜，使用整张图片查找出处',
-  domains: ['google.com'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['google.com'], network: {endpoints: [{key: 'primary', origin: 'https://lens.google.com'}], vpnHint: true },
   i18n: {
     'zh-Hant': {"谷歌智能镜头":"Google 智慧鏡頭", '综合图片反搜，使用整张图片查找出处': '綜合圖片反搜，使用整張圖片尋找出處' },
     en: {"谷歌智能镜头":"Google Lens", '综合图片反搜，使用整张图片查找出处': 'Find sources using the entire image' },

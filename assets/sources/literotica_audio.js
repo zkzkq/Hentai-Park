@@ -44,11 +44,12 @@
       ru: {...words.ru, '英语原创音声与有声故事，支持排行和搜索': 'Оригинальные английские аудио и рассказы с рейтингами и поиском', '评分最高': 'По рейтингу', '播放最多': 'По прослушиваниям'},
       ar: {...words.ar, '英语原创音声与有声故事，支持排行和搜索': 'صوتيات وقصص إنجليزية أصلية مع ترتيب وبحث', '评分最高': 'الأعلى تقييمًا', '播放最多': 'الأكثر تشغيلًا'},
     },
-    key: 'literotica_audio', name: 'Literotica Audio', version: '0.0.4', minAppVersion: '0.13.6',
+    key: 'literotica_audio', name: 'Literotica Audio', version: '0.0.5', minAppVersion: '0.13.6',
     type: 'voice', category: 'asmr', color: '#AE3942',
     description: '英语原创音声与有声故事，支持排行和搜索',
     homepage: HOME + '/c/audio-sex-stories', domains: ['literotica.com'],
-    network: {mode: 'auto', vpnHint: true},
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://www.literotica.com'}], mode: 'auto', vpnHint: true},
     media: {mode: 'native', scope: 'session', origin: HOME},
     browseLayout: 'list', defaultFeed: 'rank', feeds: [
       {key: 'rank', label: '排行', options: [

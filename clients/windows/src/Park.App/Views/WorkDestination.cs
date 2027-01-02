@@ -11,11 +11,11 @@ namespace Park.App.Views;
 
 internal static class WorkDestination
 {
-    internal static FrameworkElement Create(WorkItem item, MainWindow window, WorkNavigationCallbacks callbacks)
+    internal static FrameworkElement Create(WorkItem item, MainWindow window, WorkNavigationCallbacks callbacks, ShortVideoQueue? queue = null)
     {
         if (item.Source == "tavern-session") return TavernCatalogView.Create(window, item.Id);
         if (item.Source != "local" && AppHost.Instance.Sources.GetSource(item.Source)?.Enabled == true)
-            return WorkDetailAndReadersViews.CreateWorkDetailView(item, window, callbacks);
+            return WorkDetailAndReadersViews.CreateWorkDetailView(item, window, callbacks, null, queue);
         return Offline(item, window);
     }
 
@@ -24,7 +24,7 @@ internal static class WorkDestination
             post, video.Id, video.Title, position, window));
 
     internal static void OpenConsumptionView(WorkDetail detail, string chapterId, string chapterTitle,
-        int startPage, int startPositionSec, MainWindow window)
+        int startPage, int startPositionSec, MainWindow window, ShortVideoQueue? workQueue = null)
     {
         var chapter = new ChapterInfo(chapterId, chapterTitle);
         switch (detail.Item.MediaKind)
@@ -33,7 +33,7 @@ internal static class WorkDestination
                 NovelReaderView.Open(window, detail, chapter);
                 break;
             case "video" or "voice":
-                MediaPlayerView.Open(window, detail, chapter, startPositionSec);
+                MediaPlayerView.Open(window, detail, chapter, startPositionSec, workQueue: workQueue);
                 break;
             case "comic":
                 ComicReaderView.Open(window, detail.Item, chapter, startPage, detail.EffectiveChapters);

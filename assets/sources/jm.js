@@ -27,13 +27,22 @@ Park.register({
   },
   key: 'jm',
   name: '禁漫天堂',
-  version: '0.0.24', minAppVersion: '0.9.2',
+  version: '0.0.25', minAppVersion: '0.9.2',
   type: 'comic',
   category: 'doujin',
   color: '#F7841E',
   icon: 'https://18comic.vip/favicon.ico',
   description: '中文本子与韩漫资源丰富，支持连载分话、自动切换线路与图片还原',
-  homepage: 'https://18comic.vip',
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [
+    {key: 'api0', origin: 'https://www.cdnhjk.net'},
+    {key: 'api1', origin: 'https://www.cdngwc.cc'},
+    {key: 'api2', origin: 'https://www.cdngwc.net'},
+    {key: 'api3', origin: 'https://www.cdngwc.club'},
+    {key: 'api4', origin: 'https://www.cdnutc.me'},
+    {key: 'api5', origin: 'https://www.cdnutc.cc'},
+    {key: 'api6', origin: 'https://www.cdnutc.club'},
+  ], purpose: 'api', legacyIndex: 'apiDomain', fallback: 'readonly'}, homepage: 'https://18comic.vip',
   domains: [
     '18comic.vip', 'www.cdnhjk.net', 'www.cdngwc.cc', 'www.cdngwc.net',
     'www.cdngwc.club', 'www.cdnutc.me', 'www.cdnutc.cc', 'www.cdnutc.club',
@@ -546,6 +555,7 @@ Park.register({
 
   // 连接、网关或单条线路响应异常可在自动模式切换，登录、验证与限流按原始错误返回。
   canSwitchRoute(error) {
+    if (['TLS_CERTIFICATE', 'CANCELLED'].includes(error?.diagnostics?.reason)) return false;
     return ['NETWORK', 'TIMEOUT', 'PARSE'].includes(error?.code)
       || (error?.code === 'HTTP' && error.status >= 500);
   },
@@ -565,6 +575,15 @@ Park.register({
 
   /** Calls an API path on the first working domain and returns the decrypted `data`. */
   async api(path, params, form) {
+    if (this.network.pinned || ((this.network.ordered || this.network.allowFallback === false) && !form)) {
+      const endpoints = this.network.pinned || this.network.allowFallback === false ? [this.network] : this.network.endpoints;
+      for (const endpoint of endpoints) {
+        try { return await this.requestApi(endpoint.origin.slice(8), path, params, form); }
+        catch (err) {
+          if (endpoint === endpoints[endpoints.length-1] || !this.canSwitchRoute(err)) throw err;
+        }
+      }
+    }
     const automatic = !this.config.apiDomain || this.config.apiDomain === 'auto';
     // 懒加载：先用缓存的上次线路（init 已恢复 preferred）或默认顺序，失败再切换。
     let lastError = null;

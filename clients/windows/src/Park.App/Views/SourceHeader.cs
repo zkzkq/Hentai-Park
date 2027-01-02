@@ -51,13 +51,15 @@ internal sealed class SourceHeader
         _title = title;
         _name = new TextBlock
         {
-            Text = title, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 17,
+            Text = title, FontFamily = ParkTheme.SansFont, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 17,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
         };
         ToolTipService.SetToolTip(_name, title);
         _strip.Children.Add(_name);
         _canSearch = input.Visibility == Visibility.Visible;
         _search = ParkKit.CompactIconButton("\uE721", L.Tr("在此站点搜索"), FocusSearch);
+        ToolTipService.SetToolTip(_search, L.Tr("在此站点搜索") + " (Ctrl+F)");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAcceleratorKey(_search, "Ctrl+F");
         _expand = ParkKit.CompactIconButton("\uE712", L.Tr("更多"), () =>
         {
             _expanded = !_expanded;
@@ -65,7 +67,7 @@ internal sealed class SourceHeader
         });
         var buttons = new StackPanel
         {
-            Orientation = Orientation.Horizontal, Spacing = 4,
+            Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center,
             Children = { _search, Layout, Filter, _expand },
         };
         Grid.SetColumn(buttons, 1);
@@ -98,6 +100,8 @@ internal sealed class SourceHeader
 
     internal Action? DirectorySearch { get; set; }
 
+    internal bool SearchAvailable => DirectorySearch != null || _canSearch;
+
     internal void FocusSearch()
     {
         if (DirectorySearch is { } open)
@@ -107,12 +111,10 @@ internal sealed class SourceHeader
         }
         _expanded = true;
         Arrange();
-        _input.DispatcherQueue.TryEnqueue(() =>
-        {
-            if (!_input.IsLoaded) return;
-            _viewport.ChangeView(null, 0, null, true);
-            _input.Focus(FocusState.Programmatic);
-        });
+        // Realize the editor before focusing it. Queued focus can override a later Ctrl+K.
+        _viewport.UpdateLayout();
+        _viewport.ChangeView(null, 0, null, true);
+        _input.Focus(FocusState.Keyboard);
     }
 
     internal void Collapse()
@@ -126,7 +128,7 @@ internal sealed class SourceHeader
     {
         var height = Math.Max(0, _page.ActualHeight - _page.Padding.Top - _page.Padding.Bottom - _page.RowSpacing);
         var scale = CoverLayoutHelper.TextScaleFactor();
-        var compact = height < 340 * scale || (_page.ActualWidth < 710 * scale && height < 480 * scale);
+        var compact = height < 280 * scale || (_page.ActualWidth < 520 * scale && height < 400 * scale);
         _tools.Spacing = compact ? 6 : _page.RowSpacing;
         _feeds.Padding = new Thickness(0, 0, 0, compact ? 2 : 10);
         _strip.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;

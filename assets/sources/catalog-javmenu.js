@@ -1,8 +1,9 @@
 Park.register({
-  key: 'catalog-javmenu', name: 'JavMenu', version: '0.0.7', minAppVersion: '0.10.8',
+  key: 'catalog-javmenu', name: 'JavMenu', version: '0.0.8', minAppVersion: '0.10.8',
   type: 'video', category: 'jav', metadataOnly: true,
   description: '排行榜与作品资料', homepage: 'https://javmenu.com/',
-  domains: ['javmenu.com'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['javmenu.com'], network: {endpoints: [{key: 'primary', origin: 'https://javmenu.com'}], vpnHint: true },
   defaultFeed: 'censored',
   feeds: [['censored', '有码'], ['uncensored', '无码'], ['western', '欧美'], ['fc2', 'FC2']].map(([key, label]) => ({key, label,
     options: [

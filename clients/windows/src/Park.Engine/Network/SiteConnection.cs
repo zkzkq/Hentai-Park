@@ -27,8 +27,13 @@ internal static class SiteConnection
         IPAddress[] addresses;
         try
         {
-            addresses = await PublicAddressValidator.ResolveValidatedAddressesAsync(
-                host, https && proxy == null, ct).ConfigureAwait(false);
+            var answers = await PublicAddressValidator.ResolveSystemAddressesAsync(host, ct).ConfigureAwait(false);
+            // Check the entire answer before filtering out private or reserved records.
+            if (https && proxy != null && HttpProxy.Override == null &&
+                PublicAddressValidator.OnlyFakeIps(answers) && ValidDnsName(host.TrimEnd('.')))
+                return await HttpProxy.TunnelAsync(proxy, context.DnsEndPoint, ct).ConfigureAwait(false);
+
+            addresses = PublicAddressValidator.FilterAddresses(host, answers, https && proxy == null);
         }
         catch (SourceError ex) when (fallback && https && port == 443 &&
             ex.Diagnostics.GetValueOrDefault("reason") == "DNS" && PublicAddressValidator.IsRemoteDomain(host))
@@ -56,7 +61,7 @@ internal static class SiteConnection
             }
         }
 
-        // CONNECT carries only the validated IP. The outer handler negotiates
+        // CONNECT carries only the validated IP here. The outer handler negotiates
         // origin TLS using the original URI, independently of the proxy TLS.
         for (var i = 0; i < addresses.Length; i++)
         {
@@ -69,11 +74,13 @@ internal static class SiteConnection
         throw new IOException();
     }
 
+    private static bool ValidDnsName(string name) =>
+        name.Length <= 253 && name.Split('.').All(label => label.Length is > 0 and <= 63 &&
+            label[0] != '-' && label[^1] != '-' && label.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'));
+
     private static async Task<IPAddress[]> ResolveFallbackAsync(string name, CancellationToken ct)
     {
-        if (name.Length > 253 || name.Split('.').Any(label => label.Length is 0 or > 63 ||
-            label[0] == '-' || label[^1] == '-' || label.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')))
-            return [];
+        if (!ValidDnsName(name)) return [];
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(5));
         using var client = new HttpClient(new SocketsHttpHandler

@@ -12,12 +12,15 @@ namespace Park.App.Controls;
 
 internal sealed class NovelTextView : UserControl
 {
+    private const double MaxColumnWidth = 720;
+
     private sealed record Paragraph(TextBlock Block, Run Run, int Start, int Length, int Column);
     private sealed record SpreadSlice(int LeftStart, int LeftEnd, int RightStart, int RightEnd);
 
     private readonly TextChapterData _chapter;
     private readonly bool _paged;
     private bool _facingPages;
+    private double _spineGap;
     private readonly Brush _ink;
     private readonly string[]? _translations;
     private readonly List<Paragraph> paragraphs = [];
@@ -56,6 +59,7 @@ internal sealed class NovelTextView : UserControl
         viewer.Content = _singleLayout;
         Content = viewer;
         Loaded += (_, _) => Restore();
+        Unloaded += (_, _) => viewer.LayoutUpdated -= RestoreAfterLayout;
         SizeChanged += (_, _) => { if (IsLoaded) Restore(); };
         viewer.ViewChanged += (_, args) => { if (!args.IsIntermediate) SavePosition(); };
     }
@@ -88,15 +92,17 @@ internal sealed class NovelTextView : UserControl
         return block;
     }
 
+    private static StackPanel CreateColumn(double spacing) => new()
+    {
+        Spacing = spacing,
+        MaxWidth = MaxColumnWidth,
+        HorizontalAlignment = HorizontalAlignment.Center,
+    };
+
     private void BuildSingleColumn()
     {
         var settings = AppSettings.Instance;
-        _singleLayout = new StackPanel
-        {
-            Spacing = settings.NovelParagraphGap,
-            MaxWidth = 720,
-            HorizontalAlignment = HorizontalAlignment.Center,
-        };
+        _singleLayout = CreateColumn(settings.NovelParagraphGap);
         int start = 0;
         for (var i = 0; i < _chapter.Paragraphs.Count; i++)
         {
@@ -142,11 +148,12 @@ internal sealed class NovelTextView : UserControl
         _lastSpreadHeight = height;
 
         var settings = AppSettings.Instance;
-        const double spineGap = 44;
+        // 外侧页边距由阅读器容器预留，中缝两侧各留相同的页边距。
+        _spineGap = 2 * settings.NovelMargin;
         // Preserve paged navigation and the source offset when resizing a book.
         var minPageWidth = Math.Max(300, settings.NovelFontSize * 16);
-        _facingPages = width >= 2 * minPageWidth + spineGap;
-        var colWidth = _facingPages ? (width - spineGap) / 2.0 : width;
+        _facingPages = width >= 2 * minPageWidth + _spineGap;
+        var colWidth = Math.Min(MaxColumnWidth, _facingPages ? (width - _spineGap) / 2 : width);
         var usableHeight = Math.Max(140, height - 34);
         var gap = settings.NovelParagraphGap;
 
@@ -227,12 +234,12 @@ internal sealed class NovelTextView : UserControl
         cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         if (_facingPages)
         {
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(_spineGap) });
             cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         }
 
-        var leftStack = new StackPanel { Spacing = settings.NovelParagraphGap };
-        var rightStack = new StackPanel { Spacing = settings.NovelParagraphGap };
+        var leftStack = CreateColumn(settings.NovelParagraphGap);
+        var rightStack = CreateColumn(settings.NovelParagraphGap);
 
         void Populate(StackPanel host, int from, int to, int colIdx)
         {
@@ -414,10 +421,21 @@ internal sealed class NovelTextView : UserControl
     private double Top(Paragraph paragraph) =>
         paragraph.Block.TransformToVisual(viewer).TransformPoint(new Point()).Y + viewer.VerticalOffset;
 
+    private void RestoreAfterLayout(object? sender, object args)
+    {
+        if (IsLoaded && viewer.ViewportHeight > 0 && viewer.ViewportWidth > 0) Restore();
+    }
+
     private void Restore()
     {
-        if (paragraphs.Count == 0 || viewer.ViewportHeight <= 0) return;
+        if (paragraphs.Count == 0) return;
         restoring = true;
+        viewer.LayoutUpdated -= RestoreAfterLayout;
+        if (viewer.ViewportHeight <= 0 || viewer.ViewportWidth <= 0)
+        {
+            viewer.LayoutUpdated += RestoreAfterLayout;
+            return;
+        }
         UpdateLayout();
         var paragraph = paragraphs.LastOrDefault(p => p.Start <= offset) ?? paragraphs[0];
         column = paragraph.Column;

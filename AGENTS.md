@@ -1,19 +1,49 @@
 # 仓库工作指引
 
+## 准备贡献
+
+- 先对照最新目标分支复现问题，查找已有入口、设置、共享实现和相关 PR。说明谁在什么条件下遇到了什么限制，以及改动后如何验收。已有部分修复时，只补剩余差异。
+- 一个 PR 围绕一个可单独验收的目标。跨端实现同一契约可以一起提交。能独立交付的功能、重构和格式整理分开处理。新增一级入口、增加长期设置或改变默认行为时，说明现有路径为何不够用，建议先与维护者讨论。
+- 使用 AI 辅助时，提交者应能解释实际差异、风险和验证结果。保留其他贡献者的真实署名。
+
+## PR 合并条件
+
+`Human attribution policy` 要求以下两项都通过。插件范围看最终差异，署名检查 PR 引入的每一笔提交。
+
+- **插件范围。** 涉及站点插件时，只能更新已有插件。可以修改脚本内容、版本、描述和清单顺序。不得增删、移动、重命名脚本或更换文件类型。`assets/sources/index.json` 中的 `key` 必须唯一，每项 `file` 必须保持为原来的 `<key>.js`。新增站点可向[第三方插件仓库](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)投稿或自行维护。通用框架改进可以独立提交。
+- **提交署名。** 用个人 GitHub 账号发起 PR。每笔人工提交的作者、提交者和 `Co-authored-by` 中的共同作者都要有姓名和邮箱，且 GitHub 能将其关联到本人账号。使用本人已验证的邮箱或 GitHub 为该账号提供的 noreply 地址。禁止将 AI、代理或机器人列为作者、提交者或共同作者。提交前检查全部新增提交，只修改 PR 描述或最后一笔提交无法修复早期署名错误。
+
 ## 按任务查阅
 
-- 工程结构、数据迁移、备份契约、检查命令及发布格式见[开发说明](docs/DEVELOPMENT.md)。Web 和 Windows 分别有[Web 工程说明](docs/web/DEVELOPMENT.md)与[Windows 工程说明](docs/windows/DEVELOPMENT.md)。
-- 修改界面时，先读[公共设计准则](docs/DESIGN.md)及对应平台的 [Android](docs/design/ANDROID.md)、[iOS](docs/design/IOS.md)、[Web](docs/design/WEB.md) 或 [Windows](docs/design/WINDOWS.md) 准则。
-- 插件字段、方法和权限见[插件协议](docs/SOURCE_API.md)。新增或大改插件使用[新增站点技能](.agents/skills/add-source/SKILL.md)，实测使用[验证技能](.agents/skills/verify-source/SKILL.md)，发布前使用[发布检查技能](.agents/skills/release-check/SKILL.md)。
+- 工程结构、数据迁移、备份契约、检查命令及发布格式见[开发说明](docs/DEVELOPMENT.md)。另见 [Web](docs/web/DEVELOPMENT.md)、[Windows](docs/windows/DEVELOPMENT.md) 和 [Linux](docs/linux/DEVELOPMENT.md) 工程说明。
+- 修改界面时，先读[公共设计准则](docs/DESIGN.md)及对应平台的 [Android](docs/design/ANDROID.md)、[Apple](docs/design/IOS.md)、[Web](docs/design/WEB.md)、[Windows](docs/design/WINDOWS.md) 或 [Linux](docs/design/LINUX.md) 准则。
+- 插件字段、方法和权限见[插件协议](docs/SOURCE_API.md)。大改现有插件或在主仓 PR 以外开发新插件时，使用[新增站点技能](.agents/skills/add-source/SKILL.md)。实测使用[验证技能](.agents/skills/verify-source/SKILL.md)，发布前使用[发布检查技能](.agents/skills/release-check/SKILL.md)。
 
 ## 修改边界
 
-- 修改前检查工作区，保留已有改动。迁移应保全账号、站点会话、书库、进度、配置和下载；备份范围以开发说明为准。
+- 修改前检查工作区，保留已有改动。迁移应保全账号、站点会话、书库、进度、配置和下载。恢复失败时回滚，旧进度不得覆盖较新记录。备份排除离线正文和媒体缓存。站点登录与确认状态仅在用户主动勾选时导出，含凭据时强制加密，自动备份不含这些凭据。
+- 沿用现有组件、状态归属和错误处理。按实际能力显示操作，执行时复核权限。保留用户已选偏好，退出无痕后不补写期间的历史与进度。列表和详情都要应用屏蔽规则。单次请求失败不应触发永久停用或删除。
 - 站点业务规则放在 `assets/sources/`，通用网络、缓存、图片处理与隔离能力放在框架。保留 TLS 校验、源隔离、跨域重定向限制及 Cookie 分区。
-- 自动诊断只记录各端诊断实现（[Android](clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/RuntimeJournal.kt)、[Windows](clients/windows/src/Park.Core/Diagnostics/AppLog.cs)、[Web](clients/web/apps/api/src/diagnostics-log.ts)）允许的字段和文案。仅使用演示数据编写示例。测试、复现脚本、抓包和验证产物使用被 Git 忽略的根目录 `test/`。凭据、会话、备份和原始日志不得进入仓库或发布附件。
-- 修改插件时同步脚本和清单版本，核对共享模板影响的所有插件。界面文案使用目标端的本地化接口并同步八语言键和占位符。站点内容与用户输入保留原文。
+- 兼容性修复只覆盖已确认的异常条件。说明哪些输入允许回退、哪些必须拒绝。遇到证书错误或用户取消时停止重试，禁止自动重放不可重放的写请求。
+- 自动诊断在采集时按各端白名单过滤，只记录允许的结构化字段和固定文案模板。禁止记录占位符实值、异常正文、账号、凭据、作品信息、本地路径、签名 URL 和原始堆栈。各端允许的字段见 [Android](clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/RuntimeJournal.kt)、[Windows](clients/windows/src/Park.Core/Diagnostics/AppLog.cs)、[Web](clients/web/apps/api/src/diagnostics-log.ts) 的诊断实现。
+- 示例只用演示数据。测试、复现脚本、抓包和验证产物放在 Git 忽略的根目录 `test/`。凭据、会话、备份和原始日志不得进入仓库或发布附件。
+- 插件脚本内容变动时，同时提升脚本和清单中的版本号，保证两处一致。修改共享模板后核对所有受影响的插件。界面文案使用目标端的本地化接口并同步八语言键和占位符。站点内容与用户输入保留原文。
 
 ## 文档与验证
 
 - README 服务于下载、上手和了解风险；平台限制、部署和站点能力写入对应专题。契约和构建流程写入工程文档，agent 的操作顺序写入技能。已有译本同步受影响的事实和链接。
 - 根据改动选择验证。报告复现条件、改动后的结果和未验证范围。文档变更检查相对链接、锚点、表格、代码块及 `git diff --check`。提交、打标签、推送和发布遵守当前任务的授权范围。
+
+## 提交 PR 前
+
+核对最终差异，移除本次引入的无关改动、无调用的配置和调试输出。设计或契约变化需同步公共与平台说明。按改动范围验证原问题、正常路径和最可能回归的边界。
+
+| 改动范围 | 验证内容 |
+| --- | --- |
+| 界面与交互 | 在受影响的窗口尺寸和布局断点检查点击、取消、返回、重新进入及离页后的异步回调。记录设备、窗口尺寸、字号和主题 |
+| 数据与共享字段 | 检查旧数据、缺省值、非法值、重启和失败恢复。核对各消费端的处理结果 |
+| 网络与重试 | 对比触发和不触发新逻辑的环境，确认正常请求仍可用，原本应拒绝的请求仍被拒绝 |
+| 文案与插件清单 | 确认代码引用的文案键存在、八种语言都有有效译文、占位符一致。核对每个插件注册的标识和版本与清单一致。可在仓库根目录运行 `.\tools\check.ps1` 做离线检查 |
+| 站点插件 | 用共享运行时按插件能力实测首页、翻页、搜索、详情、封面解码和正文、章节或媒体。记录结果条数、分页是否重复、解码或播放结果。只探测到媒体响应时写明状态码和类型，实际出画后再报告可播放 |
+
+按 [PR 模板](.github/pull_request_template.md)写明复现条件、前后行为、影响范围和未验证项。核对标题与正文是否符合最终差异。区分静态检查、编译、模拟输入和目标环境实测。检查失败时说明原因，勿为通过检查而放宽规则。

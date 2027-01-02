@@ -4,6 +4,8 @@ pub(super) fn detail(shell: Rc<Shell>, page: &Page, manifest: Rc<Value>, item: R
     let bar = row(8);
     let status = label("");
     status.set_selectable(true);
+    status.set_visible(false);
+    status.connect_label_notify(|lbl| lbl.set_visible(!lbl.text().is_empty()));
     let (s, p, out) = (shell.clone(), page.clone(), status.clone());
     let title = string(&item, "title");
     crate::media::attachments(
@@ -13,7 +15,7 @@ pub(super) fn detail(shell: Rc<Shell>, page: &Page, manifest: Rc<Value>, item: R
         string(&manifest, "key"),
         item.clone(),
     );
-    if manifest["capabilities"]["interaction"] == true {
+    if manifest["capabilities"]["interaction"] == true && item["interactionAvailable"] != false {
         let (s, site, id) = (shell.clone(), string(&manifest, "key"), string(&item, "id"));
         let label = if manifest["capabilities"]["favorites"] == true { "原站收藏" } else { "原站喜好" };
         let heading = format!("{} · {} · {}", shell.tr(label), string(&manifest, "name"), title);
@@ -398,7 +400,7 @@ fn game(shell: Rc<Shell>, source: String, id: String, title: String) {
                             if let Some(text) = &reply {
                                 let ask = gtk::AlertDialog::builder()
                                     .message(s.tr("回复解锁并获取链接"))
-                                    .detail(text)
+                                    .detail(format!("{}\n{}", s.tr("将用你的账号在原站公开发送这条回复。"), text))
                                     .buttons([s.tr("取消"), s.tr("回复解锁并获取链接")])
                                     .default_button(0)
                                     .cancel_button(0)

@@ -18,11 +18,11 @@
 
 ## 下载与平台
 
-HentaiPark 最初只为 Android 手机开发。**目前唯一推荐日常使用的是 Android 手机版。** 只有手机版的界面布局和操作体验经过真机实测与反复微调。Android 平板和其他各端都还处于原型验证阶段。
+**日常使用推荐 Android 版和 Windows 版。** 这两个版本的界面布局和操作体验都经过了充分打磨，其他平台仍在测试和完善中。
 
 - **Android 手机、Android 平板**：均可安装 Android 7.0+ APK，多数设备选 `arm64-v8a`。平板的大屏布局与交互仍在验证中。
-- **iPhone、iPad**：iOS 或 iPadOS 15 及以上可试用，IPA 需签名后安装。
 - **Windows**：按设备选择 x64 或 ARM64 安装程序或便携 ZIP。
+- **iPhone、iPad**：iOS 或 iPadOS 15 及以上可试用，IPA 需签名后安装。
 - **macOS** 12 及以上可下载通用 ZIP，支持 Apple 芯片和 Intel。
 - **Linux** Ubuntu 26.04 x86_64 可下载 DEB 预览包，也可[本地构建和安装](docs/linux/DEVELOPMENT.md)。
 - **Web**：可[自行部署](clients/web/DEPLOYMENT.md)供一人使用，远程访问需要实例凭据，建议使用 HTTPS，可信私网也可用 HTTP 直连。各端之间没有自动同步。
@@ -122,7 +122,7 @@ Web 备份默认包含模型连接设置和参数。导出模型 API 密钥需�
 
 本来只是朋友吐槽找资源太麻烦，想着写个小玩具给他用，没想到会有这么多人感兴趣。
 
-安卓版其实两周左右就写得差不多了，原本打算接着适配其他端，结果 Claude 封号、Gemini 隔三差五弹验证、GPT 随时降智，更新节奏拖慢了不少。目前推荐优先用安卓版。
+安卓版其实两周左右就写得差不多了，原本打算接着适配其他端，结果 Claude 封号、Gemini 隔三差五弹验证、GPT 随时降智，更新节奏拖慢了不少。
 
 大家遇到问题欢迎提 [issue](https://github.com/twobirdsfly/Hentai-Park/issues)，也欢迎提 [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) 帮助优化项目。
 

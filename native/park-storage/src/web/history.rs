@@ -8,10 +8,12 @@ use serde_json::{json, Value};
 pub struct HistoryWrite {
     source: String,
     work_id: String,
+    visit_epoch: Option<String>,
     chapter_id: Option<String>,
     chapter_title: Option<String>,
     page: Option<i64>,
     page_count: Option<i64>,
+    comic_finished: Option<bool>,
     position: Option<f64>,
     duration: Option<f64>,
     text_offset: Option<i64>,
@@ -39,6 +41,20 @@ pub enum Error {
 
 impl HistoryWrite {
     pub fn apply(self, ledger: &Ledger, cancelled: impl Fn() -> bool) -> Result<Value, Error> {
+        let visit = self.visit_epoch.is_some();
+        if visit
+            && (self.chapter_id.is_some()
+                || self.chapter_title.is_some()
+                || self.page.is_some()
+                || self.page_count.is_some()
+                || self.comic_finished.is_some()
+                || self.position.is_some()
+                || self.duration.is_some()
+                || self.text_offset.is_some()
+                || self.version.is_some())
+        {
+            return Err(Error::Invalid);
+        }
         if self
             .page
             .is_some_and(|p| p < 0 || self.page_count.is_some_and(|n| p >= n))
@@ -60,8 +76,10 @@ impl HistoryWrite {
             return Err(progress::Error::Cancelled.into());
         }
         let private: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key='incognito' AND value_json='true')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key='incognito' AND value_json='true')
+                OR (?1 IS NOT NULL AND ?1 <> coalesce((SELECT value_json FROM app_settings
+                    WHERE key='__authorPrivacyGeneration'),'0'))",
+            [&self.visit_epoch],
             |r| r.get(0),
         )?;
         if private {
@@ -75,7 +93,7 @@ impl HistoryWrite {
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        if category == "live" {
+        if category == "live" && !visit {
             return Ok(json!({"saved":false,"reason":"LIVE","requestId":self.request_id}));
         }
         let prior:Option<(String,String)>=tx.query_row("SELECT request_fingerprint,response_json FROM idempotency_records WHERE operation='history.write' AND request_key=?",
@@ -105,15 +123,22 @@ impl HistoryWrite {
                 return Err(Error::Invalid);
             }
             let comic = kind == "comic" || image;
-            let complete = self
-                .page
-                .zip(self.page_count)
-                .is_some_and(|(p, n)| p >= n - 1)
-                || self
-                    .position
-                    .zip(self.duration)
-                    .is_some_and(|(p, d)| d > 0.0 && p >= 0.99 * d)
-                || self.text_offset.zip(length).is_some_and(|(p, n)| p >= n);
+            let last = self.page.zip(self.page_count);
+            if self.comic_finished.is_some()
+                && (!comic
+                    || last.is_none()
+                    || self.comic_finished == Some(true) && last.is_some_and(|(p, n)| p < n - 2))
+            {
+                return Err(Error::Invalid);
+            }
+            let complete = self.comic_finished.unwrap_or_else(|| {
+                last.is_some_and(|(p, n)| p >= n - 1)
+                    || self
+                        .position
+                        .zip(self.duration)
+                        .is_some_and(|(p, d)| d > 0.0 && p >= 0.99 * d)
+                    || self.text_offset.zip(length).is_some_and(|(p, n)| p >= n)
+            });
             let state = if complete || (comic && state == "read") {
                 "read"
             } else if self.page.is_none() && self.position.is_none() && self.text_offset.is_none() {
@@ -141,14 +166,39 @@ impl HistoryWrite {
         } else {
             None
         };
-        tx.execute("INSERT INTO history(source,work_id,chapter_id,chapter_title,page,page_count,position,updated_at,scope_key) VALUES(?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(scope_key) DO UPDATE SET chapter_title=excluded.chapter_title,page=excluded.page,page_count=excluded.page_count,position=excluded.position,updated_at=excluded.updated_at",
-            params![self.source,self.work_id,self.chapter_id,self.chapter_title,self.page,self.page_count,self.position,now,scope])?;
-        let event = json!({
-            "source":self.source, "workId":self.work_id, "chapterId":self.chapter_id,
-            "page":self.page, "pageCount":self.page_count,
-            "position":self.position, "duration":self.duration
-        });
+        let event = if visit {
+            // Reuse the last chapter's history row so reopening details keeps its resume target.
+            let touched = tx.execute(
+                "UPDATE history SET updated_at=max(updated_at,?3) WHERE rowid=(
+                    SELECT rowid FROM history WHERE source=?1 AND work_id=?2
+                    ORDER BY updated_at DESC,rowid DESC LIMIT 1)",
+                params![self.source, self.work_id, now],
+            )?;
+            if touched == 0 {
+                tx.execute(
+                    "INSERT INTO history(source,work_id,updated_at,scope_key) VALUES(?,?,?,?)",
+                    params![self.source, self.work_id, now, scope],
+                )?;
+            }
+            json!({"source":self.source, "workId":self.work_id, "visit":true})
+        } else {
+            if self.chapter_id.is_some() {
+                // The first chapter replaces a visit with no progress, never an imported position.
+                tx.execute(
+                    "DELETE FROM history WHERE scope_key=? AND chapter_id IS NULL
+                     AND chapter_title IS NULL AND page IS NULL AND page_count IS NULL AND position IS NULL",
+                    [json!([self.source, self.work_id, null]).to_string()],
+                )?;
+            }
+            tx.execute("INSERT INTO history(source,work_id,chapter_id,chapter_title,page,page_count,position,updated_at,scope_key) VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope_key) DO UPDATE SET chapter_title=excluded.chapter_title,page=excluded.page,page_count=excluded.page_count,position=excluded.position,updated_at=excluded.updated_at",
+                params![self.source,self.work_id,self.chapter_id,self.chapter_title,self.page,self.page_count,self.position,now,scope])?;
+            json!({
+                "source":self.source, "workId":self.work_id, "chapterId":self.chapter_id,
+                "page":self.page, "pageCount":self.page_count,
+                "position":self.position, "duration":self.duration
+            })
+        };
         tx.execute("WITH next_ver(v) AS (SELECT coalesce(max(event_version),0)+1 FROM domain_events WHERE aggregate_type='chapter' AND aggregate_id=?2)
             INSERT INTO domain_events(event_id,sequence,event_type,aggregate_type,aggregate_id,aggregate_version,event_version,created_at,payload_json)
             SELECT ?1,(SELECT coalesce(max(sequence),0)+1 FROM domain_events),'chapter.progressed','chapter',?2,coalesce(?3,v),v,?4,?5 FROM next_ver",

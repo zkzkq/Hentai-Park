@@ -10,6 +10,7 @@ internal sealed class DesktopAudio : IDisposable
 {
     private static DesktopAudio? _owner;
     private MediaPlayerElement? _element;
+    internal Func<bool>? CanPlay { get; set; }
     internal Action? Replaced { get; set; }
     internal bool Active => _owner == this && !_disposed;
     private readonly MainWindow _window;
@@ -31,7 +32,7 @@ internal sealed class DesktopAudio : IDisposable
 
     public void Play()
     {
-        if (_disposed || _window.IsGated) return;
+        if (_disposed || _window.IsGated || CanPlay?.Invoke() == false) return;
         TakeOwnership();
         Player.Play();
     }
@@ -70,7 +71,7 @@ internal sealed class DesktopAudio : IDisposable
         _dispatcher.TryEnqueue(() =>
         {
             if (_disposed || session.PlaybackState != MediaPlaybackState.Playing) return;
-            if (_window.IsGated) Player.Pause();
+            if (_window.IsGated || CanPlay?.Invoke() == false) Player.Pause();
             else TakeOwnership();
         });
     }
@@ -97,6 +98,7 @@ internal sealed class DesktopAudio : IDisposable
         if (_owner == this) Pause();
         Player.PlaybackSession.PlaybackStateChanged -= OnStateChanged;
         DetachElement();
+        CanPlay = null;
         Replaced = null;
         Player.Source = null;
         Player.Dispose();

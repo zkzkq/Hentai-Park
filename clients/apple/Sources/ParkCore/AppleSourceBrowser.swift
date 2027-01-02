@@ -41,7 +41,7 @@ public enum SiteWindowCookies {
       let domain = cookie.domain.lowercased()
       let domainMatches = domain == host ||
         (domain.hasPrefix(".") && (host == String(domain.dropFirst()) || host.hasSuffix(domain)))
-      guard domainMatches else { continue }
+      guard domainMatches, (cookie.expiresDate ?? .distantFuture) > Date() else { continue }
       let path = url.path.isEmpty ? "/" : url.path
       guard path == cookie.path || path.hasPrefix(cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/") else { continue }
       var fields = ["\(cookie.name)=\(cookie.value)", "Path=" + cookie.path]
@@ -429,6 +429,13 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
   private var clock = BrowserClock()
   private var confirmationDeadline = DispatchTime.now()
   private var confirmationFailure = ""
+  private var confirmationAction: URL?
+  private var submittedForm = false
+  private var pendingFormResponse: URL?
+  private var submittedGeneration: Int?
+  private var submissions = 0
+  private var confirmationNavigations = 0
+  private var receipt = false
   private var generation = 0
   private var activeNavigation: WKNavigation?
   private var documentDeadline = DispatchTime.now()
@@ -462,6 +469,13 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     ready = false
     reusable = false
     recovering = false
+    confirmationAction = nil
+    submittedForm = false
+    pendingFormResponse = nil
+    submittedGeneration = nil
+    submissions = 0
+    confirmationNavigations = 0
+    receipt = false
     challengeRetried = false
     documentURL = nil
     status = 200
@@ -547,7 +561,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     if recovering || challengeRetried {
       SiteBrowserProgress.shared.update(job.id, "正在重新请求内容")
     }
-    view.callAsyncJavaScript(Self.script, arguments: ["payload": job.payload],
+    view.callAsyncJavaScript(Self.script, arguments: ["payload": job.payload, "requireReady": recovering],
                              in: nil, in: .defaultClient) { [weak self] result in
       guard let self, self.current?.id == job.id else { return }
       let raw = (try? result.get() as? String) ?? #"{"error":"NETWORK"}"#
@@ -597,17 +611,21 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     }
     guard (200..<300).contains(status) else { complete(id, raw); return }
     if value["confirmationRequired"] as? Bool == true {
-      guard !recovering, let job = current,
+      guard status == 200, !recovering, let job = current,
             let input = try? JSONSerialization.jsonObject(with: Data(job.payload.utf8)) as? [String: Any],
             input["method"] as? String == "GET", input["body"] == nil || input["body"] is NSNull,
             input["allowConfirmation"] as? Bool != false, input["redirect"] as? String != "error",
-            input["confirmation"] is [String: Any],
+            input["responseType"] as? String != "base64",
+            let rule = input["confirmation"] as? [String: Any],
+            let readySelector = rule["readySelector"] as? String, !readySelector.isEmpty,
             let requested = input["url"] as? String, let target = URL(string: requested),
             target.scheme == "https", target.host?.lowercased() == host, (target.port ?? 443) == 443,
             target.user == nil, target.password == nil else { complete(id, raw); return }
-      let targetDeadline = min(requestDeadline - 2, self.clock.now() + 4)
+      let auto = rule["auto"] as? [String: Any]
+      let budget: Double = auto == nil ? 4 : (auto?["questionnaire"] == nil ? 18 : 24)
+      let targetDeadline = min(requestDeadline - 2, self.clock.now() + budget)
       guard targetDeadline > self.clock.now() + 1 else { complete(id, raw); return }
-      // Only watch the original document. A persistent gate needs the visible site window.
+      // Keep the original read separate from the document used for confirmation.
       recovering = true
       reusable = false
       SiteBrowserProgress.shared.update(id, "正在处理站点确认")
@@ -629,7 +647,11 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
         jar.getAllCookies { done.resume(returning: $0) }
       }
       guard !closed, current?.id == id else { return }
-      let agent = try? await view.evaluateJavaScript("navigator.userAgent", in: nil, in: .defaultClient)
+      let agent: String? = await withCheckedContinuation { done in
+        view.evaluateJavaScript("navigator.userAgent", in: nil, in: .defaultClient) { result in
+          done.resume(returning: (try? result.get()) as? String)
+        }
+      }
       guard !closed, current?.id == id else { return }
       let headers = SiteWindowCookies.headers(cookies, host: host, url: url)
       if value.removeValue(forKey: "_hiddenGate") as? Bool == true || recovering,
@@ -651,7 +673,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
         }
       }
       value["cookies"] = headers
-      value["userAgent"] = agent as? String
+      value["userAgent"] = agent
       reusable = !recovering
       let encoded = try? JSONSerialization.data(withJSONObject: value)
       complete(id, encoded.map { String(decoding: $0, as: UTF8.self) } ?? raw)
@@ -670,13 +692,30 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
   private func inspectConfirmation(_ job: Job, stable: (marker: String, since: DispatchTime)?) {
     guard !closed, queue.first?.id == job.id, recovering else { return }
     guard self.clock.now() < confirmationDeadline, let target = documentURL,
-          let url = view.url, allowed(url), (200..<300).contains(status) else {
+          let url = view.url, allowed(url), status == 200 else {
       close(confirmationFailure)
       return
     }
     let version = generation
-    let script = "return " + documentConfirmationScript() + "(JSON.parse(payload).confirmation, target)"
-    view.callAsyncJavaScript(script, arguments: ["payload": job.payload, "target": target.absoluteString],
+    let script = """
+      const conf = JSON.parse(payload).confirmation;
+      const inspect = \(documentConfirmationScript());
+      const submitted = attempted || (conf.auto?.birthDate && formSent);
+      if (conf.auto?.birthDate && !submitted) {
+        const action = inspect(conf, target, false, 'action');
+        if (action.startsWith('ACTION:') && action.slice(7) !== approved) return action;
+        if (!action.startsWith('ACTION:') && !action.startsWith('READY:')) return action;
+      }
+      const state = inspect(conf, target, submitted);
+      if (state.startsWith('READY:') && !(\(documentReadyScript()))({gate:conf.selector,ready:conf.readySelector})) return 'WAITING';
+      return state;
+      """
+    let arguments: [String: Any] = [
+      "payload": job.payload, "target": target.absoluteString,
+      "attempted": submittedGeneration == version || submissions >= 4,
+      "formSent": submittedForm, "approved": confirmationAction?.absoluteString ?? ""
+    ]
+    view.callAsyncJavaScript(script, arguments: arguments,
                              in: nil, in: .defaultClient) { [weak self] result in
       guard let self, !self.closed, self.recovering, self.queue.first?.id == job.id else { return }
       guard self.clock.now() < self.confirmationDeadline else {
@@ -684,23 +723,56 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
         return
       }
       let state = try? result.get() as? String
-      guard version == self.generation else { return }
+      guard version == self.generation, !self.view.isLoading else { return }
+      if let state, state.hasPrefix("ACTION:") {
+        guard self.confirmationAction == nil, !self.submittedForm, self.view.url == url,
+              let action = URL(string: String(state.dropFirst(7))), self.allowed(action), action.fragment == nil
+        else { self.close(self.confirmationFailure); return }
+        self.confirmationAction = action
+        self.inspectConfirmation(job, stable: nil)
+        return
+      }
+      if state == "SUBMITTED" || state == nil {
+        self.submittedGeneration = version
+        self.submissions += 1
+      }
+      if state == "ERROR" { self.close(self.confirmationFailure); return }
       var next: (marker: String, since: DispatchTime)?
       if let state, state.hasPrefix("READY:"), self.view.url == url {
-        if let stable, stable.marker == state {
+        let marker = url.absoluteString + state
+        if let stable, stable.marker == marker {
           if self.clock.now() >= stable.since + 0.5 {
-            self.ready = true
-            self.runNext()
+            self.confirmationReady(job, target: target, document: url, version: version)
             return
           }
           next = stable
-        } else { next = (state, self.clock.now()) }
+        } else { next = (marker, self.clock.now()) }
       }
       let observation = next
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
         guard let self, self.generation == version else { return }
         self.inspectConfirmation(job, stable: observation)
       }
+    }
+  }
+
+  private func confirmationReady(_ job: Job, target: URL, document: URL, version: Int) {
+    view.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+      guard let self, !self.closed, self.recovering, self.queue.first?.id == job.id,
+            self.generation == version, self.view.url == document, !self.view.isLoading else { return }
+      guard self.clock.now() < self.confirmationDeadline, let host = target.host?.lowercased(),
+            let input = try? JSONSerialization.jsonObject(with: Data(job.payload.utf8)) as? [String: Any],
+            let rule = input["confirmation"] as? [String: Any] else { self.close(self.confirmationFailure); return }
+      let required = rule["requiredCookies"] as? [String] ?? []
+      let headers = SiteWindowCookies.headers(cookies.filter { !$0.value.isEmpty },
+                                              host: host, url: target)
+      if !required.allSatisfy({ name in headers.contains { $0.hasPrefix(name + "=") } }) {
+        self.inspectConfirmation(job, stable: nil)
+        return
+      }
+      self.confirmationAction = nil
+      self.ready = true
+      self.runNext()
     }
   }
 
@@ -731,12 +803,24 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
       }
       return
     }
-    guard !closed, allowed(action.request.url),
-          !recovering || (action.request.url == documentURL && action.request.httpMethod == "GET"
-            && action.request.httpBody == nil && action.request.httpBodyStream == nil) else {
+    guard !closed, allowed(action.request.url) else {
       decisionHandler(.cancel)
-      close(#"{"error":"BLOCKED"}"#)
+      close(recovering ? confirmationFailure : #"{"error":"BLOCKED"}"#)
       return
+    }
+    if recovering {
+      confirmationNavigations += 1
+      let get = action.request.httpMethod == "GET" && action.request.httpBody == nil && action.request.httpBodyStream == nil
+      let form = action.navigationType == .formSubmitted && action.request.httpMethod == "POST" &&
+        confirmationAction != nil && action.request.url == confirmationAction && !submittedForm
+      confirmationAction = nil
+      guard current == nil, confirmationNavigations <= 6, get || form else {
+        decisionHandler(.cancel)
+        close(confirmationFailure)
+        return
+      }
+      if form { submittedForm = true }
+      pendingFormResponse = form ? action.request.url : nil
     }
     decisionHandler(.allow)
   }
@@ -749,6 +833,16 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
       return
     }
     status = (response.response as? HTTPURLResponse)?.statusCode ?? 200
+    if recovering {
+      let mime = response.response.mimeType?.lowercased()
+      receipt = mime == "application/json" && pendingFormResponse != nil && response.response.url == pendingFormResponse
+      pendingFormResponse = nil
+      guard status == 200, receipt || mime == "text/html" else {
+        decisionHandler(.cancel)
+        close(confirmationFailure)
+        return
+      }
+    }
     decisionHandler(.allow)
   }
 
@@ -764,6 +858,11 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     guard !closed, navigation === activeNavigation else { return }
     guard allowed(webView.url) else { close(#"{"error":"BLOCKED"}"#); return }
     if recovering, let job = queue.first {
+      if receipt, let target = documentURL {
+        receipt = false
+        view.load(URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15))
+        return
+      }
       inspectConfirmation(job, stable: nil)
       return
     }
@@ -954,6 +1053,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
 
   private func navigationFailed(_ navigation: WKNavigation?, _ error: Error) {
     guard !closed, navigation === activeNavigation else { return }
+    if recovering { close(confirmationFailure); return }
     let code: String
     switch (error as? URLError)?.code {
     case .cancelled: code = "CANCELLED"
@@ -1049,6 +1149,10 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
         return JSON.stringify({_needsChallenge:true, _embeddedTurnstile:turnstile, status:r.status, url:r.url});
       }
       if (verifyTitle || marked) {
+        return JSON.stringify({status:r.status, url:r.url, headers:{}, bodyBase64:'', confirmationRequired:true});
+      }
+      if (requireReady && (r.status !== 200 || new URL(r.url).origin !== new URL(p.url).origin ||
+          !doc || (readySelector && !doc.querySelector(readySelector)))) {
         return JSON.stringify({status:r.status, url:r.url, headers:{}, bodyBase64:'', confirmationRequired:true});
       }
       let confirmationRequired = false;

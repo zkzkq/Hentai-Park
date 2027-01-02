@@ -9,10 +9,11 @@ Park.register({
     "ru": {"JAV 视频，支持推荐、热门、搜索与 HLS 播放": "Видео JAV с рекомендациями, популярными списками, поиском и воспроизведением HLS", "推荐列表暂不可用": "Рекомендации временно недоступны", "推荐配置暂不可用": "Настройки рекомендаций временно недоступны", "播放线路暂不可用": "Воспроизведение временно недоступно", "请刷新推荐列表后重试": "Обновите рекомендации и повторите попытку", "分类范围": "Диапазон категорий"},
     "ar": {"JAV 视频，支持推荐、热门、搜索与 HLS 播放": "مقاطع JAV مع توصيات وقوائم شائعة وبحث وتشغيل HLS", "推荐列表暂不可用": "التوصيات غير متاحة مؤقتًا", "推荐配置暂不可用": "إعدادات التوصيات غير متاحة مؤقتًا", "播放线路暂不可用": "التشغيل غير متاح مؤقتًا", "请刷新推荐列表后重试": "حدّث التوصيات وحاول مرة أخرى", "分类范围": "نطاق الفئات"},
   },
-  key: 'av123', name: '123AV', version: '0.0.17', minAppVersion: '0.13.6', type: 'video', category: 'jav', color: '#EF4444',
+  key: 'av123', name: '123AV', version: '0.0.18', minAppVersion: '0.13.6', type: 'video', category: 'jav', color: '#EF4444',
   description: 'JAV 视频，支持推荐、热门、搜索与 HLS 播放',
   homepage: 'https://123av.com', domains: ['123av.com', 'sadie-shop.site'], language: 'zh-Hans',
-  network: {mode: 'browser', origin: 'https://123av.com', vpnHint: true},
+  diagnostics: {feed: 'recent', checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://123av.com'}], mode: 'browser', origin: 'https://123av.com', vpnHint: true},
   media: {mode: 'native', scope: 'session', origin: 'https://sadie-shop.site'},
   imageHeaders: {Referer: 'https://123av.com/'},
   linkPatterns: ['123av\\.com/(?:en|cn|tw|ja|ko|th|ms|id|fil|hi|vi|de|fr)/v/([a-z0-9][a-z0-9_-]{1,120})(?:[/?#]|$)'],
@@ -222,7 +223,7 @@ Park.register({
       }
     }
     return {id,title,cover,coverAspect:16/9,url:this.BASE+'/cn/v/'+id,authors,duration,uploaded, ...this.identity(id), variants:this.variants(doc,id),
-      description:Park.html.text(doc.querySelector('.watch__desc-text')),tags:tags.length?[{namespace:'tag',label:'标签',tags}]:[],related:await this.relatedItems(doc,id)};
+      description:Park.html.text(doc.querySelector('.watch__desc-text')),tags:tags.length?[{namespace:'tag',label:'标签',tags}]:[],related:this.network.pinned ? [] : await this.relatedItems(doc,id)};
   },
   async videos(id) {
     const doc=await this.getPage('/cn/v/'+this.validId(id));

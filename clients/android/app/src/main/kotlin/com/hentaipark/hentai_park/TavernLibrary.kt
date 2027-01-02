@@ -90,8 +90,24 @@ internal fun TavernBar(
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         ParkBackButton(prefs, enabled, back)
-        ParkBarTitle(title)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         actions()
+    }
+}
+
+// The visible editor owns the decision to leave. Never persist private continuations.
+private class PaneNavigation {
+    var request: ((() -> Unit) -> Unit)? = null
+}
+private val LocalPaneNavigation = staticCompositionLocalOf<PaneNavigation?> { null }
+
+@Composable
+internal fun TavernPaneExit(handler: (() -> Unit) -> Unit) {
+    val navigation = LocalPaneNavigation.current ?: return
+    val current by rememberUpdatedState(handler)
+    DisposableEffect(navigation) {
+        navigation.request = { proceed -> current(proceed) }
+        onDispose { navigation.request = null }
     }
 }
 
@@ -132,12 +148,32 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
         if(initialSession!=null) { leave(); return }
         currentChat=null;session=null; kind=null; uid=null; revision++
     }
-    fun enter(chat:TavernChat) {currentChat=chat;session=JSONObject(chat.document()).getString("id")}
     val sid=session
     val type=kind
+    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840 && initialSession == null
     if(settings) {TavernSettings(prefs){settings=false};return}
-    fun openSession(id: String) { currentChat = null; session = id }
+    val navigation = remember { PaneNavigation() }
+    var starting by remember { mutableStateOf(false) }
+    fun switchPane(action: () -> Unit) {
+        if (starting) return
+        if (session == null && kind == null) action()
+        else navigation.request?.invoke { closePage(); action() }
+    }
+    fun enter(chat: TavernChat) {
+        kind = null; uid = null
+        currentChat = chat; session = JSONObject(chat.document()).getString("id")
+    }
+    fun openSession(id: String) {
+        kind = null; uid = null
+        currentChat = null; session = id
+    }
+    fun openResource(resourceId: String?, resourceKind: String) {
+        currentChat = null; session = null
+        uid = resourceId; kind = resourceKind
+    }
     fun startConversation(resource: String, offerHistory: Boolean) {
+        if (starting) return
+        starting = true
         scope.launch {
             try {
                 val privateMode = prefs.incognito
@@ -149,15 +185,14 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
                     store.createTavernChat(resource, privateMode)
                 }) else previous = resource to rows
             } catch (_: StorageException) { actionError = "创建会话失败" }
+            finally { starting = false }
         }
     }
-    if(sid!=null) { key(sid) { TavernConversation(store, prefs, sid, currentChat, ::openSession, ::closePage) }; return }
     previous?.let { (resource, rows) ->
         ConversationPicker(prefs, rows, dismiss = { previous = null },
             open = ::openSession, create = { startConversation(resource, false) })
     }
-    if(type!=null) { key(uid,type) { TavernCard(store,prefs,uid,type,::closePage) }; return }
-    BackHandler { leave() }
+    BackHandler(enabled = sid == null && type == null) { leave() }
     LaunchedEffect(revision) {
         failed=false
         try { catalog=withContext(Dispatchers.IO) { store.tavernCatalog() } }
@@ -174,16 +209,19 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
                     catch (_: StorageException.Conflict) { actionError = "请先删除使用此资源的会话" }
                     catch (_: StorageException) { actionError = "删除失败，请重试" }
                 }
-            }) { Text(prefs.tr("删除")) } },
+            }) { Text(prefs.tr("删除"), color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { remove = null }) { Text(prefs.tr("取消")) } })
     }
     actionError?.let { message ->
         AlertDialog(onDismissRequest = { actionError = null }, text = { Text(prefs.tr(message)) },
             confirmButton = { TextButton(onClick = { actionError = null }) { Text(prefs.tr("返回")) } })
     }
-    Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal=16.dp)) {
-        TavernBar(prefs, prefs.tr("已保存与会话"), leave) {
-            ParkTool(prefs.tr("AI 服务设置"), R.drawable.tune) { settings = true }
+    val catalogPane: @Composable (Modifier) -> Unit = { modifier ->
+    Column(modifier.padding(horizontal = ParkGap.page)) {
+        TavernBar(prefs, prefs.tr("已保存与会话"), { switchPane(leave) }) {
+            IconButton(onClick = { switchPane { settings = true } }) {
+                Icon(androidx.compose.ui.res.painterResource(R.drawable.tune), prefs.tr("AI 服务设置"))
+            }
         }
         if(importFailed) Text(prefs.tr("酒馆资源格式无效"))
         if(failed) { Failure("加载失败",prefs::tr) {revision++}; return@Column }
@@ -225,16 +263,36 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
                         choose.launch(arrayOf("application/json","image/png","text/plain","application/octet-stream"))
                     }
                     listOf("character" to "角色卡","lorebook" to "世界书").forEach { (k,label)->
-                        ParkTool(prefs.tr("新建")+" "+prefs.tr(label), R.drawable.add_action) { uid=null; kind=k }
+                        ParkTool(prefs.tr("新建")+" "+prefs.tr(label), R.drawable.add_action) { switchPane { openResource(null, k) } }
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(prefs.tr("无痕模式"), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Switch(prefs.incognito,onCheckedChange={ enabled->scope.launch {
-                        try { prefs.setPrivateMode(enabled) } catch (_:StorageException) { failed=true }
-                    } })
+                if (prefs.incognito) {
+                    Spacer(Modifier.height(ParkGap.xs))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                        ) {
+                            Icon(
+                                androidx.compose.ui.res.painterResource(R.drawable.visibility_off),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                prefs.tr("无痕模式：本会话不会保存。"),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(ParkGap.s))
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
             for((group,label) in listOf(false to "角色卡与世界书", true to "会话")) {
                 item { Row(verticalAlignment = Alignment.CenterVertically) {
@@ -242,9 +300,12 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
                     if (group) ParkFilterChip(tree,{tree=!tree},{Text(prefs.tr("分支会话"))})
                     else Box {
                         ParkTool(prefs.tr("排序"), R.drawable.swap_vertical) { sortMenu = true }
-                        DropdownMenu(sortMenu, { sortMenu = false }) {
-                            for ((value, label) in listOf(false to "最近更新", true to "名称")) {
-                                DropdownMenuItem(text = { Text(prefs.tr(label)) }, onClick = { byName = value; sortMenu = false })
+                        ParkDropdownMenu(sortMenu, { sortMenu = false }) {
+                            for ((value, sortLabel) in listOf(false to "最近更新", true to "名称")) {
+                                ParkChoiceMenuItem(
+                                    label = prefs.tr(sortLabel),
+                                    selected = byName == value,
+                                ) { byName = value; sortMenu = false }
                             }
                         }
                     }
@@ -252,12 +313,18 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
                 val entries = if (group) sessionRows else resources.map { it to 0 }
                 if(entries.isEmpty()) item { Text(prefs.tr(if(query.isNotBlank()) "没有找到" else if(group)"还没有会话" else "还没有保存角色卡或世界书")) }
                 items(entries,key={it.first.kind + "/" + it.first.id}) { (row,depth) ->
+                    val selected = wide && if (group) sid == row.id else (sid == null && type == row.kind && uid == row.id)
                     val startChat: @Composable () -> Unit = {
-                        if (row.kind == "character") TextButton(onClick = { startConversation(row.id, true) }) {
+                        if (row.kind == "character") TextButton(onClick = { switchPane { startConversation(row.id, true) } }) {
                             Text(prefs.tr("开始对话"))
                         }
                     }
-                    ListItem(headlineContent = { Text(row.title,Modifier.padding(start=(depth.coerceAtMost(6)*12).dp)) }, supportingContent = if (group || row.pinned || (largeText && row.kind == "character")) {
+                    ListItem(
+                        colors = ListItemDefaults.colors(
+                            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
+                            headlineColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                        ),
+                        headlineContent = { Text(row.title,Modifier.padding(start=(depth.coerceAtMost(6)*12).dp)) }, supportingContent = if (group || row.pinned || (largeText && row.kind == "character")) {
                         {
                             Column {
                                 if (group) ConversationSummary(prefs, row)
@@ -273,21 +340,60 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
                             IconButton(onClick = { resourceMenu = row.id }) {
                                 Icon(androidx.compose.ui.res.painterResource(R.drawable.more_action), description)
                             }
-                            DropdownMenu(resourceMenu == row.id, { resourceMenu = null }) {
-                                DropdownMenuItem(text = { Text(prefs.tr(if (row.pinned) "取消置顶" else "置顶")) }, onClick = {
+                            ParkDropdownMenu(resourceMenu == row.id, { resourceMenu = null }) {
+                                ParkMenuItem(
+                                    label = prefs.tr(if (row.pinned) "取消置顶" else "置顶"),
+                                    icon = R.drawable.offline_pin,
+                                ) {
                                     resourceMenu = null
                                     scope.launch {
                                         try { withContext(Dispatchers.IO) { store.pinTavernResource(row.id, !row.pinned) }; revision++ }
                                         catch (_: StorageException) { actionError = "保存失败，请重试" }
                                     }
-                                })
-                                DropdownMenuItem(text = { Text(prefs.tr("删除")) }, onClick = { resourceMenu = null; remove = row })
+                                }
+                                ParkMenuSection(showDivider = true)
+                                ParkMenuItem(
+                                    label = prefs.tr("删除"),
+                                    icon = R.drawable.delete_action,
+                                    destructive = true,
+                                ) {
+                                    resourceMenu = null
+                                    if (uid == row.id) switchPane { remove = row } else remove = row
+                                }
                             }
                         }
                         }
                     },modifier=Modifier.clickable {
-                        if(group) session=row.id else { uid=row.id; kind=row.kind }
+                        if (!selected) switchPane {
+                            if (group) openSession(row.id) else openResource(row.id, row.kind)
+                        }
                     })
+                }
+            }
+        }
+    }
+    }
+    // Keep one composition slot for the detail across folds and window resizes.
+    val hasDetail = sid != null || type != null
+    Row(Modifier.fillMaxSize().systemBarsPadding()) {
+        if (wide || !hasDetail) {
+            catalogPane(if (wide) Modifier.widthIn(min = 320.dp, max = 400.dp).fillMaxHeight() else Modifier.fillMaxSize())
+        }
+        if (wide) VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (wide || hasDetail) Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+            CompositionLocalProvider(LocalPaneNavigation provides navigation) {
+                when {
+                    sid != null -> key(sid) {
+                        TavernConversation(store, prefs, sid, currentChat, ::openSession, embedded = wide, leave = ::closePage)
+                    }
+                    type != null -> key(uid, type) {
+                        TavernCard(store, prefs, uid, type, ::closePage, embedded = wide)
+                    }
+                    else -> ParkEmptyState(
+                        icon = R.drawable.auto_stories,
+                        title = prefs.tr("角色卡与世界书"),
+                        message = prefs.tr("还没有会话").takeIf { catalog?.none { it.kind == "session" } == true },
+                    )
                 }
             }
         }
@@ -295,7 +401,15 @@ internal fun TavernLibrary(store:ProgressStore,prefs:ReaderPreferences,initialSe
 }
 
 @Composable
-internal fun TavernCard(store:ProgressStore,prefs:ReaderPreferences,uid:String?,kind:String,leave:()->Unit,remote:SourceTavernResource?=null) {
+internal fun TavernCard(
+    store: ProgressStore,
+    prefs: ReaderPreferences,
+    uid: String?,
+    kind: String,
+    leave: () -> Unit,
+    remote: SourceTavernResource? = null,
+    embedded: Boolean = false,
+) {
     var editor by remember {mutableStateOf<TavernEditor?>(null)}
     var revision by remember {mutableIntStateOf(0)}
     var failed by remember {mutableStateOf(false)}
@@ -307,16 +421,28 @@ internal fun TavernCard(store:ProgressStore,prefs:ReaderPreferences,uid:String?,
         catch (_:StorageException) {failed=true}
     }
     val current=editor
-    if(failed) {Failure("酒馆资源加载失败",prefs::tr) {revision++};return}
-    if(current==null) {PageLoading();return}
+    if (failed || current == null) {
+        TavernPaneExit { proceed -> proceed() }
+        if (failed) Failure("酒馆资源加载失败", prefs::tr) { revision++ } else PageLoading()
+        return
+    }
     key(revision,current.key) {
-        TavernCardEditor(store,prefs,uid,kind,current,{editor=null;revision++},leave,remote)
+        TavernCardEditor(store, prefs, uid, kind, current, { editor = null; revision++ }, leave, remote, embedded)
     }
 }
 
 @Composable
-private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid: String?, kind: String,
-                             current: TavernEditor, reload: () -> Unit, leave: () -> Unit,remote:SourceTavernResource?) {
+private fun TavernCardEditor(
+    store: ProgressStore,
+    prefs: ReaderPreferences,
+    uid: String?,
+    kind: String,
+    current: TavernEditor,
+    reload: () -> Unit,
+    leave: () -> Unit,
+    remote: SourceTavernResource?,
+    embedded: Boolean = false,
+) {
     val private=prefs.incognito
     val scope=rememberCoroutineScope()
     var content by remember {mutableStateOf(current.content)}
@@ -338,19 +464,43 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
     var discard by remember { mutableStateOf(false) }
     var versions by remember { mutableStateOf<List<TavernTextRevision>?>(null) }
     var tools by remember { mutableStateOf(false) }
-    fun back() {
-        if (saving) return
+    var confirmExit by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var retryCopy by remember { mutableStateOf<Boolean?>(null) }
+    var leaving by remember { mutableStateOf(false) }
+    fun requestExit(proceed: () -> Unit) {
+        if (saving || leaving) return
         val previous=beforeRestore
         if (previous!=null) { content=previous; beforeRestore=null }
-        else scope.launch { if (writer.flush()) leave() }
+        else if ((private && (content != current.content || portraitChanged)) || writer.failed) confirmExit = proceed
+        else {
+            leaving = true
+            scope.launch {
+                try { if (writer.flush()) proceed() else confirmExit = proceed }
+                finally { leaving = false }
+            }
+        }
     }
+    fun back() = requestExit(leave)
     BackHandler { back() }
+    confirmExit?.let { proceed -> AlertDialog(
+        onDismissRequest = { confirmExit = null },
+        title = { Text(prefs.tr("放弃未保存的更改？")) },
+        text = { Text(prefs.tr(if (writer.failed) "保存失败，请重试" else "内容尚未保存。")) },
+        dismissButton = { TextButton(onClick = { confirmExit = null }) { Text(prefs.tr("继续编辑")) } },
+        confirmButton = { TextButton(onClick = { confirmExit = null; proceed() }) {
+            Text(prefs.tr("放弃更改"), color = MaterialTheme.colorScheme.error)
+        } },
+    ) }
     fun update(value: String) {
         content=value
+        retryCopy = null
+        saveFailed = false
         if (beforeRestore==null) writer.change(value)
     }
     fun save(copy: Boolean) {
         if (saving) return
+        saveFailed = false
+        retryCopy = null
         saving=true
         scope.launch {
             try {
@@ -364,8 +514,8 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
                         else store.saveTavernCard(uid,kind,current.key,content,private)
                     }
                     leave()
-                }
-            } catch (_:StorageException) { saveFailed=true } finally { saving=false }
+                } else retryCopy = copy
+            } catch (_:StorageException) { retryCopy = copy } finally { saving=false }
         }
     }
     versions?.let { history ->
@@ -463,28 +613,61 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
             finally { saving = false }
         }
     }
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = ParkGap.page)) {
+    TavernPaneExit(::requestExit)
+    val outerModifier = if (embedded) Modifier.fillMaxSize().imePadding()
+        else Modifier.fillMaxSize().systemBarsPadding().imePadding()
+    Box(outerModifier, contentAlignment = Alignment.TopCenter) {
+    Column(
+        Modifier
+            .then(if (embedded) Modifier.fillMaxSize() else Modifier.widthIn(max = 840.dp).fillMaxSize())
+            .padding(horizontal = ParkGap.page),
+    ) {
         val editorTitle = if (uid == null && remote == null) prefs.tr("新建") + " " + prefs.tr(if (kind == "character") "角色卡" else "世界书")
             else prefs.tr(if (kind == "character") "编辑角色卡" else "编辑世界书")
         TavernBar(prefs, editorTitle, ::back, !saving) {
             if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f ||
                 androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360) {
-                FilledIconButton(enabled = !saving, onClick = { save(false) }) {
+                FilledIconButton(shape = MaterialTheme.shapes.small, enabled = !saving && fields.optString("name").isNotBlank(), onClick = { save(false) }) {
                     Icon(androidx.compose.ui.res.painterResource(R.drawable.check_action), prefs.tr("保存"))
                 }
-            } else Button(enabled = !saving, onClick = { save(false) }) { Text(prefs.tr("保存")) }
-            if (uid!=null && beforeRestore==null) Box {
-                IconButton(enabled=!saving,onClick={tools=true}) {Icon(androidx.compose.ui.res.painterResource(R.drawable.more_action),prefs.tr("更多"))}
-                DropdownMenu(expanded=tools,onDismissRequest={tools=false}) {
-                    DropdownMenuItem(text={Text(prefs.tr("另存为副本"))},onClick={tools=false;save(true)})
-                    if (!private) DropdownMenuItem(text={Text(prefs.tr("文本版本历史"))},onClick={
-                        tools=false;saving=true
-                        scope.launch {
-                            try { versions=withContext(Dispatchers.IO) {store.tavernTextRevisions(uid)} }
-                            catch (_:StorageException) { saveFailed=true } finally { saving=false }
+            } else ParkButton(enabled = !saving && fields.optString("name").isNotBlank(), onClick = { save(false) }) { Text(prefs.tr("保存")) }
+            if (uid!=null && beforeRestore==null) {
+                if (private) {
+                    IconButton(
+                        enabled = !saving && fields.optString("name").isNotBlank(),
+                        onClick = { save(true) },
+                    ) {
+                        Icon(androidx.compose.ui.res.painterResource(R.drawable.copy_action), prefs.tr("另存为副本"))
+                    }
+                } else Box {
+                    IconButton(enabled=!saving,onClick={tools=true}) {Icon(androidx.compose.ui.res.painterResource(R.drawable.more_action),prefs.tr("更多"))}
+                    ParkDropdownMenu(expanded = tools, onDismissRequest = { tools = false }) {
+                        ParkMenuItem(
+                            label = prefs.tr("另存为副本"),
+                            icon = R.drawable.copy_action,
+                            enabled = fields.optString("name").isNotBlank(),
+                        ) { tools = false; save(true) }
+                        ParkMenuItem(
+                            label = prefs.tr("文本版本历史"),
+                            icon = R.drawable.restore_order,
+                        ) {
+                            tools = false; saving = true
+                            scope.launch {
+                                try { versions = withContext(Dispatchers.IO) { store.tavernTextRevisions(uid) } }
+                                catch (_: StorageException) { saveFailed = true } finally { saving = false }
+                            }
                         }
-                    })
+                    }
                 }
+            }
+        }
+        if (retryCopy != null || writer.failed) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(prefs.tr("保存失败，请重试"), Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                TextButton(enabled = !saving, onClick = {
+                    val copy = retryCopy
+                    if (copy != null) save(copy) else scope.launch { writer.flush() }
+                }) { Text(prefs.tr("重试")) }
             }
         }
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
@@ -494,7 +677,7 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
                 Text(prefs.tr("已恢复编辑草稿"))
                 TextButton(enabled=!saving,onClick={discard=true}) {Text(prefs.tr("删除"))}
             }
-            if(saveFailed || writer.failed) Text(prefs.tr("保存失败，请重试"), color = MaterialTheme.colorScheme.error)
+            if(saveFailed) Text(prefs.tr("保存失败，请重试"), color = MaterialTheme.colorScheme.error)
             if (kind == "character") {
                 val bytes = portrait
                 val preview by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, bytes) {
@@ -512,6 +695,11 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
                 else listOf("name" to "名称")
             labels.forEach { (field,label)->
                 OutlinedTextField(fields.optString(field),{changed(listOf(field),JSONObject.quote(it))},Modifier.fillMaxWidth(),enabled=!saving,label={Text(prefs.tr(label))},
+                    singleLine = field == "name",
+                    isError = field == "name" && fields.optString(field).let { it.isNotEmpty() && it.isBlank() },
+                    supportingText = if (field == "name" && fields.optString(field).isBlank()) {
+                        { Text(prefs.tr("名称不能为空")) }
+                    } else null,
                     trailingIcon=if(field!="name") {{ IconButton(enabled=!saving,onClick={rewriting=listOf(field) to fields.optString(field)}) {
                         Icon(androidx.compose.ui.res.painterResource(R.drawable.edit_action),
                             prefs.tr("AI 创作") + " · " + prefs.tr(label), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -581,6 +769,7 @@ private fun TavernCardEditor(store: ProgressStore, prefs: ReaderPreferences, uid
                 }) {Text(prefs.tr("新世界书词条"))}
             }
         }
+    }
     }
 }
 

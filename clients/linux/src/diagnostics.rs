@@ -291,7 +291,7 @@ pub fn record(error: &SourceFailure) {
         Proxy => "NETWORK",
         AddressRejected | FirewallBlocked | AccessDenied => "BLOCKED",
         Cancelled => "CANCELLED",
-        Unsupported => "UNSUPPORTED",
+        Unsupported | PluginVersion { .. } => "UNSUPPORTED",
         LoginRequired => "LOGIN_REQUIRED",
         Configuration => "CONFIG",
         ConfirmationRequired => "CONFIRM_REQUIRED",
@@ -310,14 +310,14 @@ fn report() -> String {
 
 pub fn controls(body: &gtk::Box, win: &gtk::Window, app: &App, status: &gtk::Label) {
     for (name, flag) in [
-        ("长效日志", &KEEP),
+        ("退出后保留日志", &KEEP),
         ("仅本次开启", &DEBUG),
         ("仅下次开启", &NEXT),
     ] {
-        let caption = if name == "长效日志" {
+        let caption = if name == "退出后保留日志" {
             app.tr(name)
         } else {
-            format!("{} · {}", app.tr("debug 日志"), app.tr(name))
+            format!("{} · {}", app.tr("详细调试日志"), app.tr(name))
         };
         let check = gtk::CheckButton::with_label(&caption);
         check.set_active(flag.load(Ordering::Relaxed));
@@ -350,6 +350,7 @@ pub fn controls(body: &gtk::Box, win: &gtk::Window, app: &App, status: &gtk::Lab
     });
     body.append(&journal);
     let clear = gtk::Button::with_label(&format!("{} · {}", app.tr("清空"), app.tr("运行日志")));
+    clear.add_css_class("park-danger");
     let confirm = gtk::AlertDialog::builder()
         .message(clear.label().unwrap_or_default())
         .buttons([app.tr("取消"), app.tr("清空")])

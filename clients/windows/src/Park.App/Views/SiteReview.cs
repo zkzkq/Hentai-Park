@@ -18,9 +18,22 @@ internal static class SiteReview
         var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var visit = ParkKit.PrimaryButton(L.Tr("打开原站"));
         var cancel = ParkKit.TonalButton(L.Tr("取消"));
-        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
-            VerticalAlignment = VerticalAlignment.Top, Background = ParkTheme.Current.Workspace };
-        panel.Children.Add(new TextBlock { Text = verification.Page.IdnHost, VerticalAlignment = VerticalAlignment.Center });
+        var panel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Padding = new Thickness(16, 8, 16, 8),
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = ParkTheme.Current.Workspace,
+        };
+        panel.Children.Add(new TextBlock
+        {
+            Text = verification.Page.IdnHost,
+            FontFamily = ParkTheme.SansFont,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        visit.VerticalAlignment = VerticalAlignment.Center;
+        cancel.VerticalAlignment = VerticalAlignment.Center;
         panel.Children.Add(visit);
         panel.Children.Add(cancel);
         Grid.SetRowSpan(panel, Math.Max(1, host.RowDefinitions.Count));

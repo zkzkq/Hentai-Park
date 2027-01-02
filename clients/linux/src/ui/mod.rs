@@ -1,3 +1,4 @@
+mod adjustment;
 mod author_lists;
 mod browse;
 mod categories;
@@ -11,6 +12,8 @@ mod reader;
 mod site_settings;
 mod sites;
 mod tavern;
+mod notices;
+pub(crate) mod updates;
 pub mod theme;
 
 use crate::app::App;
@@ -25,8 +28,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use adjustment::AdjustmentHint;
 pub(crate) use collections::searchable;
-pub use reader::{offline_novel, offline_reader};
+pub use reader::{open_book, offline_reader};
 
 type UiResult<T> = Result<T, &'static str>;
 
@@ -146,7 +150,7 @@ fn section_heading(text: &str) -> gtk::Label {
     l
 }
 
-fn more_menu(bar: &gtk::Box, title: &str) -> gtk::MenuButton {
+pub(crate) fn more_menu(bar: &gtk::Box, title: &str) -> gtk::MenuButton {
     let popover = gtk::Popover::new();
     let mut child = bar.first_child();
     while let Some(widget) = child {
@@ -173,8 +177,68 @@ fn more_menu(bar: &gtk::Box, title: &str) -> gtk::MenuButton {
 
 fn button(text: &str, action: impl Fn() + 'static) -> gtk::Button {
     let btn = gtk::Button::with_label(text);
+    if let Some(label) = btn.child().and_downcast::<gtk::Label>() {
+        label.set_xalign(0.5);
+        label.set_yalign(0.5);
+        label.set_justify(gtk::Justification::Center);
+    }
     btn.connect_clicked(move |_| action());
     btn
+}
+
+// Watch the allocation of a content column, independent of monitor size or window decoration.
+// The probe has no minimum size and cannot take input. Apply changes after GTK finishes allocation.
+pub(crate) fn responsive(
+    content: &impl IsA<gtk::Widget>,
+    apply: impl Fn(i32, i32) + 'static,
+) -> gtk::Overlay {
+    let host = gtk::Overlay::builder().child(content).build();
+    let probe = gtk::DrawingArea::builder().can_target(false).build();
+    host.add_overlay(&probe);
+    let apply = Rc::new(apply);
+    probe.connect_resize(move |probe, _, _| {
+        let (weak, apply) = (probe.downgrade(), apply.clone());
+        glib::idle_add_local_once(move || {
+            if let Some(view) = weak.upgrade().filter(|v| v.width() > 0) {
+                apply(view.width(), view.height());
+            }
+        });
+    });
+    host
+}
+
+fn append_chip(flow: &gtk::FlowBox, chip: &impl IsA<gtk::Widget>) {
+    flow.insert(chip, -1);
+    // The flow has no selection action. Only its interactive descendants belong in the tab order.
+    if let Some(wrapper) = chip.parent().and_downcast::<gtk::FlowBoxChild>() {
+        wrapper.set_focusable(false);
+    }
+}
+
+fn choice_button(text: &str) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::new();
+    button.add_css_class("park-service");
+    let body = row(6);
+    let check = gtk::Image::from_icon_name("object-select-symbolic");
+    check.set_opacity(0.);
+    let label = gtk::Label::new(Some(text));
+    label.set_wrap(true);
+    label.set_max_width_chars(24);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    body.append(&check);
+    body.append(&label);
+    button.set_child(Some(&body));
+    button.update_property(&[gtk::accessible::Property::Label(text)]);
+    button.connect_toggled(move |b| check.set_opacity(if b.is_active() { 1. } else { 0. }));
+    button
+}
+
+fn wrap_chip(widget: &impl IsA<gtk::Widget>) {
+    if let Some(text) = widget.first_child().and_downcast::<gtk::Label>() {
+        text.set_wrap(true);
+        text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        text.set_max_width_chars(24);
+    }
 }
 
 fn pill_button(text: &str, action: impl Fn() + 'static) -> gtk::Button {
@@ -242,6 +306,53 @@ impl Scope {
             .as_ref()
             .is_some_and(|r| Arc::ptr_eq(r, request))
     }
+    // Keep focus while a preference is written. Rapid changes to the same control
+    // need only the latest value, and a rollback must not start another write.
+    fn choice<T: Copy + Eq + Send + 'static>(
+        &self,
+        initial: T,
+        write: impl Fn(T, Arc<Request>) -> UiResult<()> + Send + Sync + 'static,
+        settled: impl Fn(T, UiResult<()>) + 'static,
+    ) -> impl Fn(T) + 'static {
+        let scope = self.clone();
+        let saved = Rc::new(Cell::new(initial));
+        let pending = Rc::new(Cell::new(None));
+        let (write, settled) = (Arc::new(write), Rc::new(settled));
+        move |value| {
+            if pending.get().is_none() && value == saved.get() {
+                return;
+            }
+            if pending.replace(Some(value)).is_some() {
+                return;
+            }
+            let (scope, saved, pending) = (scope.clone(), saved.clone(), pending.clone());
+            let (write, settled) = (write.clone(), settled.clone());
+            let token = scope.token();
+            glib::spawn_future_local(async move {
+                while let Some(next) = pending.get() {
+                    if next == saved.get() {
+                        pending.set(None);
+                        return;
+                    }
+                    let (store, request) = (write.clone(), token.clone());
+                    let result = gio::spawn_blocking(move || store(next, request))
+                        .await
+                        .unwrap_or(Err("保存失败，请重试"));
+                    if !scope.current(&token) {
+                        pending.set(None);
+                        return;
+                    }
+                    if result.is_ok() {
+                        saved.set(next);
+                    }
+                    if pending.get() == Some(next) || pending.get() == Some(saved.get()) {
+                        settled(saved.get(), result);
+                        pending.set(None);
+                    }
+                }
+            });
+        }
+    }
     fn run<T: Send + 'static>(
         &self,
         worker: impl FnOnce(Arc<Request>) -> UiResult<T> + Send + 'static,
@@ -266,19 +377,26 @@ impl Scope {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tab {
     Discover,
+    Rankings,
     Library,
+    History,
+    Subscriptions,
     Downloads,
+    Reverse,
+    Tavern,
     Sites,
     More,
 }
 
 #[derive(Clone)]
 struct Page {
+    playback: Option<browse::ShortList>,
     body: gtk::Box,
     scroll: gtk::ScrolledWindow,
     title: String,
     scope: Scope,
     focus_search: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    global_search: Rc<Cell<bool>>,
     refresh_action: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     return_focus: Option<glib::WeakRef<gtk::Widget>>,
 }
@@ -324,7 +442,8 @@ struct Shell {
     tabs: RefCell<HashMap<Tab, Vec<Page>>>,
     tab_buttons: RefCell<HashMap<Tab, gtk::Button>>,
     toast_box: gtk::Box,
-    toast_gen: Cell<u64>,
+    notices: notices::Notices,
+    locked: Rc<Cell<bool>>,
     library: RefCell<std::rc::Weak<library::Shelf>>,
 }
 
@@ -332,6 +451,10 @@ impl Shell {
     fn sync_tab_styles(&self) {
         let current = self.active_tab.get();
         for (&tab, btn) in self.tab_buttons.borrow().iter() {
+            btn.update_state(&[gtk::accessible::State::Selected(Some(tab == current))]);
+            if let Some(mark) = btn.child().and_then(|row| row.last_child()) {
+                mark.set_opacity(if tab == current { 1. } else { 0. });
+            }
             if tab == current {
                 btn.add_css_class("park-sidebar-active");
             } else {
@@ -346,9 +469,9 @@ impl Shell {
         let pages = tabs.get(&tab);
         if let Some(top) = pages.and_then(|v| v.last()) {
             self.stack.set_visible_child(&top.scroll);
-            self.window.set_title(Some(&top.title));
+            if !self.locked.get() { self.window.set_title(Some(&top.title)); }
         }
-        self.back.set_sensitive(pages.is_some_and(|v| v.len() > 1));
+        self.back.set_visible(!self.locked.get() && pages.is_some_and(|v| v.len() > 1));
     }
 
     fn current_page(&self) -> Option<Page> {
@@ -372,17 +495,19 @@ impl Shell {
             .build();
         scroll.add_css_class("park-workspace");
         let page = Page {
+            playback: None,
             body,
             scroll,
             scope: Scope::default(),
             title: title.to_owned(),
             focus_search: Rc::new(RefCell::new(None)),
+            global_search: Rc::new(Cell::new(false)),
             refresh_action: Rc::new(RefCell::new(None)),
             return_focus: gtk::prelude::GtkWindowExt::focus(&self.window).map(|w| w.downgrade()),
         };
         self.stack.add_child(&page.scroll);
         self.stack.set_visible_child(&page.scroll);
-        self.window.set_title(Some(title));
+        if !self.locked.get() { self.window.set_title(Some(title)); }
         self.tabs
             .borrow_mut()
             .entry(tab)
@@ -443,6 +568,22 @@ impl Shell {
         }
     }
 
+    fn search(self: &Rc<Self>, global: bool) {
+        if let Some(page) = self.current_page() {
+            if !global || page.global_search.get() {
+                if let Some(focus) = page.focus_search.borrow().clone() {
+                    focus();
+                    return;
+                }
+            }
+        }
+        // Push a search page so Back restores the exact view, including nested More pages.
+        collections::open_search(self.clone());
+        if let Some(page) = self.current_page() {
+            if let Some(focus) = page.focus_search.borrow().clone() { focus(); }
+        }
+    }
+
     fn switch_tab(self: &Rc<Self>, tab: Tab) {
         let already = self.active_tab.get() == tab;
         self.active_tab.set(tab);
@@ -460,12 +601,17 @@ impl Shell {
         }
         match tab {
             Tab::Discover => sites::discover(self.clone()),
+            Tab::Rankings => sites::rankings_tab(self.clone()),
             Tab::Library => library::open(self.clone()),
+            Tab::History => library::open_history(self.clone()),
+            Tab::Subscriptions => collections::open_subscriptions(self.clone()),
             Tab::Downloads => {
                 let page = self.page(&self.tr("下载"), true);
                 page.scroll.set_vscrollbar_policy(gtk::PolicyType::Never);
                 crate::media::mount_downloads(&self.window, self.app.clone(), &page.body);
             }
+            Tab::Reverse => sites::reverse_tab(self.clone()),
+            Tab::Tavern => tavern::open_tab(self.clone()),
             Tab::Sites => sites::manage(self.clone()),
             Tab::More => collections::open(self.clone()),
         }
@@ -475,46 +621,6 @@ impl Shell {
         if let Some(library) = self.library.borrow().upgrade() {
             library.changed(source, id, added);
         }
-    }
-
-    fn toast(&self, message: &str) {
-        self.show_toast_inner(message, None);
-    }
-
-    fn toast_undo(&self, message: &str, action_label: &str, action: impl Fn() + 'static) {
-        self.show_toast_inner(message, Some((action_label.to_owned(), Rc::new(action))));
-    }
-
-    fn show_toast_inner(&self, message: &str, action: Option<(String, Rc<dyn Fn()>)>) {
-        clear(&self.toast_box);
-        let text = gtk::Label::new(Some(message));
-        text.set_wrap(true);
-        text.set_max_width_chars(48);
-        self.toast_box.append(&text);
-        let gen = self.toast_gen.get().wrapping_add(1);
-        self.toast_gen.set(gen);
-        let duration_ms = if action.is_some() { 5000 } else { 3500 };
-        if let Some((caption, callback)) = action {
-            let toast_box = self.toast_box.clone();
-            let btn = gtk::Button::with_label(&caption);
-            btn.connect_clicked(move |_| {
-                toast_box.set_visible(false);
-                callback();
-            });
-            self.toast_box.append(&btn);
-        }
-        self.toast_box.set_visible(true);
-        let weak_box = self.toast_box.downgrade();
-        // Use a weak-safe check via widget name storing the generation token.
-        let token = gen.to_string();
-        self.toast_box.set_widget_name(&token);
-        glib::timeout_add_local_once(Duration::from_millis(duration_ms), move || {
-            if let Some(b) = weak_box.upgrade() {
-                if b.widget_name().as_str() == token {
-                    b.set_visible(false);
-                }
-            }
-        });
     }
 
     fn tr(&self, key: &str) -> String {
@@ -630,19 +736,15 @@ fn attach_work_menu(
     on_open: Rc<dyn Fn()>,
     on_hidden: Option<Rc<dyn Fn(bool)>>,
 ) {
-    let gesture = gtk::GestureClick::new();
-    gesture.set_button(3);
-    let widget_weak = target.downgrade();
-    gesture.connect_pressed(move |g, _, x, y| {
-        let Some(widget) = widget_weak.upgrade() else {
+    let show = Rc::new(move |widget: gtk::Widget, x: i32, y: i32, keyboard: bool| {
+        if shell.locked.get() {
             return;
-        };
-        g.set_state(gtk::EventSequenceState::Claimed);
+        }
         let popover = gtk::Popover::new();
         popover.set_parent(&widget);
         popover.set_has_arrow(false);
         popover.set_autohide(true);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
         popover.connect_closed(|p| p.unparent());
 
         let menu = column(2);
@@ -697,6 +799,8 @@ fn attach_work_menu(
                         src.clone(),
                         summary.to_string(),
                     );
+                    let epoch = s.notices.epoch();
+                    let title = string(&summary, "title");
                     glib::spawn_future_local(async move {
                         let res = gio::spawn_blocking(move || {
                             store.change_favorite_with_undo(src, raw, desired, None)
@@ -704,32 +808,10 @@ fn attach_work_menu(
                         .await;
                         match res {
                             Ok(Ok(undo)) => {
-                            s.favorite_changed(&undo.source,&undo.work,desired);
-                                let msg = s.tr(if desired {
-                                    "加入本地收藏"
-                                } else {
-                                    "取消本地收藏"
-                                });
-                                let store_undo = s.app.store.clone();
-                                let s_undo = s.clone();
-                                let undo_slot = Rc::new(RefCell::new(Some(undo)));
-                                s.toast_undo(&msg, &s.tr("撤销"), move || {
-                                    let Some(u) = undo_slot.borrow_mut().take() else {
-                                        return;
-                                    };
-                                    let (st, s2) = (store_undo.clone(), s_undo.clone());
-                                    glib::spawn_future_local(async move {
-                            let (u_source,u_work,was_favorite) = (u.source.clone(),u.work.clone(),u.was_favorite);
-                                match gio::spawn_blocking(move || st.undo_favorite(u)).await {
-                                Ok(Ok(true)) => {
-                                    s2.favorite_changed(&u_source,&u_work,was_favorite);
-                                    s2.toast(&s2.tr("已恢复"));
+                                s.favorite_changed(&undo.source, &undo.work, desired);
+                                if s.notices.epoch() == epoch {
+                                    s.offer_favorite_undo(undo, title);
                                 }
-                                Ok(Ok(false)) => s2.toast(&s2.tr("内容已更改，无法撤销")),
-                                    _ => s2.toast(&s2.tr("操作失败，请重试")),
-                                }
-                                    });
-                                });
                             }
                             _ => s.toast(&s.tr("操作失败，请重试")),
                         }
@@ -748,69 +830,7 @@ fn attach_work_menu(
                 &shell.tr("屏蔽作品"),
                 true,
                 Box::new(move || {
-                    let uid = format!("{src}:{wid}");
-                    let previous = s.app.pref("blockedWorks")[&uid].as_str().map(str::to_owned);
-                    let store = s.app.store.clone();
-                    let s2 = s.clone();
-                    let hide = hide_cb.clone();
-                    let title = wtitle.clone();
-                    glib::spawn_future_local(async move {
-                        let change = (uid.clone(), previous.clone(), title.clone());
-                        let res = gio::spawn_blocking(move || {
-                            store.update_work_block(&change.0, change.1.as_deref(), Some(&change.2))
-                        })
-                        .await;
-                        if matches!(res, Ok(Ok(()))) {
-                            let mut rules = s2.app.pref("blockedWorks");
-                            if !rules.is_object() {
-                                rules = json!({});
-                            }
-                            rules[&uid] = json!(title);
-                            s2.app
-                                .apply_preferences(vec![("blockedWorks".into(), rules)]);
-                            if let Some(h) = &hide {
-                                h(false);
-                            }
-                            let s3 = s2.clone();
-                            s2.toast_undo(&s2.tr("已屏蔽作品"), &s2.tr("撤销"), move || {
-                                let (uid, prev, current) =
-                                    (uid.clone(), previous.clone(), title.clone());
-                                let (s4, show, st) =
-                                    (s3.clone(), hide.clone(), s3.app.store.clone());
-                                glib::spawn_future_local(async move {
-                                    let change = (uid.clone(), prev.clone());
-                                    let result = gio::spawn_blocking(move || {
-                                        st.update_work_block(
-                                            &change.0,
-                                            Some(&current),
-                                            change.1.as_deref(),
-                                        )
-                                    })
-                                    .await;
-                                    if !matches!(result, Ok(Ok(()))) {
-                                        s4.toast(&s4.tr("操作失败，请重试"));
-                                        return;
-                                    }
-                                    let mut rules = s4.app.pref("blockedWorks");
-                                    if let Some(value) = prev {
-                                        rules[&uid] = json!(value);
-                                    } else {
-                                        if let Some(map) = rules.as_object_mut() {
-                                            map.remove(&uid);
-                                        }
-                                        if let Some(h) = show {
-                                            h(true);
-                                        }
-                                    }
-                                    s4.app
-                                        .apply_preferences(vec![("blockedWorks".into(), rules)]);
-                                    s4.toast(&s4.tr("已恢复"));
-                                });
-                            });
-                        } else {
-                            s2.toast(&s2.tr("操作失败，请重试"));
-                        }
-                    });
+                    s.block_work(src.clone(), &wid, wtitle.clone(), hide_cb.clone());
                 }),
             );
         }
@@ -845,8 +865,47 @@ fn attach_work_menu(
 
         popover.set_child(Some(&menu));
         popover.popup();
+        if keyboard {
+            if let Some(first) = menu.first_child() {
+                first.grab_focus();
+            }
+        }
+    });
+    let popup = show.clone();
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    gesture.connect_pressed(move |g, _, x, y| {
+        if let Some(widget) = g.widget() {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            popup(widget, x as i32, y as i32, false);
+        }
     });
     target.add_controller(gesture);
+
+    let popup = show.clone();
+    let hold = gtk::GestureLongPress::new();
+    hold.set_touch_only(true);
+    hold.connect_pressed(move |g, x, y| {
+        if let Some(widget) = g.widget() {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            popup(widget, x as i32, y as i32, false);
+        }
+    });
+    target.add_controller(hold);
+
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |controller, key, _, modifiers| {
+        use gdk::{Key, ModifierType};
+        if key == Key::Menu || (key == Key::F10 && modifiers.contains(ModifierType::SHIFT_MASK)) {
+            if let Some(widget) = controller.widget() {
+                let (x, y) = (widget.width() / 2, widget.height() / 2);
+                show(widget, x, y, true);
+                return glib::Propagation::Stop;
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    target.add_controller(keys);
 }
 
 pub fn open(application: &gtk::Application, state: Rc<App>) {
@@ -877,50 +936,115 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     let sidebar_toggle = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-symbolic")
         .active(true)
-        .tooltip_text(&state.tr("导航"))
+        .tooltip_text(&state.tr("主导航"))
         .build();
     bar.pack_start(&sidebar_toggle);
-    let back = gtk::Button::from_icon_name("go-previous-symbolic");
-    back.set_tooltip_text(Some(&state.tr("返回")));
-    bar.pack_start(&back);
     window.set_titlebar(Some(&bar));
 
     let sidebar = column(4);
     sidebar.add_css_class("park-sidebar");
-    sidebar.set_width_request(200);
-    sidebar.set_hexpand_set(true);
     sidebar.set_hexpand(false);
     sidebar.set_vexpand(true);
     let sidebar_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    let drawer = gtk::Popover::new();
+    let compact_nav = gtk::MenuButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text(state.tr("主导航"))
+        .popover(&drawer)
+        .visible(false)
+        .build();
+    bar.pack_start(&compact_nav);
+    let compact = Rc::new(Cell::new(false));
     {
-        let sb = sidebar.clone();
-        let sep = sidebar_sep.clone();
+        let (sb, sep) = (sidebar.clone(), sidebar_sep.clone());
         sidebar_toggle.connect_toggled(move |btn| {
-            let visible = btn.is_active();
-            sb.set_visible(visible);
-            sep.set_visible(visible);
+            sb.set_visible(btn.is_active());
+            sep.set_visible(btn.is_active());
         });
     }
     layout.append(&sidebar);
     layout.append(&sidebar_sep);
 
+    let workspace = column(0);
+    let back = gtk::Button::new();
+    back.add_css_class("flat");
+    back.set_visible(false);
+    let back_label = row(4);
+    back_label.append(&gtk::Image::from_icon_name("go-previous-symbolic"));
+    back_label.append(&gtk::Label::new(Some(&state.tr("返回"))));
+    back.set_child(Some(&back_label));
+    back.set_tooltip_text(Some(&format!("{} (Alt+Left)", state.tr("返回"))));
+    back.update_property(&[gtk::accessible::Property::Label(&state.tr("返回"))]);
+    bar.pack_start(&back);
     let stack = gtk::Stack::new();
     stack.set_hexpand(true);
     stack.set_vexpand(true);
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(120);
-    layout.append(&stack);
+    workspace.append(&stack);
+    layout.append(&workspace);
 
-    overlay.set_child(Some(&layout));
+    // Move only the navigation container. All buttons, tab stacks and focus targets survive.
+    let navigation = responsive(&layout, {
+        let (host, sb, sep) = (layout.clone(), sidebar.clone(), sidebar_sep.clone());
+        let (toggle, menu, pop) = (sidebar_toggle.clone(), compact_nav.clone(), drawer.clone());
+        let narrow = compact.clone();
+        move |width, height| {
+            let small = width < 760;
+            if narrow.replace(small) != small {
+                pop.popdown();
+                if small {
+                    host.remove(&sb);
+                    sb.set_visible(true);
+                    sep.set_visible(false);
+                    pop.set_child(Some(&sb));
+                } else {
+                    pop.set_child(gtk::Widget::NONE);
+                    host.prepend(&sb);
+                    toggle.set_active(true);
+                    sb.set_visible(true);
+                    sep.set_visible(true);
+                }
+                menu.set_visible(small && host.is_sensitive());
+                toggle.set_visible(!small && host.is_sensitive());
+            }
+            if small {
+                sb.set_size_request((width - 32).clamp(1, 240), (height - 24).clamp(1, 600));
+            } else {
+                sb.set_size_request(200, -1);
+            }
+        }
+    });
+    overlay.set_child(Some(&navigation));
 
     let browser_step = gtk::Label::new(None);
     browser_step.set_halign(gtk::Align::Center);
     browser_step.set_valign(gtk::Align::End);
-    browser_step.set_margin_bottom(80);
+    browser_step.set_wrap(true);
+    browser_step.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     browser_step.set_can_target(false);
     browser_step.add_css_class("card");
     browser_step.set_visible(false);
-    overlay.add_overlay(&browser_step);
+    let feedback = column(8);
+    feedback.set_valign(gtk::Align::End);
+    feedback.set_halign(gtk::Align::Center);
+    feedback.set_margin_bottom(22);
+    feedback.set_margin_start(16);
+    feedback.set_margin_end(16);
+    feedback.append(&browser_step);
+
+    let toast_box = column(6);
+    toast_box.add_css_class("park-toast");
+    toast_box.set_halign(gtk::Align::Center);
+    toast_box.set_valign(gtk::Align::End);
+    toast_box.set_visible(false);
+    feedback.append(&toast_box);
+    feedback.set_can_target(false);
+    let host = feedback.downgrade();
+    toast_box.connect_visible_notify(move |toast| {
+        if let Some(host) = host.upgrade() { host.set_can_target(toast.get_visible()); }
+    });
+    overlay.add_overlay(&feedback);
 
     // Keep the window usable while preventing an unfocused desktop window
     // from exposing titles and covers in screen previews. This is an explicit
@@ -938,15 +1062,17 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     {
         let app = state.clone();
         let privacy = privacy_overlay.clone();
+        let pop = drawer.clone();
         window.connect_is_active_notify(move |window| {
+            if !window.is_active() && app.pref_bool("secureScreen") { pop.popdown(); }
             privacy.set_visible(!window.is_active() && app.pref_bool("secureScreen"));
         });
         privacy_overlay.set_visible(!window.is_active() && state.pref_bool("secureScreen"));
     }
 
     let lock_overlay = gtk::Box::new(gtk::Orientation::Vertical, 16);
-    lock_overlay.set_halign(gtk::Align::Center);
-    lock_overlay.set_valign(gtk::Align::Center);
+    lock_overlay.set_halign(gtk::Align::Fill);
+    lock_overlay.set_valign(gtk::Align::Fill);
     lock_overlay.set_hexpand(true);
     lock_overlay.set_vexpand(true);
     lock_overlay.add_css_class("park-lock-overlay");
@@ -954,8 +1080,13 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     lock_title.add_css_class("title-2");
     let unlock_button = gtk::Button::with_label(&state.tr("解锁"));
     unlock_button.add_css_class("suggested-action");
-    lock_overlay.append(&lock_title);
-    lock_overlay.append(&unlock_button);
+    let lock_controls = column(16);
+    lock_controls.set_halign(gtk::Align::Center);
+    lock_controls.set_valign(gtk::Align::Center);
+    lock_controls.set_vexpand(true);
+    lock_controls.append(&lock_title);
+    lock_controls.append(&unlock_button);
+    lock_overlay.append(&lock_controls);
     let initially_locked = state.pref_bool("appLock") && crate::app::has_lock_pin();
     lock_overlay.set_visible(initially_locked);
     overlay.add_overlay(&lock_overlay);
@@ -971,6 +1102,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
             let dialog = gtk::Window::builder()
                 .transient_for(&parent)
                 .modal(true)
+                .destroy_with_parent(true)
                 .title(app.tr("解锁"))
                 .default_width(360)
                 .build();
@@ -985,8 +1117,37 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
             entry.set_placeholder_text(Some(&app.tr("应用锁 PIN")));
             let error = gtk::Label::new(None);
             error.add_css_class("error");
+            error.set_wrap(true);
+            error.set_accessible_role(gtk::AccessibleRole::Alert);
             let submit = gtk::Button::with_label(&app.tr("解锁"));
             submit.add_css_class("suggested-action");
+            submit.set_sensitive(false);
+            let button = submit.downgrade();
+            let feedback = error.clone();
+            entry.connect_changed(move |entry| {
+                feedback.set_text("");
+                if let Some(button) = button.upgrade() {
+                    button.set_sensitive(!entry.text().is_empty());
+                }
+            });
+            let button = submit.downgrade();
+            entry.connect_activate(move |_| {
+                if let Some(button) = button.upgrade().filter(|b| b.is_sensitive()) {
+                    button.emit_clicked();
+                }
+            });
+            let field = entry.clone();
+            dialog.connect_hide(move |_| field.set_text(""));
+            let cancel = gtk::EventControllerKey::new();
+            let target = dialog.downgrade();
+            cancel.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    if let Some(dialog) = target.upgrade() { dialog.close(); }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            dialog.add_controller(cancel);
             body.append(&entry);
             body.append(&error);
             body.append(&submit);
@@ -996,35 +1157,42 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
             let overlay_ref = overlay.clone();
             let locked_ref = locked.clone();
             let last_ref = last.clone();
-            let submit_button = submit.clone();
-            submit.connect_clicked(move |_| {
+            let field = entry.clone();
+            submit.connect_clicked(move |button| {
+                let entry = field.clone();
                 let pin = entry.text().as_str().to_owned();
                 let Some(dialog) = weak_dialog.upgrade() else {
                     return;
                 };
                 let error = error.clone();
-                let submit = submit_button.clone();
+                let submit = button.clone();
                 let app_ref = app_ref.clone();
                 let overlay_ref = overlay_ref.clone();
                 let locked_ref = locked_ref.clone();
                 let last_ref = last_ref.clone();
                 submit.set_sensitive(false);
+                entry.set_sensitive(false);
                 glib::spawn_future_local(async move {
                     let valid = gio::spawn_blocking(move || crate::app::verify_lock_pin(&pin))
                         .await
                         .unwrap_or(false);
-                    submit.set_sensitive(true);
+                    if !dialog.is_mapped() { return; }
                     if valid {
                         locked_ref.set(false);
                         overlay_ref.set_visible(false);
                         last_ref.set(Instant::now());
                         dialog.close();
                     } else {
+                        entry.set_sensitive(true);
+                        submit.set_sensitive(true);
+                        entry.grab_focus();
+                        entry.select_region(0, -1);
                         error.set_text(&app_ref.tr("PIN 不正确"));
                     }
                 });
             });
             dialog.present();
+            entry.grab_focus();
         });
     }
     {
@@ -1074,14 +1242,6 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         });
     }
 
-    let toast_box = row(10);
-    toast_box.add_css_class("park-toast");
-    toast_box.set_halign(gtk::Align::Center);
-    toast_box.set_valign(gtk::Align::End);
-    toast_box.set_margin_bottom(22);
-    toast_box.set_visible(false);
-    overlay.add_overlay(&toast_box);
-
     window.set_child(Some(&overlay));
 
     let shell = Rc::new(Shell {
@@ -1093,7 +1253,8 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         tabs: RefCell::new(HashMap::new()),
         tab_buttons: RefCell::new(HashMap::new()),
         toast_box,
-        toast_gen: Cell::new(0),
+        notices: notices::Notices::default(),
+        locked: lock_state.clone(),
         library: RefCell::default(),
     });
 
@@ -1112,34 +1273,100 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     let s = shell.clone();
     back.connect_clicked(move |_| s.pop());
 
-    for (tab, key, icon) in [
-        (Tab::Discover, "发现", "view-grid-symbolic"),
-        (Tab::Library, "书库", "starred-symbolic"),
-        (Tab::Downloads, "下载", "folder-download-symbolic"),
-        (Tab::Sites, "站点管理", "preferences-system-network-symbolic"),
-        (Tab::More, "更多", "view-more-symbolic"),
-    ] {
+    let nav_list = column(2);
+    let nav_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&nav_list)
+        .build();
+    sidebar.append(&nav_scroll);
+
+    {
+        let weak = Rc::downgrade(&shell);
+        drawer.connect_map(move |_| {
+            if let Some(s) = weak.upgrade() {
+                if let Some(btn) = s.tab_buttons.borrow().get(&s.active_tab.get()) { btn.grab_focus(); }
+            }
+        });
+        let menu = compact_nav.downgrade();
+        drawer.connect_closed(move |_| {
+            if let Some(btn) = menu.upgrade().filter(|b| b.is_mapped()) { btn.grab_focus(); }
+        });
+    }
+    let add_sidebar_tab = |target: &gtk::Box, tab: Tab, key: &str, icon: &str| {
         let s = shell.clone();
         let item = row(10);
         let img = gtk::Image::from_icon_name(icon);
         img.set_pixel_size(16);
         let text = gtk::Label::new(Some(&shell.tr(key)));
         text.set_xalign(0.0);
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
         item.append(&img);
         item.append(&text);
+        text.set_hexpand(true);
+        let mark = gtk::Image::from_icon_name("object-select-symbolic");
+        mark.set_pixel_size(16);
+        mark.set_opacity(0.);
+        mark.set_accessible_role(gtk::AccessibleRole::Presentation);
+        item.append(&mark);
         let btn = gtk::Button::builder().child(&item).build();
         btn.set_hexpand(false);
         btn.add_css_class("flat");
         btn.add_css_class("park-sidebar-row");
-        btn.connect_clicked(move |_| s.switch_tab(tab));
+        let pop = drawer.downgrade();
+        btn.connect_clicked(move |_| {
+            if let Some(pop) = pop.upgrade() { pop.popdown(); }
+            if !s.locked.get() { s.switch_tab(tab); }
+        });
         shell.tab_buttons.borrow_mut().insert(tab, btn.clone());
-        sidebar.append(&btn);
+        target.append(&btn);
+    };
+
+    let groups: &[(&str, &[(Tab, &str, &str)])] = &[
+        (
+            "浏览",
+            &[
+                (Tab::Discover, "发现", "view-grid-symbolic"),
+                (Tab::Rankings, "排行榜", "view-sort-descending-symbolic"),
+            ],
+        ),
+        (
+            "书库",
+            &[
+                (Tab::Library, "收藏", "starred-symbolic"),
+                (Tab::History, "历史", "document-open-recent-symbolic"),
+                (Tab::Subscriptions, "订阅", "mail-unread-symbolic"),
+                (Tab::Downloads, "下载", "folder-download-symbolic"),
+            ],
+        ),
+        (
+            "工具",
+            &[
+                (Tab::Reverse, "图片反搜", "image-x-generic-symbolic"),
+                (Tab::Tavern, "酒馆", "face-smile-symbolic"),
+                (Tab::More, "更多", "view-more-symbolic"),
+            ],
+        ),
+    ];
+
+    for (gi, (group_key, items)) in groups.iter().enumerate() {
+        if gi > 0 {
+            let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+            sep.set_margin_top(6);
+            sep.set_margin_bottom(2);
+            nav_list.append(&sep);
+        }
+        let header = gtk::Label::new(Some(&shell.tr(group_key)));
+        header.set_xalign(0.0);
+        header.add_css_class("park-sidebar-section");
+        nav_list.append(&header);
+        for &(tab, key, icon) in *items {
+            add_sidebar_tab(&nav_list, tab, key, icon);
+        }
     }
 
-    let sidebar_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar_spacer.set_vexpand(true);
-    sidebar.append(&sidebar_spacer);
     sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    add_sidebar_tab(&sidebar, Tab::Sites, "站点管理", "preferences-system-network-symbolic");
     {
         let s = shell.clone();
         let item = row(10);
@@ -1156,7 +1383,10 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         settings_side.set_hexpand(false);
         settings_side.add_css_class("flat");
         settings_side.add_css_class("park-sidebar-row");
+        let pop = drawer.downgrade();
         settings_side.connect_clicked(move |_| {
+            if let Some(pop) = pop.upgrade() { pop.popdown(); }
+            if s.locked.get() { return; }
             crate::settings::open(&s.window, s.app.clone());
         });
         sidebar.append(&settings_side);
@@ -1164,22 +1394,54 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
 
     let s = shell.clone();
     let search_quick = gtk::Button::from_icon_name("system-search-symbolic");
-    search_quick.set_tooltip_text(Some(&format!("{} (Ctrl+F)", shell.tr("搜索"))));
-    search_quick.connect_clicked(move |_| {
-        if let Some(page) = s.current_page() {
-            if let Some(f) = page.focus_search.borrow().clone() {
-                f();
-                return;
-            }
-        }
-        s.switch_tab(Tab::More);
-        if let Some(page) = s.current_page() {
-            if let Some(f) = page.focus_search.borrow().clone() {
-                f();
-            }
-        }
-    });
+    search_quick.set_tooltip_text(Some(&format!(
+        "{} (Ctrl+F)\n{} (Ctrl+K)", shell.tr("搜索"), shell.tr("在所有站点搜索标题")
+    )));
+    search_quick.connect_clicked(move |_| s.search(false));
     bar.pack_end(&search_quick);
+
+    {
+        let weak = Rc::downgrade(&shell);
+        let root = layout.downgrade();
+        let (menu, pop) = (compact_nav.clone(), drawer.clone());
+        let unlock = unlock_button.downgrade();
+        let update = move |_: &gtk::Box| {
+            let Some(shell) = weak.upgrade() else { return };
+            let locked = shell.locked.get();
+            if let Some(root) = root.upgrade() {
+                root.set_sensitive(!locked);
+                root.update_state(&[gtk::accessible::State::Hidden(locked)]);
+            }
+            if locked { pop.popdown(); }
+            sidebar_toggle.set_visible(!locked && !compact.get());
+            menu.set_visible(!locked && compact.get());
+            menu.set_sensitive(!locked);
+            search_quick.set_visible(!locked);
+            if locked {
+                shell.reset_notices();
+                shell.window.set_title(Some("HentaiPark"));
+                if let Some(button) = unlock.upgrade() { button.grab_focus(); }
+            } else {
+                shell.sync_header();
+            }
+        };
+        update(&lock_overlay);
+        lock_overlay.connect_visible_notify(update);
+
+        let private = Cell::new(shell.app.incognito());
+        let weak = Rc::downgrade(&shell);
+        let refresh: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(shell) = weak.upgrade() {
+                let value = shell.app.incognito();
+                if private.replace(value) != value {
+                    shell.reset_notices();
+                }
+            }
+        });
+        shell.app.media_privacy.borrow_mut().push(Rc::downgrade(&refresh));
+        // Keep the weak preference listener alive for this window's lifetime.
+        window.connect_is_active_notify(move |_| refresh());
+    }
 
     // Mouse Back button (button 8)
     let mouse_back = gtk::GestureClick::new();
@@ -1187,6 +1449,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     mouse_back.set_propagation_phase(gtk::PropagationPhase::Capture);
     let s = shell.clone();
     mouse_back.connect_pressed(move |g, _, _, _| {
+        if s.locked.get() { return; }
         s.pop();
         g.set_state(gtk::EventSequenceState::Claimed);
     });
@@ -1196,6 +1459,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
     let controller = gtk::EventControllerKey::new();
     let s = shell.clone();
     controller.connect_key_pressed(move |_, key, _, flags| {
+        if s.locked.get() { return glib::Propagation::Proceed; }
         let mods = flags
             & (gdk::ModifierType::CONTROL_MASK
                 | gdk::ModifierType::ALT_MASK
@@ -1206,14 +1470,6 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
 
         if alt && key == gdk::Key::Left {
             s.pop();
-            return glib::Propagation::Stop;
-        }
-        if none && key == gdk::Key::F11 {
-            if s.window.is_fullscreen() {
-                s.window.unfullscreen();
-            } else {
-                s.window.fullscreen();
-            }
             return glib::Propagation::Stop;
         }
         if none && key == gdk::Key::Escape {
@@ -1234,18 +1490,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         if ctrl {
             match key.to_unicode() {
                 Some('f' | 'F' | 'k' | 'K') => {
-                    if let Some(page) = s.current_page() {
-                        if let Some(f) = page.focus_search.borrow().clone() {
-                            f();
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                    s.switch_tab(Tab::More);
-                    if let Some(page) = s.current_page() {
-                        if let Some(f) = page.focus_search.borrow().clone() {
-                            f();
-                        }
-                    }
+                    s.search(matches!(key.to_unicode(), Some('k' | 'K')));
                     return glib::Propagation::Stop;
                 }
                 Some('r' | 'R') => {
@@ -1379,6 +1624,7 @@ pub fn open(application: &gtk::Application, state: Rc<App>) {
         glib::Propagation::Proceed
     });
 
+    updates::startup(shell.clone());
     sites::discover(shell);
     window.present();
 }

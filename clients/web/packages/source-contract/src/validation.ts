@@ -167,6 +167,20 @@ function names(value: unknown, field: string): asserts value is string[] {
 function validatePermissions(value: unknown, field: string, manifestDomains: string[], mode: 'network' | 'media' | 'image'): void {
   object(value, field);
   if (mode === 'network') {
+    if (value.endpoints !== undefined) {
+      array(value.endpoints, 'network.endpoints', 16);
+      const keys = new Set<string>(), origins = new Set<string>();
+      for (const endpoint of value.endpoints) {
+        object(endpoint, 'network.endpoint');
+        string(endpoint.key, 'network.endpoint.key', 64);
+        const url = parsedUrl(endpoint.origin, 'network.endpoint.origin', false);
+        urlBelongsTo(url, manifestDomains, 'network.endpoint.origin');
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(endpoint.key) || endpoint.origin !== url.origin ||
+            origins.has(url.origin) || keys.has(endpoint.key)) fail('invalid network endpoint');
+        origins.add(url.origin);
+        keys.add(endpoint.key);
+      }
+    }
     if (value.headers !== undefined) validateHeaders(value.headers);
     if (value.mode !== undefined && !['auto', 'browser', 'native'].includes(value.mode as string)) fail(`${field}.mode is invalid`);
     if (value.origin !== undefined) {

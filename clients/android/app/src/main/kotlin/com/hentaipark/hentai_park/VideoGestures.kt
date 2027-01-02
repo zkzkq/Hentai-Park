@@ -21,6 +21,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.OneShotPreDrawListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.PlayerView
@@ -54,6 +55,7 @@ internal class VideoGestures(
 
     private var playerView: PlayerView? = null
     private var gestureView: View? = null
+    private var cancelInput: ((releasing: Boolean) -> Unit)? = null
     private var boostPill: View? = null
     private var boostText: TextView? = null
     private var boostIcons: Array<ImageView>? = null
@@ -62,6 +64,7 @@ internal class VideoGestures(
         private set
     private var allowZoom = false
     private val xf = VideoTransform()
+    private var pendingReset: OneShotPreDrawListener? = null
     private var layerSizeWatcher: View.OnLayoutChangeListener? = null
     private var watchedLayer: View? = null
     private var resetPill: View? = null
@@ -90,9 +93,11 @@ internal class VideoGestures(
 
     fun videoLayer(pv: PlayerView): View = pv.findViewById(androidx.media3.ui.R.id.exo_content_frame) ?: pv
 
-    fun resetTransform() {
-        val pv = playerView ?: return
+    private fun resetTransform() {
+        pendingReset?.removeListener()
+        pendingReset = null
         xf.reset()
+        val pv = playerView ?: return
         val v = videoLayer(pv)
         v.animate().cancel()
         v.scaleX = 1f; v.scaleY = 1f; v.translationX = 0f; v.translationY = 0f
@@ -101,7 +106,23 @@ internal class VideoGestures(
         updateResetPill()
     }
 
-    fun setAllowZoom(allow: Boolean) { allowZoom = allow }
+    fun setFullscreen(active: Boolean) {
+        cancelInput?.invoke(false)
+        allowZoom = active
+        val layer = watchedLayer
+        if (active || layer == null || !layer.isAttachedToWindow || xf.isIdentity()) {
+            resetTransform()
+            return
+        }
+        // Compose updates the AndroidView before measuring its inline bounds.
+        // Never show the unzoomed frame at the old full-screen size.
+        layer.animate().cancel()
+        pendingReset = OneShotPreDrawListener.add(layer) {
+            pendingReset = null
+            resetTransform()
+        }
+        layer.invalidate()
+    }
 
     fun setSafeTop(px: Int) {
         if (safeTopPx == px) return
@@ -177,6 +198,8 @@ internal class VideoGestures(
     }
 
     fun reset() {
+        cancelInput?.invoke(true)
+        cancelInput = null
         resetBoost()
         onSeekScrub(false)
         ui.removeCallbacks(hideControls)
@@ -194,7 +217,7 @@ internal class VideoGestures(
         jumpTip = null
         vertTipView = null
         allowZoom = false
-        xf.reset()
+        resetTransform()
         layerSizeWatcher?.let { watchedLayer?.removeOnLayoutChangeListener(it) }
         layerSizeWatcher = null
         watchedLayer = null
@@ -442,18 +465,30 @@ internal class VideoGestures(
             seekTip.visibility = View.GONE
         }
 
-        fun abortSingleFinger(ev: MotionEvent) {
-            val cancel = MotionEvent.obtain(ev).also { it.action = MotionEvent.ACTION_CANCEL }
+        fun abortSingleFinger(releasing: Boolean = false) {
+            val now = SystemClock.uptimeMillis()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
             gestureDet.onTouchEvent(cancel)
             cancel.recycle()
             if (boosting) resetBoost()
-            endSeek(commit = false)
+            if (!releasing) endSeek(commit = false)
             if (dragMode == DRAG_BRIGHT || dragMode == DRAG_VOLUME) vertTip.visibility = View.GONE
             dragMode = DRAG_NONE
         }
 
+        // A layout change may swallow ACTION_UP or deliver it in the new coordinate space.
+        var waitForDown = false
+        cancelInput = { releasing ->
+            waitForDown = true
+            abortSingleFinger(releasing)
+            twoFinger = false
+            xform.cancel()
+            pv.parent?.requestDisallowInterceptTouchEvent(false)
+        }
         gv.setOnTouchListener { _, ev ->
             val action = ev.actionMasked
+            if (action == MotionEvent.ACTION_DOWN) waitForDown = false
+            else if (waitForDown) return@setOnTouchListener true
             // 留出系统边缘返回手势与通知栏/导航条安全死区
             if (action == MotionEvent.ACTION_DOWN) {
                 val topZone = (if (isFullscreen()) TOP_DEAD_ZONE_DP else 16f) * density
@@ -479,7 +514,7 @@ internal class VideoGestures(
                 // 第二指落下即整串交给双指变换，并撤销单指已开始的拖进度、亮度或音量。
                 if (!twoFinger && ev.pointerCount >= 2) {
                     twoFinger = true
-                    abortSingleFinger(ev)
+                    abortSingleFinger()
                 }
                 if (twoFinger) xform.onTouchEvent(ev)
             }
@@ -631,7 +666,7 @@ internal class VideoGestures(
         return pill
     }
 
-    /** 还原药丸：有缩放或旋转且控件可见时淡入，与控件同进同退。 */
+    /** 有缩放或旋转时，画面还原按钮随控件淡入淡出。 */
     private fun updateResetPill() {
         val pill = resetPill ?: return
         val show = !xf.isIdentity() && controllerShown
@@ -732,15 +767,9 @@ internal class VideoGestures(
     /** 画框尺寸变化（转屏、视频尺寸迟到、进出全屏）时复位变换，避免按旧几何偏心。 */
     private fun watchLayerSize(v: View) {
         layerSizeWatcher?.let { watchedLayer?.removeOnLayoutChangeListener(it) }
-        val l = View.OnLayoutChangeListener { view, left, top, right, bottom, oldL, oldT, oldR, oldB ->
+        val l = View.OnLayoutChangeListener { _, left, top, right, bottom, oldL, oldT, oldR, oldB ->
             val resized = (right - left != oldR - oldL) || (bottom - top != oldB - oldT)
-            if (resized && !xf.isIdentity()) {
-                xf.reset()
-                view.animate().cancel()
-                view.scaleX = 1f; view.scaleY = 1f; view.rotation = 0f
-                view.translationX = 0f; view.translationY = 0f
-                updateResetPill()
-            }
+            if (resized && !xf.isIdentity()) resetTransform()
         }
         v.addOnLayoutChangeListener(l)
         layerSizeWatcher = l

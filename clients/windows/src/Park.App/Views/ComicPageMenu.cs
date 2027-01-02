@@ -92,15 +92,12 @@ internal static class ComicPageMenu
             SelectionMode = ListViewSelectionMode.Multiple, ItemsSource = labels,
             Height = Math.Clamp(root.Size.Height - 320, 100, 420),
         };
-        var toggle = new Button { Content = L.Tr("全选") };
+        var toggle = Park.App.Theme.ParkKit.QuietButton(L.Tr("全选"));
         var content = new StackPanel { Spacing = 8 };
         content.Children.Add(toggle);
         content.Children.Add(list);
-        var dialog = new ContentDialog
-        {
-            XamlRoot = root, Title = L.Tr("批量复制"), Content = content,
-            PrimaryButtonText = L.Tr("复制"), CloseButtonText = L.Tr("取消"),
-        };
+        var dialog = Park.App.Theme.ParkKit.CreateDialog(root, L.Tr("批量复制"), content,
+            primary: L.Tr("复制"), close: L.Tr("取消"));
         toggle.Click += (_, _) =>
         {
             if (list.SelectedItems.Count == pages.Count) list.SelectedItems.Clear();
@@ -111,7 +108,7 @@ internal static class ComicPageMenu
             int count = list.SelectedItems.Count;
             dialog.IsPrimaryButtonEnabled = count > 0;
             dialog.PrimaryButtonText = $"{L.Tr("复制")} ({count})";
-            toggle.Content = count == pages.Count ? L.Tr("取消选择") : L.Tr("全选");
+            Park.App.Theme.ParkKit.SetTonalButtonLabel(toggle, count == pages.Count ? L.Tr("取消选择") : L.Tr("全选"));
         };
         list.SelectedIndex = current.Index;
         dialog.Opened += (_, _) => list.ScrollIntoView(list.SelectedItem);

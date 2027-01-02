@@ -82,10 +82,15 @@ internal static class SourceDirectoryView
         root.RowDefinitions.Add(new() { Height = GridLength.Auto });
         var parentTools = new FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 8 };
         var title = L.TranslatePlugin(site.Manifest.I18n, field.Label);
-        var search = new TextBox {
+        var search = new TextBox
+        {
             PlaceholderText = L.Tr("在{category}中搜索").Replace("{category}", title),
-            MinWidth = 130, Visibility = Visibility.Collapsed,
+            MinWidth = 130,
+            MaxWidth = 520,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Visibility = Visibility.Collapsed,
         };
+        search.Loaded += (_, _) => search.Width = double.NaN;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(search, search.PlaceholderText);
         var state = new StackPanel { Spacing = 6 };
         var header = new StackPanel { Spacing = 12, Margin = new Thickness(0, 0, 0, 8) };
@@ -101,14 +106,18 @@ internal static class SourceDirectoryView
         header.Children.Add(search);
         header.Children.Add(state);
         root.Children.Add(header);
-        var list = new ListView {
+        var list = new GridView
+        {
             SelectionMode = multi ? ListViewSelectionMode.Multiple : ListViewSelectionMode.None,
-            IsItemClickEnabled = !multi, DisplayMemberPath = nameof(FeedChoice.Label)
+            IsItemClickEnabled = !multi,
+            ItemTemplate = TranslatedChoice.Template,
         };
+        list.ItemsPanel = (ItemsPanelTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(
+            "<ItemsPanelTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><ItemsWrapGrid Orientation='Horizontal' ItemWidth='220' /></ItemsPanelTemplate>");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(list, title);
         Grid.SetRow(list, 1);
         root.Children.Add(list);
-        var actions = new FlowWrapPanel { HorizontalSpacing = 8, VerticalSpacing = 6 };
+        var actions = new FlowWrapPanel { BalanceActions = true, HorizontalSpacing = 8, VerticalSpacing = 8 };
         Grid.SetRow(actions, 2);
         root.Children.Add(actions);
         var confirm = ParkKit.PrimaryButton(L.Tr("查看结果"));
@@ -203,15 +212,14 @@ internal static class SourceDirectoryView
                     }
                     var labels = await DetailTagMenu.ReadChoicesAsync(site.Key, choices.Select(row => (option.Key, row.Label)), request.Token);
                     request.Token.ThrowIfCancellationRequested();
-                    var displayed = choices.Select(row => row with {
-                        Label = labels.GetValueOrDefault((option.Key, row.Label))
-                            ?? (option.Dynamic ? row.Label : L.TranslatePlugin(site.Manifest.I18n, row.Label))
-                    }).ToArray();
+                    var displayed = choices.Select(row => TranslatedChoice.Label(row,
+                        labels.GetValueOrDefault((option.Key, row.Label)), option.Dynamic,
+                        option.Dynamic ? row.Label : L.TranslatePlugin(site.Manifest.I18n, row.Label))).ToArray();
                     if (option == field) { originals = choices; rows = displayed; break; }
                     choices = displayed;
                     var picker = new ComboBox {
                         Header = L.TranslatePlugin(site.Manifest.I18n, option.Label), ItemsSource = choices,
-                        DisplayMemberPath = nameof(FeedChoice.Label), MinWidth = 140
+                        ItemTemplate = TranslatedChoice.Template, MinWidth = 140
                     };
                     var match = choices.FirstOrDefault(row => JsonNode.DeepEquals(row.Value, values[option.Key] ?? option.DefaultChoice));
                     picker.SelectedItem = match;

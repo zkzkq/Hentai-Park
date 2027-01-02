@@ -1,8 +1,9 @@
 Park.register({
-  key: 'catalog-toranoana', name: '虎之穴', version: '0.0.6', minAppVersion: '0.10.8',
+  key: 'catalog-toranoana', name: '虎之穴', version: '0.0.7', minAppVersion: '0.10.8',
   type: 'comic', category: 'doujin', metadataOnly: true,
   description: '排行榜与作品资料', homepage: 'https://ec.toranoana.jp/',
-  domains: ['toranoana.jp'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['toranoana.jp'], network: {endpoints: [{key: 'primary', origin: 'https://ec.toranoana.jp'}], vpnHint: true },
   imageHeaders: { Referer: 'https://ec.toranoana.jp/' },
   defaultFeed: 'catalog',
   feeds: [{key: 'catalog', label: '全部', options: [

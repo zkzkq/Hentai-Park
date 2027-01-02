@@ -1,9 +1,11 @@
 // 启动 Web 应用并订阅实例事件。验证完成由发起页面重读，避免全局刷新取消重试。
+import { requestTavernLeave } from './tavern-leave.js';
 import {
   StrictMode,
   Suspense,
   lazy,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -12,6 +14,7 @@ import {
   type FormEvent,
 } from 'react';
 import { createRoot } from 'react-dom/client';
+import { UpdateNotices } from './software-updates.js';
 import { ConfirmProvider, StatusMessage, ToastHost, applySeedTheme } from '@hentai-park/design-system';
 import { workIdentityKey } from '@hentai-park/domain-model';
 import { progressIndex } from './progress-index.js';
@@ -40,10 +43,11 @@ import {
   settingsSectionTitles,
   type Route,
 } from './app/app-context.js';
-import { AppLockGate } from './app-lock.js';
+import { TabChangesContext, useTabChanges } from './shared/tab-changes.js';
+import { AppLockGate, AppLocked } from './app-lock.js';
 import { forgetLastSearch } from './shared/recent-search.js';
 import { clearBrowseSessions, handleBrowseSessionEvent } from './browse-session-cache.js';
-import { NavigationIcon, categoryLabels, domainHref, domainOrder } from './browse-ui.js';
+import { NavigationIcon, categoryLabels, discoveryScope, domainHref, domainOrder, homeDomain, hiddenDomains } from './browse-ui.js';
 import { configureCoverCache } from './cover-image.js';
 import { DesktopBack, DesktopScrollTop } from './desktop-navigation.js';
 import { languageNames, pluginText, setLanguage, t, useLanguage } from './i18n.js';
@@ -51,8 +55,7 @@ import {
   consumeBackDismissForNavigation,
   downloadKey,
   recordInternalPush,
-  resolveThemePreference,
-  setThemeMode,
+  setThemePreference,
   sharedStateStore,
   usePageLifecycle,
   useScrollRestoration,
@@ -65,7 +68,7 @@ import { CommentLinkDestination } from './content-controls.js';
 import { PreferenceSettingsContext as PreferenceContext, PreferencesProvider, usePreferences } from './preferences.js';
 
 /* Route-level React.lazy code splitting for secondary/heavy views */
-const OfflinePage = lazy(() => import('./data-controls.js').then((m) => ({ default: m.OfflinePage })));
+const OfflinePage = lazy(() => import('./pages/reader-page.js').then((m) => ({ default: m.OfflinePage })));
 const DownloadsPage = lazy(() => import('./pages/downloads-page.js').then((m) => ({ default: m.DownloadsPage })));
 const LibraryPage = lazy(() => import('./pages/library-page.js').then((m) => ({ default: m.LibraryPage })));
 const SettingsPage = lazy(() => import('./settings-page.js').then((m) => ({ default: m.SettingsPage })));
@@ -86,13 +89,24 @@ const LogsPage = lazy(() => import('./pages/logs-and-licenses.js').then((m) => (
 const LicensesPage = lazy(() => import('./pages/logs-and-licenses.js').then((m) => ({ default: m.LicensesPage })));
 
 function SessionGate() {
+  useLanguage();
   const [session, setSession] = useState<Session>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [token, setToken] = useState('');
+  const [username, setUsername] = useState('');
   const [ageConfirmed, setAgeConfirmed] = useState<boolean>();
   const [initialSettings, setInitialSettings] = useState<Record<string, unknown>>();
   const [check, setCheck] = useState(0);
+  const theme = useThemeMode();
+  const onboarding = initialSettings && initialSettings.onboardingCompleted !== true && initialSettings.onboarded !== true;
+  const showApp = session?.authenticated && !session.locked && ageConfirmed && !onboarding;
+
+  useLayoutEffect(() => {
+    if (showApp) return;
+    document.documentElement.dataset.theme = theme;
+    applySeedTheme(initialSettings?.seedColor as number | string | undefined, theme);
+  }, [showApp, theme, initialSettings]);
 
   useEffect(() => {
     const recheck = () => setCheck((value) => value + 1);
@@ -102,6 +116,7 @@ function SessionGate() {
 
   useEffect(() => {
     if (!session?.authenticated) {
+      setThemePreference('system');
       setAgeConfirmed(undefined);
       setInitialSettings(undefined);
       return;
@@ -113,10 +128,7 @@ function SessionGate() {
       .then(async (value) => {
         await setLanguage(String(value.settings.language ?? ''));
         if (live) {
-          const mode = resolveThemePreference(value.settings.theme);
-          document.documentElement.dataset.theme = mode;
-          setThemeMode(mode);
-          applySeedTheme(value.settings.seedColor as number | string | undefined, mode);
+          setThemePreference(value.settings.theme);
           setInitialSettings(value.settings);
           setAgeConfirmed(value.settings.ageConfirmed === true);
         }
@@ -147,24 +159,29 @@ function SessionGate() {
       .catch((reason) => setError(errorMessage(reason)));
   }, []);
 
+  useEffect(refresh, [refresh]);
+
   useEffect(() => {
-    refresh();
-    const expire = () =>
-      setSession((value) => (value ? { ...value, authenticated: false } : { sessionId: '', mode: 'server', authenticated: false }));
+    const expire = () => {
+      setToken('');
+      setUsername('');
+      setSession(value => value ? { ...value, authenticated: false, username: undefined } : undefined);
+      if (session?.mode === 'server') refresh();
+    };
     window.addEventListener('hp:unauthorized', expire);
     window.addEventListener('hp:retry-read', refresh);
     return () => {
       window.removeEventListener('hp:unauthorized', expire);
       window.removeEventListener('hp:retry-read', refresh);
     };
-  }, [refresh]);
+  }, [refresh, session?.mode]);
 
   const login = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     setError(undefined);
     try {
-      const value = await api.session.login(token);
+      const value = await api.session.login(token, session?.hasAccount ? username.trim() : undefined);
       setToken('');
       setSession(value);
     } catch (reason) {
@@ -181,8 +198,7 @@ function SessionGate() {
       </AppLockGate>
     );
   }
-  if (session?.authenticated && ageConfirmed === true && initialSettings &&
-      initialSettings.onboardingCompleted !== true && initialSettings.onboarded !== true) {
+  if (session?.authenticated && ageConfirmed && initialSettings && onboarding) {
     return (
       <WebOnboarding
         initial={initialSettings}
@@ -191,7 +207,7 @@ function SessionGate() {
       />
     );
   }
-  if (session?.authenticated && ageConfirmed === true) {
+  if (showApp) {
     return (
       <PreferencesProvider key={session.sessionId}>
         <AppLockGate initialLocked={session.locked === true}>
@@ -229,7 +245,7 @@ function SessionGate() {
           {error ? (
             <StatusMessage tone="danger" title={t('读取或确认失败')}>
               {error}
-              <button className="chip" onClick={refresh}>
+              <button className="chip" onClick={() => { setError(undefined); setCheck(value => value + 1); }}>
                 {t('重试')}
               </button>
             </StatusMessage>
@@ -250,8 +266,12 @@ function SessionGate() {
         {!session ? <p className="session-help">{t('请确认实例已启动且当前地址可访问。')}</p> : null}
         {session ? (
           <form onSubmit={(e) => void login(e)}>
+            {session.hasAccount && <label>{t('用户名')}
+              <input autoComplete="username" required maxLength={64} value={username}
+                onChange={event => setUsername(event.target.value)} />
+            </label>}
             <label>
-              {t('实例访问凭据')}
+              {session.hasAccount ? t('密码') : t('实例访问凭据')}
               <input
                 type="password"
                 value={token}
@@ -268,6 +288,7 @@ function SessionGate() {
         {error ? (
           <StatusMessage tone="danger" title={t('连接或认证失败')}>
             {error}
+            {!session && <button className="chip" onClick={refresh}>{t('重试')}</button>}
           </StatusMessage>
         ) : null}
       </section>
@@ -284,12 +305,15 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ message: string; categories: string[] } | null>(null);
   const [blur, setBlur] = useState(initial.coverBlur === true);
+  const [showContinueShelf, setContinueShelf] = useState(initial.showContinueShelf !== false);
+  const [showHistoryTab, setHistoryTab] = useState(initial.showHistoryTab === true);
   const [lock, setLock] = useState(initial.appLockEnabled === true);
   const [hasPin, setHasPin] = useState(Boolean(session.hasPin));
   const [pin, setPin] = useState('');
   const [pinError, setPinError] = useState('');
   const showPin = lock && !hasPin;
   const needsPin = showPin && (!session.hasInstanceCredential || pin.length > 0);
+  const shortPin = needsPin && pin.trim().length < 4;
   const [categories, setCategories] = useState<string[]>(() => {
     const saved = initial.homeCategories;
     const selected = Array.isArray(saved) ? domainOrder.filter((key) => saved.includes(key)) : [];
@@ -297,6 +321,7 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
   });
 
   const continuePrivacy = async () => {
+    if (busy || shortPin) return;
     if (needsPin) {
       setBusy(true);
       try {
@@ -320,6 +345,8 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
     try {
       await api.updateSettings({
         coverBlur: blur,
+        showContinueShelf,
+        showHistoryTab,
         appLockEnabled: lock,
         homeCategories: nextCategories,
         onboardingCompleted: true,
@@ -347,7 +374,21 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
           <h1 ref={heading} tabIndex={-1}>{step === 'privacy' ? t('隐私与安全') : t('首页内容')}</h1>
           {step === 'privacy' ? (
             <>
-              <p>{t('先确认封面和应用锁偏好，之后可在“我的”中随时修改。')}</p>
+              <p>{t('之后可在设置中修改封面和应用锁偏好。')}</p>
+              <fieldset className="history-choices">
+                <legend>{t('历史记录显示位置')}</legend>
+                <label className="settings-toggle">
+                  <span>{t('在发现页显示「继续看」')}</span>
+                  <input type="checkbox" role="switch" checked={showContinueShelf} disabled={busy}
+                    onChange={event => setContinueShelf(event.target.checked)} />
+                </label>
+                <label className="settings-toggle">
+                  <span>{t('在收藏中显示「历史」页签')}</span>
+                  <input type="checkbox" role="switch" checked={showHistoryTab} disabled={busy}
+                    onChange={event => setHistoryTab(event.target.checked)} />
+                </label>
+                <small>{t('窄屏时可在收藏和历史之间切换，宽屏时历史始终在侧栏中。')} {t('以后可在设置的「收藏与下载」中修改。')}</small>
+              </fieldset>
               <label className="settings-toggle">
                 <span>{t('模糊封面')}</span>
                 <input type="checkbox" role="switch" checked={blur} disabled={busy} onChange={(event) => setBlur(event.target.checked)} />
@@ -361,12 +402,17 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
                 }} />
               </label>
               {showPin && (
-                <label>
-                  {t('设置应用锁 PIN（推荐）')}
-                  <input type="password" autoComplete="new-password" minLength={4} maxLength={64}
+                <div className="lock-pin-field">
+                  <label htmlFor="setup-pin">{session.hasInstanceCredential ? t('设置应用锁 PIN（推荐）') : t('应用锁 PIN（必填）')}</label>
+                  <input id="setup-pin" type="password" autoComplete="new-password" required={!session.hasInstanceCredential}
+                    minLength={4} maxLength={64} aria-describedby="setup-pin-hint"
+                    aria-invalid={pin.length > 0 && shortPin}
                     placeholder={t('至少 4 位字符')} value={pin} disabled={busy}
-                    onChange={(event) => setPin(event.target.value)} />
-                </label>
+                    onChange={(event) => { setPin(event.target.value); setPinError(''); }} />
+                  <small id="setup-pin-hint" aria-live="polite">
+                    {session.hasInstanceCredential && !pin ? t('留空时，使用实例访问凭据解锁。') : t('应用锁 PIN 至少需要 4 个字符。')}
+                  </small>
+                </div>
               )}
             </>
           ) : (
@@ -418,7 +464,7 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
           ) : null}
           <div className="action-row">
             {step === 'privacy' ? (
-              <button className="primary-link" disabled={busy || (needsPin && pin.trim().length < 4)} onClick={() => void continuePrivacy()}>
+              <button className="primary-link" disabled={busy || shortPin} onClick={() => void continuePrivacy()}>
                 {t('继续')}
               </button>
             ) : (
@@ -455,6 +501,7 @@ function BrowserProgress() {
 }
 
 function App({ mode: _mode }: { mode: Session['mode'] }) {
+  const locked = useContext(AppLocked);
   const language = useLanguage();
   const preferences = usePreferences();
   const sourceNameVersion = useServerVersion(['plugin.installed','account.updated','sync.required']);
@@ -502,26 +549,24 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   const [location, setLocation] = useState(currentRoute());
   const shared = useSharedState();
   const theme = useThemeMode();
-  const themePreference = useRef<unknown>(preferences.settings.theme);
-  themePreference.current = preferences.settings.theme;
   const [mobileOpen, setMobileOpen] = useState(false);
   const [readingCollapsed, setReadingCollapsed] = useState(true);
   const [navigationCollapsed, setNavigationCollapsed] = useState(() => {
     try {
-      return localStorage.getItem('hp:desktop-navigation-collapsed') === 'true';
+      const saved = localStorage.getItem('hp:desktop-navigation-collapsed');
+      return saved === null ? matchMedia('(max-height: 540px)').matches : saved === 'true';
     } catch {
       return false;
     }
   });
 
   const setTheme = (next: 'light' | 'dark') => {
-    const previous = theme;
-    setThemeMode(next);
+    const previous = setThemePreference(next);
     void api
       .updateSettings({ theme: next })
-      .then((result) => setThemeMode(resolveThemePreference(result.settings.theme)))
+      .then((result) => setThemePreference(result.settings.theme))
       .catch((error) => {
-        setThemeMode(previous);
+        setThemePreference(previous);
         window.dispatchEvent(new CustomEvent('hp:sync-error', { detail: errorMessage(error) }));
       });
   };
@@ -557,27 +602,61 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     return () => window.removeEventListener('hp:sync-error', handler);
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && mobileOpen) {
-        setMobileOpen(false);
-        document.getElementById('navigation-toggle')?.focus();
+  const returnFocus = useRef<'toggle' | 'sidebar' | null>(null);
+  const closeNavigation = useCallback((target: 'toggle' | 'sidebar' = 'toggle') => {
+    returnFocus.current = target;
+    setMobileOpen(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    const drawer = document.getElementById('mobile-navigation');
+    if (locked || !drawer) {
+      returnFocus.current = null;
+      if (mobileOpen) setMobileOpen(false);
+      return;
+    }
+    if (!mobileOpen) {
+      const target = returnFocus.current;
+      returnFocus.current = null;
+      if (target && !document.querySelector('dialog:modal')) {
+        const element = target === 'toggle' ? document.getElementById('navigation-toggle') :
+          drawer.querySelector<HTMLElement>('[aria-current="page"]') ?? drawer.querySelector<HTMLElement>('.brand');
+        element?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const wide = matchMedia('(min-width: 840px)');
+    const resize = () => { if (wide.matches) closeNavigation('sidebar'); };
+    resize();
+    if (!wide.matches && !document.querySelector('dialog:modal')) {
+      drawer.scrollTop = 0;
+      drawer.querySelector<HTMLButtonElement>('.nav-close')?.focus({ preventScroll: true });
+    }
+    const trap = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || document.querySelector('dialog:modal')) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeNavigation();
+      } else if (event.key === 'Tab') {
+        const links = Array.from(drawer.querySelectorAll<HTMLElement>('a[href], button, summary, [tabindex]'))
+          .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length &&
+            getComputedStyle(el).visibility === 'visible');
+        const index = links.indexOf(document.activeElement as HTMLElement);
+        if (index < 0 || (event.shiftKey ? index === 0 : index === links.length - 1)) {
+          event.preventDefault();
+          links[event.shiftKey ? links.length - 1 : 0]?.focus();
+        }
+      } else if (event.key === '/' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k')) {
+        event.preventDefault();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileOpen]);
-
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const drawer = document.getElementById('mobile-navigation');
-    drawer?.querySelector<HTMLButtonElement>('.nav-close')?.focus({ preventScroll: true });
-    if (drawer) drawer.scrollTop = 0;
-    const wide = matchMedia('(min-width: 840px)');
-    const dismiss = () => setMobileOpen(false);
-    wide.addEventListener('change', dismiss);
-    return () => wide.removeEventListener('change', dismiss);
-  }, [mobileOpen]);
+    wide.addEventListener('change', resize);
+    window.addEventListener('keydown', trap, true);
+    return () => {
+      wide.removeEventListener('change', resize);
+      window.removeEventListener('keydown', trap, true);
+    };
+  }, [mobileOpen, locked, closeNavigation]);
 
   const currentPath = location.split('?')[0]!.split('#')[0]!;
   const browsePage = /^\/(discover)?$/.test(currentPath)
@@ -585,10 +664,27 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     : currentPath === '/sites' ? 'domain' : /^\/(domain|source|work|post)\//.exec(currentPath)?.[1];
   const isConsuming = /^\/(?:read|watch|offline)\//.test(currentPath);
   const sidebarCollapsed = isConsuming ? readingCollapsed : navigationCollapsed;
+  const sidebarDomains = useMemo(() => {
+    const settings = preferences.settings;
+    const grouping = settings.homeSourceDomains as Record<string, string> | undefined;
+    const available = new Set((sourceNameState.data ?? [])
+      .filter(item => item.installed !== false && item.enabled && !item.manifest?.metadataOnly &&
+        !item.manifest?.reverseSearchOnly && !item.manifest?.rankingOnly)
+      .map(item => homeDomain(item, grouping)));
+    const params = new URLSearchParams(browsePage === 'home' || browsePage === 'domain' ? window.location.search : '');
+    const { orderedDomains, dimension, media } = discoveryScope(settings, params);
+    const query = new URLSearchParams();
+    if (dimension !== 'all') query.set('dimension', dimension);
+    if (media !== 'all') query.set('media', media);
+    return orderedDomains.filter(id => available.has(id)).map(id => ({
+      id, href: domainHref(id) + (query.size ? '?' + query : ''),
+    }));
+  }, [preferences.settings, sourceNameState.data, browsePage, location]);
+  const isFavoritesRoot = currentPath === '/library' && new URLSearchParams(window.location.search).get('view') !== 'recent';
   const isKeepAliveRoot =
     currentPath === '/' ||
     currentPath === '/discover' ||
-    currentPath === '/library' ||
+    isFavoritesRoot ||
     currentPath === '/downloads' ||
     currentPath === '/settings';
 
@@ -664,7 +760,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
         if (settings) {
           void setLanguage(String(settings.settings.language ?? '')).catch((error) => setSyncError(errorMessage(error)));
           configureCoverCache(Number(settings.settings.cacheLimitMb ?? 1024));
-          setThemeMode(resolveThemePreference(settings.settings.theme));
+          setThemePreference(settings.settings.theme);
         }
         if (downloads || settings) {
           sharedStateStore.setState({
@@ -693,13 +789,6 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
         if (pending.size && live && !timer) void refresh([]);
       }
     };
-
-    const colorScheme = matchMedia('(prefers-color-scheme: dark)');
-    const themeChanged = () => {
-      if (themePreference.current === 'system') setThemeMode(resolveThemePreference('system'));
-    };
-    colorScheme.addEventListener('change', themeChanged);
-    window.addEventListener('languagechange', themeChanged);
 
     const changedTypes = new Set<string>();
     const seenCollections = new Set<string>();
@@ -777,8 +866,6 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
 
     return () => {
       live = false;
-      colorScheme.removeEventListener('change', themeChanged);
-      window.removeEventListener('languagechange', themeChanged);
       window.removeEventListener('hp:invalidate', invalidateBrowse);
       if (timer) clearTimeout(timer);
       stop();
@@ -796,7 +883,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   ) {
     rootDestinations.current['/discover'] = location;
   }
-  if (currentPath === '/library' || currentPath === '/downloads') {
+  if (isFavoritesRoot || currentPath === '/downloads') {
     rootDestinations.current[currentPath] = location;
   }
 
@@ -805,12 +892,15 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     const path = location.split('?')[0]!.split('#')[0]!;
     if (previousPath.current !== path) {
       previousPath.current = path;
+      // An already mounted settings index focuses its search field during layout.
+      if (path === '/settings' && document.activeElement?.matches('.settings-search')) return;
       if (!location.includes('#')) document.getElementById('page-content')?.focus({ preventScroll: true });
     }
   }, [location]);
 
   // Keep the full private search in React only. Back/forward and reload open a blank search.
   const privateSearch = shared.incognito === true || preferences.settings.incognito === true;
+  const { changes, epoch } = useTabChanges(privateSearch, locked);
   useLayoutEffect(() => {
     if (!privateSearch) return;
     const state = window.history.state ?? {};
@@ -838,27 +928,39 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     const internal = to;
     const query = privateSearch && to.startsWith('/search?') ? new URLSearchParams(to.slice(8)) : null;
     const search = query && (query.get('mode') !== 'reverse' || query.has('q'));
-    if (to === currentRoute() && !(privateSearch && to === '/search')) return;
-    if (search) to = '/search';
-    if (!window.dispatchEvent(new CustomEvent('hp:before-navigate', { cancelable: true }))) return;
-    if (consumeBackDismissForNavigation(replace)) {
-      // 弹层已经占了一次历史记录。进入目标后，后退应直接抵达打开弹层的页面。
-      window.history.replaceState({ hpFrom: currentRoute() }, '', to);
-    } else if (replace) {
-      const previous = window.history.state?.hpFrom;
-      const samePath = to.split(/[?#]/, 1)[0] === window.location.pathname;
-      window.history.replaceState(samePath && previous ? { hpFrom: previous } : {}, '', to);
-    } else {
-      recordInternalPush();
-      window.history.pushState({ hpFrom: currentRoute() }, '', to);
+    if (to === currentRoute() && !(privateSearch && to === '/search')) {
+      setMobileOpen(false);
+      document.getElementById('navigation-toggle')?.focus({ preventScroll: true });
+      return;
     }
-    setLocation(internal);
-    setMobileOpen(false);
+    if (search) to = '/search';
+    requestTavernLeave(() => {
+      if (!window.dispatchEvent(new CustomEvent('hp:before-navigate', { cancelable: true }))) return;
+      const list = window.history.state?.playbackList;
+      const keepList = list && (to.startsWith('/watch/') || (replace && to.startsWith('/source/')));
+      if (consumeBackDismissForNavigation(replace)) {
+        // 弹层已经占了一次历史记录。进入目标后，后退应直接抵达打开弹层的页面。
+        window.history.replaceState({ hpFrom: currentRoute() }, '', to);
+      } else if (replace) {
+        const previous = window.history.state?.hpFrom;
+        const path = to.split(/[?#]/, 1)[0]!;
+        const samePath = path === window.location.pathname;
+        const sameSeries = path.startsWith('/watch/') && (keepList || path.slice(0, path.lastIndexOf('/')) ===
+          window.location.pathname.slice(0, window.location.pathname.lastIndexOf('/')));
+        window.history.replaceState((samePath || sameSeries) && previous ? { hpFrom: previous } : {}, '', to);
+      } else {
+        recordInternalPush();
+        window.history.pushState({ hpFrom: currentRoute() }, '', to);
+      }
+      if (keepList) window.history.replaceState({...window.history.state, playbackList: list}, '');
+      setLocation(internal);
+      setMobileOpen(false);
+    });
   }, [privateSearch]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || locked || mobileOpen || document.querySelector('dialog:modal')) return;
       const target = event.target as HTMLElement | null;
       const editable =
         target instanceof HTMLInputElement ||
@@ -870,27 +972,34 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       if (!isCtrlK && !isSlash) return;
       if (isConsuming) return;
       event.preventDefault();
-      const input = document.querySelector<HTMLInputElement>(
+      const input = Array.from(document.querySelectorAll<HTMLInputElement>(
         '#page-content input[type="search"], #page-content .search-box input',
-      );
-      if (input && input.offsetParent !== null) {
+      )).find(element => !element.disabled && element.getClientRects().length > 0);
+      if (input) {
         input.focus();
         input.select();
-      } else {
+      } else if (window.location.pathname !== '/search') {
         navigate('/search');
+        if (window.location.pathname === '/search') {
+          window.history.replaceState({ ...window.history.state, focusSearch: true }, '');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isConsuming, navigate]);
+  }, [isConsuming, locked, mobileOpen, navigate]);
 
   const active = window.location.pathname.startsWith('/offline/')
     ? '/downloads'
     : window.location.pathname.startsWith('/search')
-      ? '/search'
+      ? new URLSearchParams(window.location.search).get('mode') === 'reverse'
+        ? '/reverse-search'
+        : '/search'
       : routes.find((route) => window.location.pathname.startsWith(route.path))?.path ?? '/discover';
 
-  const rootNavigation =
+  const embeddedHistory = active === '/history' && preferences.settings.showHistoryTab === true &&
+    new URLSearchParams(window.location.search).get('from') === 'library';
+  const rootNavigation = embeddedHistory ||
     /^\/(?:discover|domain(?:\/[^/?#]+)?|library|downloads|settings)?(?:[?#]|$)/.test(location) &&
     !(window.location.pathname === '/settings' && new URLSearchParams(window.location.search).has('section'));
 
@@ -901,21 +1010,17 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
           <SourceNames.Provider value={sourceNames}>
             <CategoryCatalog.Provider value={categoryCatalog}>
             <CollectionCatalog.Provider value={collection}>
+            <TabChangesContext.Provider value={changes}>
             <div
               data-navigation-collapsed={sidebarCollapsed}
               data-browse={browsePage}
               className={'app-shell' + (rootNavigation ? ' has-root-navigation' : '') + (isConsuming ? ' is-consuming' : '')}
             >
-              {mobileOpen && <div className="nav-scrim" aria-hidden="true" onClick={() => {
-                setMobileOpen(false);
-                document.getElementById('navigation-toggle')?.focus();
-              }} />}
+              <a className="skip-link" inert={mobileOpen} tabIndex={0} href="#page-content">{t('跳到页面内容')}</a>
+              {mobileOpen && <div className="nav-scrim" aria-hidden="true" onClick={() => closeNavigation()} />}
               <aside
-                onBlur={(event) => {
-                  if (mobileOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) {
-                    setMobileOpen(false);
-                  }
-                }}
+                role={mobileOpen ? 'dialog' : undefined}
+                aria-modal={mobileOpen || undefined}
                 id="mobile-navigation"
                 className={'sidebar ' + (mobileOpen ? 'mobile-open' : '')}
                 aria-label={t('主导航')}
@@ -923,10 +1028,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                 {mobileOpen ? (
                   <button
                     className="chip nav-close" aria-label={t('关闭导航')}
-                    onClick={() => {
-                      setMobileOpen(false);
-                      document.getElementById('navigation-toggle')?.focus();
-                    }}
+                    onClick={() => closeNavigation()}
                   >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
                   </button>
@@ -941,46 +1043,35 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                 </a>
                 <nav>
                   {[
-                    { label: '主导航', paths: ['/discover', '/library', '/downloads', '/settings'] },
-                    { label: '更多', paths: ['/search', '/tavern', '/sites', '/history', '/subscriptions', '/sources'] },
+                    { label: '浏览', paths: ['/discover', '/search', '/sites', '/rankings'] },
+                    { label: '书库', paths: ['/library', '/history', '/downloads', '/subscriptions'] },
+                    { label: '工具', paths: ['/reverse-search', '/tavern'] },
+                    { label: '管理', paths: ['/sources', '/settings'], manage: true },
                   ].map((group) => (
-                    <section className="navigation-group" key={group.label}>
+                    <section className={'navigation-group' + (group.manage ? ' navigation-group-manage' : '')} key={group.label}>
                       <span className="nav-heading">{t(group.label)}</span>
                       {group.paths.map((path) => {
                         const route = routes.find((item) => item.path === path)!;
-                        return <NavLink key={path} route={route} active={active === path} navigate={navigate} />;
+                        return <NavLink key={path} route={route} active={active === path && (!currentPath.startsWith('/domain/') || sidebarCollapsed)} navigate={navigate} />;
                       })}
+                      {group.label === '浏览' && sidebarDomains.length > 0 && (
+                        <details className="navigation-domains" open={currentPath.startsWith('/domain/')}>
+                          <summary><NavigationIcon name="grid" />{t('内容分类')}</summary>
+                          {sidebarDomains.map(({ id, href }) => (
+                            <a key={id} className="nav-link" href={href}
+                              aria-current={currentPath === domainHref(id) ? 'page' : undefined}
+                              onClick={event => navigateClick(event, navigate, href)}>
+                              {t(categoryLabels[id] ?? id)}
+                            </a>
+                          ))}
+                        </details>
+                      )}
                     </section>
                   ))}
                 </nav>
-                <div className="sidebar-footer desktop-preferences">
-                  <div className="desktop-theme-options" role="group" aria-label={t('主题')}>
-                    {(['light', 'dark'] as const).map((optionTheme) => (
-                      <button
-                        key={optionTheme}
-                        type="button"
-                        aria-pressed={theme === optionTheme}
-                        onClick={() => setTheme(optionTheme)}
-                      >
-                        {t(optionTheme === 'light' ? '浅色' : '深色')}
-                      </button>
-                    ))}
-                  </div>
-                  <a
-                    className="desktop-language"
-                    title={t('界面语言')}
-                    href="/settings?section=appearance"
-                    onClick={(event) => navigateClick(event, navigate, '/settings?section=appearance')}
-                  >
-                    {languageNames[language]}
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-                      <path d="m9 5 7 7-7 7" />
-                    </svg>
-                  </a>
-                </div>
               </aside>
 
-              <div className="main-column">
+              <div className="main-column" inert={mobileOpen}>
                 <header className="topbar">
                   <button
                     type="button"
@@ -1050,9 +1141,6 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                 </header>
 
                 <main id="main-content" className="content">
-                  <a className="skip-link" href="#page-content">
-                    {t('跳到页面内容')}
-                  </a>
                   {syncError || collection.error ? (
                     <StatusMessage tone="danger" title={t('状态同步失败')}>
                       {syncError || errorMessage(collection.error)}
@@ -1073,24 +1161,27 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                   ) : null}
                   <div id="page-content" tabIndex={-1}>
                     <DesktopBack location={location} navigate={navigate} />
-                    <RouterSwitch location={location} navigate={navigate} incognito={shared.incognito} />
+                    <RouterSwitch location={location} favoritesHref={rootDestinations.current['/library'] ?? '/library'} navigate={navigate} incognito={shared.incognito} />
                     <DesktopScrollTop location={location} />
                     <BrowserProgress />
                   </div>
                 </main>
               </div>
               {rootNavigation ? (
-                <MobileNav
+                <MobileNav inert={mobileOpen}
                   destinations={rootDestinations.current}
-                  active={active === '/subscriptions' ? '/discover' : active}
+                  active={embeddedHistory ? '/library' : active === '/subscriptions' ? '/discover' : active}
                   navigate={navigate}
                 />
               ) : null}
             </div>
+            </TabChangesContext.Provider>
             </CollectionCatalog.Provider>
             </CategoryCatalog.Provider>
           </SourceNames.Provider>
         </SourceCatalog.Provider>
+        {!locked && !privateSearch && <UpdateNotices navigate={navigate} plugins={preferences.settings.autoSourceUpdates !== false ? sourceNameState.data : undefined} />}
+        {!locked && <ToastHost key={String(privateSearch) + ':' + epoch} />}
       </PreferenceContext.Provider>
     </AppNavigate.Provider>
   );
@@ -1110,18 +1201,23 @@ function LocationTrail({
   const nested = ['source', 'work', 'read', 'watch', 'channel', 'post', 'album'].includes(parts[1] ?? '');
   const source = nested ? decodeURIComponent(parts[2] ?? '') : '';
   const state = useAsync(() => (source ? api.source(source) : Promise.resolve(undefined)), [source]);
-  const category = parts[1] === 'domain' ? decodeURIComponent(parts[2] ?? '') : String(state.data?.manifest?.category ?? '');
+  const { settings } = usePreferences();
+  const grouping = settings.homeSourceDomains as Record<string, string> | undefined;
+  const domain = parts[1] === 'domain' ? decodeURIComponent(parts[2] ?? '') :
+    grouping?.[source] ?? String(state.data?.manifest?.category ?? '');
+  const category = hiddenDomains(settings).includes(domain) ? '' : domain;
   const settingsSection = path === '/settings' ? new URLSearchParams(location.split('?')[1] ?? '').get('section') : null;
   const settingsTitle =
     settingsSection && Object.hasOwn(settingsSectionTitles, settingsSection)
       ? settingsSectionTitles[settingsSection as keyof typeof settingsSectionTitles]
       : undefined;
   const label =
+    (path === '/library' && new URLSearchParams(window.location.search).get('view') === 'recent' ? '收藏更新' : undefined) ??
     settingsTitle ??
     routes.find((route) => route.path === path)?.label ??
     (
       {
-        domain: categoryLabels[category] ?? category,
+        domain: category ? categoryLabels[category] ?? category : '发现',
         source: String(state.data?.manifest?.name ?? source),
         work: '作品详情',
         read: '阅读',
@@ -1251,21 +1347,23 @@ function NavLink({ route, active, navigate }: { route: Route; active: boolean; n
 }
 
 function MobileNav({
+  inert,
   active,
   navigate,
   destinations,
 }: {
+  inert: boolean;
   active: string;
   navigate: (to: string) => void;
   destinations: Record<string, string>;
 }) {
   return (
-    <nav className="mobile-nav" aria-label={t('移动端导航')}>
+    <nav className="mobile-nav" inert={inert} aria-label={t('移动端导航')}>
       {[
         { path: '/discover', label: '发现' },
         { path: '/library', label: '收藏' },
         { path: '/downloads', label: '下载' },
-        { path: '/settings', label: '我的' },
+        { path: '/settings', label: '设置' },
       ].map((route) => (
         <NavLink
           key={route.path}
@@ -1280,19 +1378,22 @@ function MobileNav({
 
 function RouterSwitch({
   location,
+  favoritesHref,
   navigate,
   incognito,
 }: {
   location: string;
   navigate: (to: string, replace?: boolean) => void;
   incognito?: boolean;
+  favoritesHref: string;
 }) {
   const [path, search] = location.split('#')[0]!.split('?');
   const params = new URLSearchParams(search?.split('#')[0]);
   const query = params.get('q') ?? '';
 
   const isDiscoverRoot = path === '/' || path === '/discover';
-  const isLibraryRoot = path === '/library';
+  const isUpdates = path === '/library' && params.get('view') === 'recent';
+  const isLibraryRoot = path === '/library' && !isUpdates;
   const isDownloadsRoot = path === '/downloads';
   const isSettingsRoot = path === '/settings';
 
@@ -1326,7 +1427,7 @@ function RouterSwitch({
           <Suspense fallback={<PageLoading />}>
             <LibraryPage
               navigate={navigate}
-              view={params.get('view') === 'recent' ? 'recent' : 'favorites'}
+              view="favorites"
               category={params.get('category') ?? ''}
             />
           </Suspense>
@@ -1355,8 +1456,10 @@ function RouterSwitch({
             <GameDownloadRecovery />
           ) : path === '/sites' ? (
             <DiscoverPage sitesOnly navigate={navigate} />
+          ) : isUpdates ? (
+            <LibraryPage key="updates" view="recent" category="" navigate={navigate} />
           ) : path === '/history' ? (
-            <LibraryPage view={params.get('mode') === 'continue' ? 'continue' : 'history'} category="" navigate={navigate} />
+            <LibraryPage key="history" favoritesHref={favoritesHref} view={params.get('mode') === 'continue' ? 'continue' : 'history'} category="" navigate={navigate} />
           ) : path.startsWith('/domain/') ? (
             <DiscoverPage key={path} category={decodeURIComponent(path.split('/')[2] ?? '')} navigate={navigate} />
           ) : path === '/rankings' ? (
@@ -1405,7 +1508,7 @@ function RouterSwitch({
             />
           ) : path.startsWith('/read/') || path.startsWith('/watch/') ? (
             <ReaderPage
-              key={JSON.stringify([path, params.get('page')])}
+              key={JSON.stringify([path.startsWith('/watch/') ? history.state?.playbackList ?? path.slice(0, path.lastIndexOf('/')) : path, params.get('page')])}
               requestedPage={Number(params.get('page'))}
               mode={path.startsWith('/watch/') ? 'watch' : 'read'}
               parts={path.split('/').slice(2)}
@@ -1425,7 +1528,7 @@ function RouterSwitch({
           ) : path === '/tavern' ? (
             <TavernLibraryPage />
           ) : path.startsWith('/offline/') ? (
-            <OfflinePage taskId={decodeURIComponent(path.slice('/offline/'.length))} />
+            <OfflinePage navigate={navigate} taskId={decodeURIComponent(path.slice('/offline/'.length))} />
           ) : path === '/logs' ? (
             <LogsPage navigate={navigate} />
           ) : path === '/licenses' ? (
@@ -1453,12 +1556,13 @@ if (
   });
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ConfirmProvider translate={t}>
-      <ConnectionNotice />
-      <SessionGate />
-      <ToastHost />
-    </ConfirmProvider>
-  </StrictMode>,
-);
+void setLanguage('').catch(() => setLanguage('zh-Hans')).then(() => {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <ConfirmProvider translate={t}>
+        <ConnectionNotice />
+        <SessionGate />
+      </ConfirmProvider>
+    </StrictMode>,
+  );
+});

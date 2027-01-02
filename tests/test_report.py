@@ -50,6 +50,18 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(suite.classification({"manifest": "OK", "media": "WEB_ONLY/WEBVIEW"}), "部分验证")
         self.assertEqual(suite.classification({"manifest": "OK", "feed": "OK/NET_RETRY", "elapsed": 4}), "通过")
 
+    def test_diagnostic_outcomes(self):
+        for value in ("SKIPPED", "RESOLVED", "NO_SAMPLE", "UPLOAD_REQUIRED"):
+            row = suite.validate({"manifest": "OK", "entry": "OK", "media": value})
+            self.assertEqual(suite.classification(row), "部分验证")
+        for code in ("NO_CREDENTIALS", "INVALID_CREDENTIALS", "AUTH_UNVERIFIED"):
+            row = suite.validate({"manifest": "OK", "entry": "OK", "account": code})
+            self.assertEqual(suite.classification(row), "受限")
+        for args in (["--endpoint", ""], ["--checks", ""], ["--endpoint", "https://example.com"], ["--checks", "login"],
+                     ["--checks", "reverse", "--reverse-image", "example.png"]):
+            with self.assertRaises(RuntimeError):
+                suite.main(args)
+
     def test_snapshot(self):
         lines = suite.REPORT.read_text(encoding="utf-8").splitlines()
         times = re.fullmatch(r"测试时间为 (\S+) 至 (\S+)（UTC）。", lines[2])

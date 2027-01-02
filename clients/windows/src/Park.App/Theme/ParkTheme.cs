@@ -1,9 +1,17 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using Microsoft.UI;
+using Microsoft.Win32;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Park.App.Controls;
 using Park.Core.Configuration;
 using Park.Core.Localization;
 using Windows.UI;
@@ -32,41 +40,65 @@ public sealed record ParkColorScheme(
 // 同一 UI 线程中的窗口共享语义画刷。更新颜色时保留控件及其阅读、播放与焦点状态。
 public sealed class ParkBrushScheme
 {
+    private static SolidColorBrush Adopt(string key) =>
+        Application.Current?.Resources is { } res && res.TryGetValue(key, out var existing) && existing is SolidColorBrush brush
+            ? brush
+            : new SolidColorBrush();
+
     public bool IsDark { get; private set; }
+    public SolidColorBrush Transparent { get; } = Adopt("ParkTransparentBrush");
     public SolidColorBrush Surface { get; } = new();
     public SolidColorBrush Workspace { get; } = new();
-    public SolidColorBrush Card { get; } = new();
-    public SolidColorBrush ContainerHigh { get; } = new();
-    public SolidColorBrush ContainerHighest { get; } = new();
-    public SolidColorBrush OnSurface { get; } = new();
-    public SolidColorBrush OnSurfaceVariant { get; } = new();
-    public SolidColorBrush Outline { get; } = new();
-    public SolidColorBrush OutlineVariant { get; } = new();
-    public SolidColorBrush Primary { get; } = new();
-    public SolidColorBrush PrimaryPointerOver { get; } = new();
-    public SolidColorBrush PrimaryPressed { get; } = new();
-    public SolidColorBrush OnPrimary { get; } = new();
-    public SolidColorBrush SecondaryContainer { get; } = new();
-    public SolidColorBrush SecondaryContainerPointerOver { get; } = new();
-    public SolidColorBrush SecondaryContainerPressed { get; } = new();
-    public SolidColorBrush OnSecondaryContainer { get; } = new();
-    public SolidColorBrush ContainerHighestPointerOver { get; } = new();
-    public SolidColorBrush ContainerHighestPressed { get; } = new();
-    public SolidColorBrush CardPointerOver { get; } = new();
-    public SolidColorBrush CardPressed { get; } = new();
+    public SolidColorBrush Card { get; } = Adopt("ParkCardBrush");
+    public SolidColorBrush ContainerHigh { get; } = Adopt("ParkContainerHighBrush");
+    public SolidColorBrush ContainerHighest { get; } = Adopt("ParkContainerHighestBrush");
+    public SolidColorBrush OnSurface { get; } = Adopt("ParkOnSurfaceBrush");
+    public SolidColorBrush OnSurfaceVariant { get; } = Adopt("ParkOnSurfaceVariantBrush");
+    public SolidColorBrush Outline { get; } = Adopt("ParkOutlineBrush");
+    public SolidColorBrush OutlineVariant { get; } = Adopt("ParkOutlineVariantBrush");
+    public SolidColorBrush Primary { get; } = Adopt("ParkPrimaryBrush");
+    public SolidColorBrush PrimaryPointerOver { get; } = Adopt("ParkPrimaryPointerOverBrush");
+    public SolidColorBrush PrimaryPressed { get; } = Adopt("ParkPrimaryPressedBrush");
+    public SolidColorBrush OnPrimary { get; } = Adopt("ParkOnPrimaryBrush");
+    public SolidColorBrush SecondaryContainer { get; } = Adopt("ParkSecondaryContainerBrush");
+    public SolidColorBrush SecondaryContainerPointerOver { get; } = Adopt("ParkSecondaryContainerPointerOverBrush");
+    public SolidColorBrush SecondaryContainerPressed { get; } = Adopt("ParkSecondaryContainerPressedBrush");
+    public SolidColorBrush OnSecondaryContainer { get; } = Adopt("ParkOnSecondaryContainerBrush");
+    public SolidColorBrush ContainerHighestPointerOver { get; } = Adopt("ParkContainerHighestPointerOverBrush");
+    public SolidColorBrush ContainerHighestPressed { get; } = Adopt("ParkContainerHighestPressedBrush");
+    public SolidColorBrush CardPointerOver { get; } = Adopt("ParkCardPointerOverBrush");
+    public SolidColorBrush CardPressed { get; } = Adopt("ParkCardPressedBrush");
     public SolidColorBrush SubtleBorder { get; } = new();
-    public SolidColorBrush Error { get; } = new();
+    public SolidColorBrush Error { get; } = Adopt("ParkErrorBrush");
     public SolidColorBrush OnError { get; } = new();
+
+    // The 36-DIP swatch needs a smooth 2-DIP ring. Fade just its edges, leaving the gap transparent.
+    internal RadialGradientBrush SwatchRing { get; } = new()
+    {
+        GradientStops =
+        {
+            new GradientStop { Offset = 15d / 18 },
+            new GradientStop { Offset = 16d / 18 },
+            new GradientStop { Offset = 17d / 18 },
+            new GradientStop { Offset = 1 },
+        },
+    };
 
     internal void Apply(ParkColorScheme colors)
     {
         IsDark = colors.IsDark;
+        Transparent.Color = Color.FromArgb(0, 0, 0, 0);
         Surface.Color = colors.Surface;
         Workspace.Color = colors.Workspace;
         Card.Color = colors.Card;
         ContainerHigh.Color = colors.ContainerHigh;
         ContainerHighest.Color = colors.ContainerHighest;
         OnSurface.Color = colors.OnSurface;
+        var clear = colors.OnSurface;
+        clear.A = 0;
+        var ring = SwatchRing.GradientStops;
+        ring[0].Color = ring[3].Color = clear;
+        ring[1].Color = ring[2].Color = colors.OnSurface;
         OnSurfaceVariant.Color = colors.OnSurfaceVariant;
         Outline.Color = colors.Outline;
         OutlineVariant.Color = colors.OutlineVariant;
@@ -98,8 +130,45 @@ public static class ParkTheme
 {
     internal static bool HighContrast { get; set; }
     private static ParkBrushScheme? _palette;
+    private static UISettings? _uiSettings;
+    internal static event Action? SystemColorsChanged;
+    private static double _textScaleFactor = 1.0;
+    private static bool _animationsEnabled = true;
 
     public static ParkBrushScheme Current => _palette ?? Refresh();
+
+    private static UISettings EnsureUISettings()
+    {
+        if (_uiSettings is not null) return _uiSettings;
+        var ui = new UISettings();
+        _textScaleFactor = Math.Clamp(ui.TextScaleFactor, 1.0, 1.5);
+        _animationsEnabled = ui.AnimationsEnabled;
+        ui.ColorValuesChanged += (_, _) => SystemColorsChanged?.Invoke();
+        ui.TextScaleFactorChanged += (s, _) =>
+        {
+            try { _textScaleFactor = Math.Clamp(s.TextScaleFactor, 1.0, 1.5); } catch { }
+        };
+        ui.AnimationsEnabledChanged += (s, _) =>
+        {
+            try { _animationsEnabled = s.AnimationsEnabled; } catch { }
+        };
+        _uiSettings = ui;
+        return ui;
+    }
+
+    public static double TextScaleFactor
+    {
+        get { try { EnsureUISettings(); } catch { } return _textScaleFactor; }
+    }
+
+    public static bool AnimationsEnabled
+    {
+        get { try { EnsureUISettings(); } catch { } return _animationsEnabled; }
+    }
+
+    internal static Style? SharedStyle(string key) =>
+        Application.Current?.Resources is { } res && res.TryGetValue(key, out var val) && val is Style style
+            ? style : null;
 
     internal static ParkBrushScheme Refresh()
     {
@@ -111,7 +180,7 @@ public static class ParkTheme
             ApplyControlResources(Application.Current?.Resources, scheme);
             return palette;
         }
-        var ui = new UISettings();
+        var ui = EnsureUISettings();
         var bg = ui.UIElementColor(UIElementType.Window);
         var fg = ui.UIElementColor(UIElementType.WindowText);
         var selected = ui.UIElementColor(UIElementType.Highlight);
@@ -211,15 +280,27 @@ public static class ParkTheme
 
     internal static ElementTheme DialogTheme => Current.IsDark ? ElementTheme.Dark : ElementTheme.Light;
 
+    internal static bool FollowsSystemTheme => AppSettings.Instance.ThemeMode is not "light" and not "dark";
+
+    internal static bool FollowsSystemAccent => AppSettings.Instance.UseSystemAccent || AppSettings.Instance.SeedColor == 0;
+
     public static bool IsEffectiveDark()
     {
         var mode = AppSettings.Instance.ThemeMode;
         if (mode == "light") return false;
         if (mode == "dark") return true;
+        try { EnsureUISettings(); } catch { }
         try
         {
-            var ui = new UISettings();
-            var bg = ui.GetColorValue(UIColorType.Background);
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            if (key?.GetValue("AppsUseLightTheme") is int value)
+                return value == 0;
+        }
+        catch { /* fall back to UISettings */ }
+        try
+        {
+            var bg = EnsureUISettings().GetColorValue(UIColorType.Background);
             return (bg.R + bg.G + bg.B) < 382;
         }
         catch
@@ -234,7 +315,7 @@ public static class ParkTheme
         {
             try
             {
-                return new UISettings().GetColorValue(UIColorType.Accent);
+                return EnsureUISettings().GetColorValue(UIColorType.Accent);
             }
             catch { /* fallback */ }
         }
@@ -307,23 +388,38 @@ public static class ParkTheme
             OnError: Hex(0xFFFFFF));
     }
 
-    public static FontFamily SansFont => new(L.CurrentLocale switch
-    {
-        "ja" => "Segoe UI Variable, Yu Gothic UI, Microsoft YaHei UI",
-        "ko" => "Segoe UI Variable, Malgun Gothic, Microsoft YaHei UI",
-        "zh-Hant" => "Segoe UI Variable, Microsoft JhengHei UI, Microsoft YaHei UI",
-        _ => "Segoe UI Variable, Microsoft YaHei UI",
-    });
+    private static string? _cachedFontLocale;
+    private static FontFamily? _cachedSansFont;
+    private static FontFamily? _cachedSerifFont;
+    private static readonly FontFamily CachedMonoFont = new("Cascadia Mono, Consolas, Courier New");
 
-    public static FontFamily SerifFont => new(L.CurrentLocale switch
+    private static void EnsureLocaleFonts()
     {
-        "ja" => "Source Han Serif JP, Noto Serif CJK JP, Yu Mincho, Georgia, Yu Gothic UI",
-        "ko" => "Source Han Serif KR, Noto Serif CJK KR, Batang, Georgia, Malgun Gothic",
-        "zh-Hant" => "Source Han Serif TC, Noto Serif CJK TC, DFKai-SB, Georgia, Microsoft JhengHei UI",
-        _ => "Source Han Serif SC, Noto Serif CJK SC, FangSong, Georgia, Microsoft YaHei UI",
-    });
+        var locale = L.CurrentLocale;
+        if (string.Equals(_cachedFontLocale, locale, StringComparison.Ordinal) && _cachedSansFont is not null && _cachedSerifFont is not null)
+            return;
+        _cachedFontLocale = locale;
+        _cachedSansFont = new(locale switch
+        {
+            "ja" => "Segoe UI Variable, Yu Gothic UI, Microsoft YaHei UI",
+            "ko" => "Segoe UI Variable, Malgun Gothic, Microsoft YaHei UI",
+            "zh-Hant" => "Segoe UI Variable, Microsoft JhengHei UI, Microsoft YaHei UI",
+            _ => "Segoe UI Variable, Microsoft YaHei UI",
+        });
+        _cachedSerifFont = new(locale switch
+        {
+            "ja" => "Source Han Serif JP, Noto Serif CJK JP, Yu Mincho, Georgia, Yu Gothic UI",
+            "ko" => "Source Han Serif KR, Noto Serif CJK KR, Batang, Georgia, Malgun Gothic",
+            "zh-Hant" => "Source Han Serif TC, Noto Serif CJK TC, DFKai-SB, Georgia, Microsoft JhengHei UI",
+            _ => "Source Han Serif SC, Noto Serif CJK SC, FangSong, Georgia, Microsoft YaHei UI",
+        });
+    }
 
-    public static FontFamily MonoFont => new("Cascadia Mono, Consolas, Courier New");
+    public static FontFamily SansFont { get { EnsureLocaleFonts(); return _cachedSansFont!; } }
+
+    public static FontFamily SerifFont { get { EnsureLocaleFonts(); return _cachedSerifFont!; } }
+
+    public static FontFamily MonoFont => CachedMonoFont;
 
     public static SolidColorBrush Brush(Color c) => new(c);
 
@@ -412,8 +508,29 @@ public static class ParkTheme
     }
 }
 
-public static class ParkKit
+public static partial class ParkKit
 {
+    private static DataTemplate? _blankBorderTemplate;
+    private static DataTemplate? _stretchBorderTemplate;
+    private static DataTemplate? _paddedBorderTemplate;
+    private static DataTemplate? _wrappedTextTemplate;
+    private static DataTemplate? _comicStripSlotTemplate;
+
+    public static DataTemplate BlankBorderTemplate => _blankBorderTemplate ??=
+        (DataTemplate)XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><Border/></DataTemplate>");
+
+    public static DataTemplate StretchBorderTemplate => _stretchBorderTemplate ??=
+        (DataTemplate)XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><Border HorizontalAlignment='Stretch'/></DataTemplate>");
+
+    public static DataTemplate PaddedBorderTemplate => _paddedBorderTemplate ??=
+        (DataTemplate)XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><Border Padding='16,12'/></DataTemplate>");
+
+    public static DataTemplate WrappedTextTemplate => _wrappedTextTemplate ??=
+        (DataTemplate)XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><TextBlock Text='{Binding}' TextWrapping='Wrap'/></DataTemplate>");
+
+    public static DataTemplate ComicStripSlotTemplate => _comicStripSlotTemplate ??=
+        (DataTemplate)XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><Grid MinHeight='320' MaxWidth='980'/></DataTemplate>");
+
     public static ProgressRing PageLoading() => new()
     {
         Width = 36, Height = 36, IsActive = true,
@@ -449,62 +566,42 @@ public static class ParkKit
         {
             Height = 2.5,
             CornerRadius = new CornerRadius(1.5),
-            Background = selected ? c.Primary : new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+            Background = selected ? c.Primary : c.Transparent,
         });
 
         var btn = new Button
         {
+            Style = ParkTheme.SharedStyle("ParkTabButtonStyle"),
             Content = stack,
-            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
             Foreground = fg,
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(10, 6, 10, 2),
-            MinHeight = 34,
         };
-        ApplyButtonStateResources(btn, c.ContainerHigh, c.ContainerHighest, selected ? c.Primary : c.OnSurface);
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
     }
 
-    private static void ApplyButtonStateResources(
-        Button btn,
-        Brush pointerOverBg,
-        Brush pressedBg,
-        Brush foreground)
-    {
-        btn.Resources["ButtonBackgroundPointerOver"] = pointerOverBg;
-        btn.Resources["ButtonBackgroundPressed"] = pressedBg;
-        btn.Resources["ButtonForegroundPointerOver"] = foreground;
-        btn.Resources["ButtonForegroundPressed"] = foreground;
-        btn.Resources["ButtonBorderBrushPointerOver"] = ParkTheme.Current.OutlineVariant;
-        btn.Resources["ButtonBorderBrushPressed"] = ParkTheme.Current.OutlineVariant;
-    }
-
     public static Button PrimaryButton(string label, string? glyph = null, Action? onClick = null)
     {
-        var c = ParkTheme.Current;
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         if (!string.IsNullOrEmpty(glyph))
-            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14 });
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
         sp.Children.Add(new TextBlock
         {
             Text = label,
             FontFamily = ParkTheme.SansFont,
             FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
         });
 
         var btn = new Button
         {
+            Style = ParkTheme.SharedStyle("ParkPrimaryButtonStyle"),
             Content = sp,
-            Background = c.Primary,
-            Foreground = c.OnPrimary,
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(18, 8, 18, 8),
-            MinHeight = 36,
         };
-        ApplyButtonStateResources(btn, c.PrimaryPointerOver, c.PrimaryPressed, c.OnPrimary);
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
     }
@@ -513,59 +610,169 @@ public static class ParkKit
     {
         var c = ParkTheme.Current;
         var fg = selected ? c.OnSecondaryContainer : c.OnSurface;
-        var bg = selected ? c.SecondaryContainer : c.ContainerHighest;
 
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         if (!string.IsNullOrEmpty(glyph))
-            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = fg });
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = fg, VerticalAlignment = VerticalAlignment.Center });
         sp.Children.Add(new TextBlock
         {
             Text = label,
             FontFamily = ParkTheme.SansFont,
             FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium,
             Foreground = fg,
+            VerticalAlignment = VerticalAlignment.Center,
         });
 
         var btn = new Button
         {
+            Style = ParkTheme.SharedStyle(selected ? "ParkTonalSelectedButtonStyle" : "ParkTonalButtonStyle"),
             Content = sp,
-            Background = bg,
-            Foreground = fg,
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(14, 7, 14, 7),
-            MinHeight = 34,
         };
-        ApplyButtonStateResources(
-            btn,
-            selected ? c.SecondaryContainerPointerOver : c.ContainerHighestPointerOver,
-            selected ? c.SecondaryContainerPressed : c.ContainerHighestPressed,
-            fg);
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
+    }
+
+    public static Button DangerButton(string label, Action? onClick = null, string? glyph = null)
+    {
+        var c = ParkTheme.Current;
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (!string.IsNullOrEmpty(glyph))
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = c.Error, VerticalAlignment = VerticalAlignment.Center });
+        sp.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontFamily = ParkTheme.SansFont,
+            FontWeight = FontWeights.Medium,
+            Foreground = c.Error,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var button = new Button
+        {
+            Style = ParkTheme.SharedStyle("ParkDangerButtonStyle"),
+            Content = sp,
+        };
+        if (onClick is not null) button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    public static DropDownButton DropDownButton(string label, Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase? flyout = null, string? glyph = null)
+    {
+        var c = ParkTheme.Current;
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (!string.IsNullOrEmpty(glyph))
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, Foreground = c.OnSurface, VerticalAlignment = VerticalAlignment.Center });
+        sp.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontFamily = ParkTheme.SansFont,
+            FontWeight = FontWeights.Medium,
+            Foreground = c.OnSurface,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var button = new DropDownButton
+        {
+            Content = sp,
+            Flyout = flyout,
+            Background = c.Card,
+            Foreground = c.OnSurface,
+            BorderBrush = c.OutlineVariant,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(12, 5, 10, 5),
+            MinHeight = 34,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        button.Resources["ButtonBackgroundPointerOver"] = c.ContainerHighestPointerOver;
+        button.Resources["ButtonBackgroundPressed"] = c.ContainerHighestPressed;
+        button.Resources["ButtonForegroundPointerOver"] = c.OnSurface;
+        button.Resources["ButtonForegroundPressed"] = c.OnSurface;
+        return button;
+    }
+
+    public static Microsoft.UI.Xaml.Controls.Primitives.ToggleButton TonalToggleButton(
+        string label, string? glyph = null, bool isChecked = false, Action<bool>? onChanged = null, bool pill = false)
+    {
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (!string.IsNullOrEmpty(glyph))
+            sp.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
+        sp.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontFamily = ParkTheme.SansFont,
+            FontWeight = FontWeights.Medium,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var toggle = new Microsoft.UI.Xaml.Controls.Primitives.ToggleButton
+        {
+            Style = ParkTheme.SharedStyle(pill ? "ParkTogglePillStyle" : "ParkTonalToggleButtonStyle"),
+            Content = sp,
+            IsChecked = isChecked,
+        };
+        if (onChanged is not null)
+        {
+            toggle.Checked += (_, _) => onChanged(true);
+            toggle.Unchecked += (_, _) => onChanged(false);
+        }
+        return toggle;
+    }
+
+    public static ContentDialog CreateDialog(XamlRoot root, string title, object content,
+        string? primary = null, string? secondary = null, string? close = null,
+        ContentDialogButton defaultButton = ContentDialogButton.Close) => new()
+    {
+        XamlRoot = root,
+        RequestedTheme = ParkTheme.DialogTheme,
+        FlowDirection = L.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+        Title = title,
+        Content = content,
+        PrimaryButtonText = primary ?? "",
+        SecondaryButtonText = secondary ?? "",
+        CloseButtonText = close ?? "",
+        DefaultButton = defaultButton,
+    };
+
+    // Move a tool group to the next line as a unit. Only wrap inside it if it cannot
+    // fit on an empty line, e.g. with long translations or large text.
+    public static FlowWrapPanel ToolGroup(double spacing, params UIElement[] controls)
+    {
+        var group = new FlowWrapPanel { HorizontalSpacing = spacing, VerticalSpacing = spacing,
+            VerticalAlignment = VerticalAlignment.Center };
+        foreach (var control in controls) group.Children.Add(control);
+        return group;
     }
 
     public static Button CompactIconButton(string glyph, string tooltip, Action? onClick = null, bool selected = false)
     {
         var c = ParkTheme.Current;
         var fg = selected ? c.OnSecondaryContainer : c.OnSurfaceVariant;
-        var bg = selected ? c.SecondaryContainer : new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         var btn = new Button
         {
+            Style = ParkTheme.SharedStyle(selected ? "ParkCompactIconSelectedButtonStyle" : "ParkCompactIconButtonStyle"),
             Content = new FontIcon { Glyph = glyph, FontSize = 14, Foreground = fg },
-            Background = bg,
-            Foreground = fg,
-            BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(7, 6, 7, 6),
-            MinWidth = 32,
-            MinHeight = 32,
         };
-        ApplyButtonStateResources(
-            btn,
-            selected ? c.SecondaryContainerPointerOver : c.ContainerHighestPointerOver,
-            selected ? c.SecondaryContainerPressed : c.ContainerHighestPressed,
-            fg);
         ToolTipService.SetToolTip(btn, tooltip);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, tooltip);
         if (onClick is not null) btn.Click += (_, _) => onClick();
@@ -574,30 +781,53 @@ public static class ParkKit
 
     public static void SetTonalButtonLabel(Button button, string text)
     {
-        ((StackPanel)button.Content).Children.OfType<TextBlock>().Single().Text = text;
+        if (button.Content is StackPanel sp && sp.Children.OfType<TextBlock>().FirstOrDefault() is { } tb)
+            tb.Text = text;
+        else if (button.Content is TextBlock single)
+            single.Text = text;
+        else
+            button.Content = text;
+    }
+
+    public static void SetButtonGlyph(Button button, string glyph)
+    {
+        if (button.Content is FontIcon direct) direct.Glyph = glyph;
+        else if (button.Content is StackPanel sp && sp.Children.OfType<FontIcon>().FirstOrDefault() is { } icon)
+            icon.Glyph = glyph;
+    }
+
+    public static void SetCompactIconSelection(Button button, bool selected, string? glyph = null)
+    {
+        var colors = ParkTheme.Current;
+        var foreground = selected ? colors.OnSecondaryContainer : colors.OnSurfaceVariant;
+        if (button.Content is FontIcon icon)
+        {
+            if (glyph is not null) icon.Glyph = glyph;
+            icon.Foreground = foreground;
+        }
+        button.Style = ParkTheme.SharedStyle(selected ? "ParkCompactIconSelectedButtonStyle" : "ParkCompactIconButtonStyle");
     }
 
     public static void SetTonalButtonSelection(Button button, bool selected, string? glyph = null)
     {
         var colors = ParkTheme.Current;
         var foreground = selected ? colors.OnSecondaryContainer : colors.OnSurface;
-        var content = (StackPanel)button.Content;
-        var icon = content.Children.OfType<FontIcon>().FirstOrDefault();
-        var label = content.Children.OfType<TextBlock>().Single();
-        if (icon is not null)
+        if (button.Content is StackPanel content)
         {
-            if (glyph is not null) icon.Glyph = glyph;
-            icon.Foreground = foreground;
+            var icon = content.Children.OfType<FontIcon>().FirstOrDefault();
+            var label = content.Children.OfType<TextBlock>().FirstOrDefault();
+            if (icon is not null)
+            {
+                if (glyph is not null) icon.Glyph = glyph;
+                icon.Foreground = foreground;
+            }
+            if (label is not null)
+            {
+                label.Foreground = foreground;
+                label.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium;
+            }
         }
-        label.Foreground = foreground;
-        label.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium;
-        button.Background = selected ? colors.SecondaryContainer : colors.ContainerHighest;
-        button.Foreground = foreground;
-        ApplyButtonStateResources(
-            button,
-            selected ? colors.SecondaryContainerPointerOver : colors.ContainerHighestPointerOver,
-            selected ? colors.SecondaryContainerPressed : colors.ContainerHighestPressed,
-            foreground);
+        button.Style = ParkTheme.SharedStyle(selected ? "ParkTonalSelectedButtonStyle" : "ParkTonalButtonStyle");
     }
 
     public static Brush AcrylicSurfaceBrush(bool? forceDark = null)
@@ -622,30 +852,108 @@ public static class ParkKit
         }
     }
 
-    public static void FadeIn(UIElement element, double durationMs = 150)
-    {
-        try
-        {
-            if (!new UISettings().AnimationsEnabled) return;
-        }
-        catch { return; }
+    private sealed class FadeToken { public int Generation; public bool TranslationEnabled; }
+    private static readonly ConditionalWeakTable<UIElement, FadeToken> FadeTokens = new();
 
-        element.Opacity = 0.0;
-        var anim = new DoubleAnimation
+    internal static Style? ResourceStyle(string key) =>
+        Application.Current?.Resources.TryGetValue(key, out var raw) == true ? raw as Style : null;
+
+    /// <summary>
+    /// Snappy DWM Composition-thread page/section entrance (Opacity + subtle vertical slide).
+    /// Starts synchronously on the SAME frame for already-loaded keep-alive views (zero blank frames,
+    /// zero extra dispatcher hop) and directly on Loaded for freshly constructed views.
+    /// </summary>
+    public static void EnterView(UIElement element, double durationMs = 100, float fromOpacity = 0.78f, float offsetY = 6f)
+    {
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        var token = FadeTokens.GetOrCreateValue(element);
+        var gen = ++token.Generation;
+
+        if (!ParkTheme.AnimationsEnabled || durationMs <= 0)
         {
-            From = 0.0,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(durationMs),
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
-        };
-        Storyboard.SetTarget(anim, element);
-        Storyboard.SetTargetProperty(anim, "Opacity");
-        var sb = new Storyboard();
-        sb.Children.Add(anim);
-        sb.Begin();
+            visual.StopAnimation("Opacity");
+            visual.Opacity = 1f;
+            if (token.TranslationEnabled)
+            {
+                visual.StopAnimation("Translation");
+                visual.Properties.InsertVector3("Translation", Vector3.Zero);
+            }
+            return;
+        }
+
+        if (offsetY > 0 && !token.TranslationEnabled)
+        {
+            ElementCompositionPreview.SetIsTranslationEnabled(element, true);
+            token.TranslationEnabled = true;
+        }
+
+        var clampedFrom = Math.Clamp(fromOpacity, 0f, 1f);
+
+        void Start()
+        {
+            if (token.Generation != gen) return;
+            try
+            {
+                var compositor = visual.Compositor;
+                var easing = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
+                var duration = TimeSpan.FromMilliseconds(durationMs);
+
+                var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+                opacityAnim.InsertKeyFrame(0f, clampedFrom);
+                opacityAnim.InsertKeyFrame(1f, 1f, easing);
+                opacityAnim.Duration = duration;
+                visual.StartAnimation("Opacity", opacityAnim);
+
+                if (offsetY > 0 && token.TranslationEnabled)
+                {
+                    var slideAnim = compositor.CreateVector3KeyFrameAnimation();
+                    slideAnim.InsertKeyFrame(0f, new Vector3(0f, offsetY, 0f));
+                    slideAnim.InsertKeyFrame(1f, Vector3.Zero, easing);
+                    slideAnim.Duration = duration;
+                    visual.StartAnimation("Translation", slideAnim);
+                }
+            }
+            catch
+            {
+                visual.StopAnimation("Opacity");
+                visual.Opacity = 1f;
+                if (token.TranslationEnabled)
+                {
+                    visual.StopAnimation("Translation");
+                    visual.Properties.InsertVector3("Translation", Vector3.Zero);
+                }
+            }
+        }
+
+        visual.StopAnimation("Opacity");
+        if (token.TranslationEnabled) visual.StopAnimation("Translation");
+
+        if (element is FrameworkElement fe && !fe.IsLoaded)
+        {
+            visual.Opacity = clampedFrom;
+            if (offsetY > 0 && token.TranslationEnabled)
+                visual.Properties.InsertVector3("Translation", new Vector3(0f, offsetY, 0f));
+            void OnLoaded(object sender, RoutedEventArgs args)
+            {
+                fe.Loaded -= OnLoaded;
+                if (token.Generation == gen) Start();
+            }
+            fe.Loaded += OnLoaded;
+        }
+        else
+        {
+            Start();
+        }
     }
 
-    public static Border RowGroupCard(string? sectionTitle, IEnumerable<UIElement> rows, string? footer = null)
+    /// <summary>
+    /// Smooth DWM Composition-thread opacity fade-in (e.g., toast reveal or async detail content swap).
+    /// </summary>
+    public static void FadeIn(UIElement element, double durationMs = 120, double from = 0) =>
+        EnterView(element, durationMs: durationMs, fromOpacity: (float)Math.Clamp(from, 0.0, 1.0), offsetY: 0f);
+
+    public static Border RowGroupCard(string? sectionTitle, IEnumerable<UIElement> rows, string? footer = null,
+        Action<Border, Border?>? rowCreated = null)
     {
         var c = ParkTheme.Current;
         var outer = new StackPanel { Spacing = 8 };
@@ -655,32 +963,54 @@ public static class ParkKit
             {
                 Text = sectionTitle,
                 FontFamily = ParkTheme.SansFont,
-                FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = c.OnSurfaceVariant,
-                Margin = new Thickness(4, 0, 0, 2),
+                Margin = new Thickness(2, 0, 0, 4),
             });
         }
 
         var cardStack = new StackPanel();
         var list = rows.ToList();
+        var rowEntries = new List<(Border Row, Border? Divider, UIElement Child)>(list.Count);
+        void SyncDividers()
+        {
+            bool seenVisible = false;
+            foreach (var (row, divider, child) in rowEntries)
+            {
+                bool visible = child.Visibility == Visibility.Visible;
+                row.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+                if (divider is not null)
+                    divider.Visibility = visible && seenVisible ? Visibility.Visible : Visibility.Collapsed;
+                if (visible) seenVisible = true;
+            }
+        }
         for (var i = 0; i < list.Count; i++)
         {
+            Border? divider = null;
             if (i > 0)
             {
-                cardStack.Children.Add(new Border
+                divider = new Border
                 {
                     Height = 1,
                     Background = c.OutlineVariant,
                     Margin = new Thickness(16, 0, 16, 0),
-                });
+                };
+                cardStack.Children.Add(divider);
             }
-            cardStack.Children.Add(new Border
+            var child = list[i];
+            var row = new Border
             {
                 Padding = new Thickness(16, 12, 16, 12),
-                Child = list[i],
-            });
+                Child = child,
+            };
+            cardStack.Children.Add(row);
+            rowEntries.Add((row, divider, child));
+            child.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => SyncDividers());
+            rowCreated?.Invoke(row, divider);
         }
+        SyncDividers();
 
         var card = new Border
         {

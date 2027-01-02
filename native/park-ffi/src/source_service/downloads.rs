@@ -810,7 +810,7 @@ pub(super) fn source_failure_code(error: &SourceFailure) -> &'static str {
         SourceFailure::FirewallBlocked => "FIREWALL_BLOCKED",
         SourceFailure::Unavailable => "UNAVAILABLE",
         SourceFailure::Cancelled => "CANCELLED",
-        SourceFailure::Unsupported => "UNSUPPORTED",
+        SourceFailure::Unsupported | SourceFailure::PluginVersion { .. } => "UNSUPPORTED",
         SourceFailure::Storage => "STORAGE",
         SourceFailure::LoginRequired => "LOGIN_REQUIRED",
         SourceFailure::Configuration => "CONFIGURATION",

@@ -161,6 +161,8 @@ Choose `defaultFeed` in the order **recommended > rankings > popular**; use the 
 
 Sources that allow anonymous access but require login for recommendations declare `anonymousDefaultFeed: 'ranking'`. It must reference a verified anonymously accessible entry in `feeds`, preferably rankings. The home and source pages use it when logged out and `defaultFeed` when logged in; an explicitly selected tab is preserved. Do not treat every empty list or network failure as an anonymous session.
 
+For the first page of `feed(key, req)`, a host may provide `req.onFirstBatch`. A plugin can call `req.onFirstBatch?.(items)` once with the first filtered items in their final order. Return the full page including those items. Only the final result determines pagination and caching. Propagate errors from later batches as usual.
+
 ### Options
 
 The client reserves `siteUserAgent`, `siteRequestHeaders`, and `siteCookieImport`. Plugins do not declare these site settings and cannot read them through `this.config`.
@@ -234,7 +236,7 @@ async filterOptions({scope, feed, filter, keyword, values}) {
   Use `document: true` for public same-origin HTML pages. In `auto` or `browser` mode, Windows can load a text GET over HTTPS port 443 in an isolated document with scripts disabled. The request must allow redirects and omit custom headers, a body and a connection address override. Other hosts retain their existing behavior. This option grants no additional domain or post-verification replay permissions.
 
 - `network.vpnHint: true`: declare it for sites that may need a VPN or proxy in mainland China; waits over 8 seconds and failures then mention "may need a VPN or proxy". Don't blame every error on the VPN.
-- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android and Windows check the gate, content and required cookies. After the user confirms adulthood, the isolated page may run declared same-origin confirmation actions. The site remains available for manual interaction. A stable document and URL for at least 500 ms allow one retry of the original read. A cross-origin redirect, expired session or cancellation prevents replay.
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android, Apple, Windows, Linux and Web check the gate, content and required cookies. After the user confirms adulthood, the isolated page may run declared same-origin confirmation actions. The site remains available for manual interaction. A stable document and URL for at least 500 ms allow one retry of the original read. A cross-origin redirect, expired session or cancellation prevents replay. A declared birth date form can be submitted only once per confirmation flow. A JSON receipt triggers a check of the original page and cannot prove success on its own.
 - Network errors carry safe `diagnostics` fields `host`, `transport` and `reason`, distinguishing TLS certificates, handshakes, DNS, connections and timeouts; automatic logs record only these allowed fields. `reason: 'TLS_HANDSHAKE_TERMINATED'` only means the native `HandshakeException.message` is exactly `Connection terminated during handshake` (the connection dropped before the handshake completed, not a certificate failure); only HTTPS GET/HEAD requests without a body retry once on it, and nothing else is retried.
 
 ### Images
@@ -267,6 +269,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 ```
 
 - `media.mode` is `'native'` or `'browser'`. `media.origin` must belong to the plugin's sites, use HTTPS on the default port 443, and contain no credentials, query or fragment.
+- In browser mode, `videos()` can set `headers.Origin` to start the HLS session on a specific site. The value must be a bare HTTPS origin within `domains`. It defaults to `media.origin`.
 - `'native'`: Uses a separate client without site cookies, Authorization or proxy credentials, checking each redirect before connecting. Allowed headers are `Referer`, `Origin`, `Accept`, `Accept-Language`; the first two must belong to declared site domains, including language subdomains. `Origin` contains only an origin.
 - Optional `media.referrerDomains` is limited to native video media and at most 16 valid public domains (including subdomains). It explicitly extends only the allowed `Referer` origins beyond the site domains above. It grants no extra `Origin`, media URL, document navigation or cookie permissions, and is invalid for `imageNetwork` or browser media.
 - Responses are size-limited while streaming and their final address is re-checked: playlists up to 2 MiB, segments up to 32 MiB, AES-128 keys exactly 16 bytes. Oversized or empty responses and disallowed addresses are rejected.
@@ -437,6 +440,8 @@ Returns `[{ quality: 1080, label: '1080P', url, headers?, format?, preferred?, f
 - Playback uses a random port bound to `127.0.0.1` and a random token, serving verified segments on demand from a limited URL registry; closing the session cancels requests. Native offline downloads verify each segment and record its SHA-256, support resume and cancellation, and mux single-track MPEG-TS into fMP4 with a `sidx` segment index for seeking; if `#EXT-X-DISCONTINUITY` changes initialization parameters incompatibly, downloads fall back to a decrypted local `.m3u8` playlist and TS segments. fMP4 retains its initialization and media segments in order, and only complete files reach the offline library.
 
 ### Novels: `textChapter`
+
+On Web, macOS, Linux and Windows, mixed sources can keep their existing type and provide novels through `mediaKind: 'novel'` and `textChapter`. Work IDs must be unique across media. The optional `characterCount` is a nonnegative integer. A work can set `interactionAvailable: false` to disable site interactions and `relatedAvailable: false` to disable remote recommendations while retaining static sections. A feed or search filter choice can set `albumAvailable: false` to disable the album. Omitted flags inherit source capabilities. Pixiv enables novel feeds, filters, links and reading only when the host declares `Park.__native.mixedNovel === true`.
 
 Novel plugins declare `type: 'novel', category: 'novel'`; implementing `textChapter` exports `capabilities.textChapter: true`. Lists and details set `mediaKind: 'novel'` and `language: 'zh'` or `'en'`. Without a real cover, return `cover: ''` and the app shows a text cover instead of requesting a fake image.
 
@@ -662,6 +667,7 @@ A repository is a single `index.json` on any static host. Users enter its addres
 ### Versions and update rules
 
 - Plugins must declare minAppVersion (for example 0.9.2), matching the official index. The current apiVersion is 2 and requires HentaiPark 0.9.2 or later. Updates and URL installations validate compatibility before replacing an installed plugin; incompatible updates leave the installed plugin unchanged. Automatic notifications separate compatible updates from those requiring a newer app. Ignore this version only suppresses the listed app or plugin versions, persists after restart, and does not affect manual checks.
+- `minAppVersion <= appVersion < maxAppVersion`. Raise the minimum version only when a new runtime feature is required. Older clients can ignore domain and diagnostic declarations. At the exclusive upper limit or with a different API, report the mismatch without suggesting that upgrading the app will fix it.
 
 - Versions are three dot-separated non-negative integers without leading zeros (e.g. `0.0.1`), compared numerically per part; missing parts, extra parts and pre-release suffixes are rejected.
 - Official updates must provide the `sha256` of the script's UTF-8 text (no trimming or newline conversion), and the script's `key` and `version` must match the index; `apiVersion` must equal the app runtime's exactly, otherwise the update is refused.
@@ -731,6 +737,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+Pixiv registers `searchAuthors` and `searchLink` and enables profile links only when the host (Web, macOS, Linux or Windows) provides `Park.__native.authorSearch === true`. Pass `{keyword, page}` for candidates or `{url}` for one author and their tabs. Authors are separate from works and identified by site ID. Avatars use session authorization.
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - The optional top-level `commentsAvailable?: boolean` field on `WorkItem`, `WorkDetail` and `SubscriptionPost` indicates whether comments are enabled for that work. Strict boolean `false` hides the comment entry; `true` still requires the source's `capabilities.comments`. An omitted or non-boolean value means unknown, so source capabilities determine visibility. A count of 0 does not mean comments are disabled. If a read discovers that the original post has disabled comments, throw `UNSUPPORTED` instead of hiding that state behind an empty list.
 - `workId` identifies the source work; `context` carries the original page, episode or ranking board. Keep episode comments separate by work and episode.
 - `id` is a stable, nonempty source-local string. `author.name` may be empty; never invent names. Preserve comments containing only images; each body needs nonempty text or a valid image. `date` retains the original display text or ISO time. `likes` and `replyCount` are nonnegative, `rating` is 0–5, and `spoiler` flags spoilers.
@@ -794,3 +804,28 @@ Read form actions, hidden fields, pagination and redirects from the site without
 A tavern source declares `type: 'tavern', category: 'tavern'` and returns list items with `mediaKind: 'tavern'` and `tavernKind: 'character' | 'lorebook'`. Implementing `tavernAsset(id)` exports that capability. Return a complete JSON object as `{kind, format: 'json', data}`, or a PNG containing standard card metadata as `{kind: 'character', format: 'png', url}`. The URL and every redirect must use credential-free public HTTPS within declared domains; the limit is 12 MiB. Do not return a cover-only image or execute external scripts.
 
 Clients using the shared Rust service and the Web server also accept character cards as `{kind: 'character', format: 'charx', url}`. They read the root `card.json` and save it as a JSON character card. The archive is streamed to a temporary file with a 192 MiB limit. The extracted card is limited to 12 MiB.
+
+## Domain priority and site diagnostics
+
+Official plugins declare these fields at registration. Legacy plugins default to the existing HTTPS entry and a basic read. Each stable key identifies an HTTPS origin within `domains`. Use `this.network.origin` and respect `this.network.pinned` during checks. The `auto` rule selects supported reads only. An explicit false disables a check.
+
+```js
+({
+  domains: ['example.com'],
+  network: {
+    purpose: 'browse', fallback: 'manual',
+    endpoints: [
+      {key: 'main', origin: 'https://example.com'},
+      {key: 'east', origin: 'https://east.example.com', diagnostics: {exclude: ['search']}}
+    ]
+  },
+  diagnostics: {
+    speed: {method: 'feed', feed: 'recent'},
+    checks: {auto: true, search: {samples: ['workCode', 'tag', 'author', 'title']}, comments: false}
+  }
+})
+```
+
+In site settings, save the domains in priority order or reset to the plugin defaults. Run diagnostics for one site or a batch of enabled sites. One action measures response times and checks every supported page type on all declared domains. You can cancel the run or retry failed sites. Full checks use more data. Web uses the server network. Resolving a URL does not verify playback. Checks never reorder domains, disable sites or upload images automatically.
+
+For `account.required`, diagnostics first call `account.status()`. Return `configured:false` locally to skip sites without credentials. A valid session proceeds. Return `configured:true, loggedIn:false` for rejected credentials and add `verified:false` if verification is still pending. Network errors remain separate. Diagnostics never sign in or register automatically.

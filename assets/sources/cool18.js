@@ -113,7 +113,7 @@
     },
     key: 'cool18',
     name: '禁忌书屋',
-    version: '0.0.13', minAppVersion: '0.9.2',
+    version: '0.0.14', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'zh',
@@ -121,7 +121,8 @@
     homepage: BOARD,
     domains: ['www.cool18.com'],
     description: '禁忌书屋小说版，支持精华、热帖、搜索与正文阅读',
-    network: { mode: 'native', vpnHint: true },
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://www.cool18.com'}], mode: 'native', vpnHint: true },
     account: {
       type: 'cookies',
       title: '站点账号',

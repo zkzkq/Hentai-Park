@@ -3,6 +3,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } fr
 import { confirmAction, showToast } from '@hentai-park/design-system';
 import { api, request, ApiError } from './api.js';
 import { t, useLanguage } from './i18n.js';
+import { useTavernLeaveCheck } from './tavern-leave.js';
 import { TavernMessages } from './tavern-messages.js';
 import { TavernComposer, type ComposerHandle } from './tavern-composer.js';
 // 读取实例的无痕状态，切换模式时销毁临时会话。
@@ -456,7 +457,7 @@ function ChatSession({
     }
   };
 
-  const hasUnsaved = () => !!pendingSave || composer.current?.flush() === false ||
+  const hasUnsaved = () => !!pendingSave || (privateSession && composer.current?.hasText()) || composer.current?.flush() === false ||
     (editing !== undefined && editText !== rows[editing]?.content) ||
     stableStringify(rows) !==
       stableStringify(conversation.messages ?? (initialGreeting ? [{ role: 'assistant', content: initialGreeting }] : [])) ||
@@ -572,15 +573,13 @@ function ChatSession({
   // Keep the conversation mounted on SPA navigation, including repeated browser backs.
   const warnPending = () => showToast(t('进度尚未保存'), 'warning');
   useBackDismissable(!!pendingSave, warnPending, true);
-  useEffect(() => {
-    if (!pendingSave) return;
-    const block = (event: Event) => {
-      event.preventDefault();
+  useTavernLeaveCheck('chat', () => {
+    if (pendingSave) {
       warnPending();
-    };
-    window.addEventListener('hp:before-navigate', block);
-    return () => window.removeEventListener('hp:before-navigate', block);
-  }, [pendingSave]);
+      return 'block';
+    }
+    return busy || hasUnsaved() ? 'confirm' : 'allow';
+  });
 
   const container = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -611,9 +610,55 @@ function ChatSession({
   }, []);
 
   const focusConnection = useRef(false);
+  const openedByUser = useRef(false);
   const connectionPanel = useRef<HTMLDetailsElement>(null);
   const followTail = useRef(true);
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const [sideBySide, setSideBySide] = useState(false);
+  const [toolsPreference, setToolsOpen] = useState<boolean>();
+  const toolsOpen = toolsPreference ?? sideBySide;
+  useLayoutEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      // Account for both navigation and the resource list before docking.
+      setSideBySide(!!entry && entry.contentRect.width >= 640 && innerWidth >= 840);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const settingsToggle = useRef<HTMLButtonElement>(null);
+  const settingsClose = useRef<HTMLButtonElement>(null);
+  const settingsDialog = useRef<HTMLDialogElement>(null);
+  const settingsOpener = useRef<HTMLButtonElement | null>(null);
+  const closeSettings = () => {
+    openedByUser.current = false;
+    settingsDialog.current?.close();
+    setToolsOpen(false);
+    const opener = settingsOpener.current;
+    (opener?.isConnected ? opener : settingsToggle.current)?.focus();
+  };
+  useLayoutEffect(() => {
+    const dialog = settingsDialog.current;
+    if (!toolsOpen || !dialog) return;
+    const compact = matchMedia('(max-width: 839px)');
+    const present = () => {
+      const active = document.activeElement;
+      const shouldFocus = openedByUser.current && !focusConnection.current;
+      const focused = active instanceof HTMLElement && dialog.contains(active) ? active : settingsClose.current;
+      const top = dialog.scrollTop;
+      if (dialog.open) dialog.close();
+      if (compact.matches) dialog.showModal();
+      else dialog.show();
+      dialog.scrollTop = top;
+      if (shouldFocus) focused?.focus({ preventScroll: true });
+    };
+    present();
+    compact.addEventListener('change', present);
+    return () => {
+      compact.removeEventListener('change', present);
+      dialog.close();
+    };
+  }, [toolsOpen]);
   useLayoutEffect(() => {
     const details = connectionPanel.current;
     if (!toolsOpen || !details || !focusConnection.current) return;
@@ -621,18 +666,25 @@ function ChatSession({
     details.open = true;
     const tools = details.closest<HTMLElement>('.tavern-tools');
     details.querySelector('summary')?.focus({preventScroll: true});
-    if (tools) tools.scrollTop += details.getBoundingClientRect().top - tools.getBoundingClientRect().top - 12;
+    if (tools) tools.scrollTop += details.getBoundingClientRect().top - tools.getBoundingClientRect().top - (settingsClose.current?.parentElement?.offsetHeight ?? 12);
   }, [toolsOpen]);
 
   return (
-    <section ref={container} className="section-block tavern-conversation">
+    <section ref={container} className="section-block tavern-conversation" data-split={sideBySide}>
       <header className="tavern-chat-header">
         <div>
-          <h3>{name || t('会话')}</h3>
+          <h2>{name || t('会话')}</h2>
           <span role="status">{pendingSave ? t('进度尚未保存') : busy ? t('正在生成') : connection?.usable ? t('可以开始对话') : t('尚未配置服务')}</span>
         </div>
         {pendingSave && <button className="chip" disabled={busy} onClick={() => void saveCurrent()}>{t('重试保存')}</button>}
-        <button className="chip" aria-expanded={toolsOpen} onClick={() => setToolsOpen((value) => !value)}>
+        <button ref={settingsToggle} className="chip" aria-expanded={toolsOpen} aria-haspopup="dialog" onClick={event => {
+          if (toolsOpen) closeSettings();
+          else {
+            openedByUser.current = true;
+            settingsOpener.current = event.currentTarget;
+            setToolsOpen(true);
+          }
+        }}>
           {t(toolsOpen ? '关闭会话设置' : '会话设置')}
         </button>
         <div className="tavern-disclosure">
@@ -682,19 +734,19 @@ function ChatSession({
                   maxLength={100000}
                 />
                 <div className="action-row">
-                  <button type="submit" disabled={busy || !editText.trim()}>
+                  <button type="submit" className="primary-link" disabled={busy || !editText.trim()}>
                     {t('保存')}
                   </button>
-                  <button type="button" disabled={busy} onClick={() => { setEditing(undefined); setEditText(''); }}>
+                  <button type="button" className="chip" disabled={busy} onClick={() => { setEditing(undefined); setEditText(''); }}>
                     {t('取消')}
                   </button>
-                  <button type="button" onClick={async () => {
+                  <button type="button" className="chip" onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(editText);
                       showToast(t('已复制文字'), 'success');
                     } catch { showToast(t('复制失败，请重试'), 'danger'); }
                   }}>{t('复制')}</button>
-                  {conflict && <button type="button" disabled={busy} onClick={() => void checkLatest()}>{t('查看新版')}</button>}
+                  {conflict && <button type="button" className="secondary-link" disabled={busy} onClick={() => void checkLatest()}>{t('查看新版')}</button>}
                 </div>
                 {conflict && latest && <div role="status">
                   <strong>{t('服务端版本')}</strong>
@@ -748,7 +800,7 @@ function ChatSession({
                   className="danger-action"
                   disabled={busy || !!pendingSave || editing !== undefined}
                   onClick={async () => {
-                    if (await confirmAction({ title: t('将删除此条及后续消息，继续？'), danger: true })) {
+                    if (await confirmAction({ title: t('将删除此条及后续消息，继续？'), confirmLabel: t('删除 {count} 条消息', { count: rows.length - index }), danger: true })) {
                       void updateMessages(rows.slice(0, index));
                     }
                   }}
@@ -774,9 +826,17 @@ function ChatSession({
           <p>{t('开始对话需要自行配置 AI 服务。')}</p>
           <button
             className="chip"
-            onClick={() => {
-              focusConnection.current = true;
-              setToolsOpen(true);
+            aria-haspopup="dialog"
+            onClick={event => {
+              openedByUser.current = true;
+              settingsOpener.current = event.currentTarget;
+              if (toolsOpen && connectionPanel.current) {
+                connectionPanel.current.open = true;
+                connectionPanel.current.querySelector('summary')?.focus();
+              } else {
+                focusConnection.current = true;
+                setToolsOpen(true);
+              }
             }}
           >
             {t('AI连接设置')}
@@ -784,7 +844,18 @@ function ChatSession({
         </div>
       ) : null}
 
-      <div className="tavern-tools" hidden={!toolsOpen}>
+      <dialog ref={settingsDialog} className="tavern-tools" hidden={!toolsOpen} aria-label={t('会话设置')}
+        onCancel={event => { event.preventDefault(); closeSettings(); }}
+        onKeyDown={event => {
+          if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            closeSettings();
+          }
+        }}>
+        <div className="tavern-tools-heading">
+          <strong>{t('会话设置')}</strong>
+          <button ref={settingsClose} type="button" className="chip" onClick={closeSettings}>{t('关闭会话设置')}</button>
+        </div>
         {!privateSession && <div className="action-row">
           <button
             className="chip"
@@ -805,11 +876,6 @@ function ChatSession({
 
         <details ref={connectionPanel} className="detail-secondary">
           <summary>{t('AI连接设置')}</summary>
-          <p>
-            {t(
-              '支持 OpenAI 兼容接口与 Anthropic Messages 接口。本机模式支持无密钥的 HTTP 回环服务；密钥加密保存在当前实例。',
-            )}
-          </p>
           <TavernConnectionEditor
             settings={settings}
             disabled={busy}
@@ -991,7 +1057,7 @@ function ChatSession({
           useTranslated={useTranslated}
           onUseTranslated={setUseTranslated}
         />
-      </div>
+      </dialog>
     </section>
   );
 }

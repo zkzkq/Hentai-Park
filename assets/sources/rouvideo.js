@@ -93,13 +93,14 @@ Park.register({
       "熟女": "ناضجات"
     }
   },
-  key: 'rouvideo', name: '肉视频', version: '0.0.5', minAppVersion: '0.9.2', type: 'video', category: 'adult', color: '#E85D75',
+  key: 'rouvideo', name: '肉视频', version: '0.0.6', minAppVersion: '0.9.2', type: 'video', category: 'adult', color: '#E85D75',
   description: '成人视频库，支持分类、搜索与原生 HLS 播放', homepage: 'https://rou.video', domains: ['rou.video'], language: 'zh',
   linkPatterns: ['rou\\.video/v/([a-z0-9]+)(?:[/?#]|$)'], idPattern: '^[a-z0-9]{10,40}$',
   imageNetwork: {mode: 'browser', origin: 'https://rou.video', domains: ['v.rn252.xyz']},
   imageHeaders: {Referer: 'https://rou.video/'},
   media: {mode: 'native', scope: 'session', origin: 'https://rou.video'},
-  network: {mode: 'native', vpnHint: true}, defaultFeed: 'recommend', searchHint: '搜索作品名或标签',
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://rou.video'}], mode: 'native', vpnHint: true}, defaultFeed: 'recommend', searchHint: '搜索作品名或标签',
   feeds: [
     {key: 'recommend', label: '推荐'},
     {key: 'latest', label: '最新'},

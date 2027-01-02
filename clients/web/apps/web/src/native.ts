@@ -1,9 +1,9 @@
 import { uuid } from './uuid.js';
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import type { LibraryEntry } from './api.js';
 import { downloadTaskId } from '@hentai-park/domain-model';
 
-export type ProgressState = { position: number; duration?: number; page?: number; pageCount?: number; updatedAt: number };
+export type ProgressState = { position: number; duration?: number; page?: number; pageCount?: number; comicFinished?: boolean; updatedAt: number };
 export type DownloadState = { key: string; status: string; updatedAt: number };
 export type DownloadTelemetrySample = {
   taskId: string;
@@ -38,41 +38,43 @@ const initialState: SharedState = {
 };
 
 export type ThemeMode = 'light' | 'dark';
-function storedTheme(): ThemeMode {
-  try {
-    const value = window.localStorage.getItem('hp-theme');
-    if (value === 'light' || value === 'dark') return value;
-  } catch {
-    /* Local storage is optional. */
-  }
-  return 'dark';
-}
-let theme: ThemeMode = typeof window === 'undefined' ? 'dark' : storedTheme();
+const systemTheme = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : undefined;
 const themeListeners = new Set<() => void>();
-export function resolveThemePreference(value: unknown): ThemeMode {
-  if (value === 'light') return 'light';
-  if (value === 'dark') return 'dark';
-  return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+let themePreference: ThemeMode | 'system' = 'system';
+
+function currentTheme(): ThemeMode {
+  if (themePreference !== 'system') return themePreference;
+  return systemTheme?.matches ? 'dark' : 'light';
 }
-export function setThemeMode(next: ThemeMode) {
-  if (theme === next) return;
-  theme = next;
-  try {
-    window.localStorage.setItem('hp-theme', next);
-  } catch {
-    /* Local storage is optional. */
+
+export function setThemePreference(value: unknown) {
+  const previous = themePreference;
+  themePreference = value === 'light' || value === 'dark' ? value : 'system';
+  if (previous !== themePreference) themeListeners.forEach((listener) => listener());
+  return previous;
+}
+
+function subscribeSystemTheme(listener: () => void) {
+  if (!systemTheme) return () => {};
+  if (typeof systemTheme.addEventListener === 'function') {
+    systemTheme.addEventListener('change', listener);
+    return () => systemTheme.removeEventListener('change', listener);
   }
-  themeListeners.forEach((listener) => listener());
+  systemTheme.addListener(listener);
+  return () => systemTheme.removeListener(listener);
 }
+
+function subscribeTheme(listener: () => void) {
+  themeListeners.add(listener);
+  const unsubscribeSystem = subscribeSystemTheme(listener);
+  return () => {
+    themeListeners.delete(listener);
+    unsubscribeSystem();
+  };
+}
+
 export function useThemeMode() {
-  return useSyncExternalStore(
-    (listener) => {
-      themeListeners.add(listener);
-      return () => themeListeners.delete(listener);
-    },
-    () => theme,
-    () => 'dark' as ThemeMode,
-  );
+  return useSyncExternalStore(subscribeTheme, currentTheme, currentTheme);
 }
 
 /* Transient 1Hz download telemetry store (never triggers full-table API re-fetches) */
@@ -156,7 +158,9 @@ if (typeof window !== 'undefined') {
 export function useBackDismissable(active: boolean, onDismiss: () => void, keepOpen = false) {
   const callbackRef = useRef(onDismiss);
   callbackRef.current = onDismiss;
-  useEffect(() => {
+  // A freshly opened sheet must own Back before the first visible frame,
+  // including when the sheet opened after an async request.
+  useLayoutEffect(() => {
     if (!active || typeof window === 'undefined') return;
     const id = uuid();
     let closedByPop = false;

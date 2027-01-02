@@ -285,6 +285,15 @@
       // 需要浏览器验证、年龄确认或动态页面的源仍可显式声明 mode: 'browser'。
       o.mode = o.mode || defaults.mode || 'auto';
       const method = String(o.method).toUpperCase();
+      if (defaults.headerOrigin && new URL(o.url).origin!==defaults.headerOrigin)
+        throw new ParkError(ErrorCode.CONFIG,'站点配置无效');
+      if (defaults.pinned) {
+        if (!['GET','HEAD'].includes(method) && !(method==='POST' && o.readOnly===true && typeof o.body==='string' && !o.bodyBase64))
+          throw new ParkError(ErrorCode.UNSUPPORTED,'访问受限');
+        const requested = new URL(o.url).origin;
+        if (defaults.endpoints.some(e=>e.origin===requested && e.origin!==defaults.origin))
+          throw new ParkError(ErrorCode.BLOCKED,'访问受限');
+      }
       if ((method === 'GET' || method === 'HEAD') && (o.body != null || o.bodyBase64 != null)) {
         throw new ParkError(ErrorCode.CONFIG, '请求参数无效');
       }
@@ -353,6 +362,8 @@
         throw new ParkError(ErrorCode.CONFIRM_REQUIRED, '站点验证暂未完成', {url: address.href, status: res.status});
       }
       res.ok = res.status >= 200 && res.status < 300;
+      if (defaults.pinned && res.url && new URL(o.url).origin===defaults.origin && new URL(res.url).origin!==defaults.origin)
+        throw new ParkError(ErrorCode.BLOCKED,'访问受限');
       res.json = () => {
         try {
           return JSON.parse(res.body);
@@ -421,6 +432,8 @@
       return candidate && (candidate === initialOrigin() || config.accept(candidate)) ? candidate : '';
     }
     function current(source) {
+      if (source.network?.pinned || source.network?.ordered || source.network?.allowFallback === false)
+        return allowed(source.network.origin) || initialOrigin();
       return allowed(source.store.get('resolvedOrigin')) || initialOrigin();
     }
     async function requestAt(source, base, path, options) {
@@ -442,6 +455,7 @@
       throw new ParkError(ErrorCode.NETWORK, '访问受限');
     }
     function recoverable(error) {
+      if (error?.diagnostics?.reason === 'TLS_CERTIFICATE') return false;
       if (error?.code === 'TIMEOUT') return true;
       if (error?.code === 'CLOUDFLARE' && error.status === 403) return true;
       if (error?.code === 'BLOCKED' && error.diagnostics?.reason === 'FIREWALL_BLOCKED') return true;
@@ -450,7 +464,7 @@
     }
     async function refresh(source, failed) {
       return (async () => {
-        const values = await config.discover(source.http);
+        const values = source.network?.ordered ? source.network.endpoints.map(e=>e.origin) : await config.discover(source.http);
         if (!Array.isArray(values) || values.length > 100) throw new ParkError(ErrorCode.PARSE, '加载失败');
         for (const value of [...new Set(values)]) {
           const candidate = allowed(value);
@@ -461,7 +475,7 @@
             source.store.set('resolvedOrigin', candidate);
             return candidate;
           } catch (error) {
-            if (error?.code === 'CANCELLED') throw error;
+            if (error?.code === 'CANCELLED' || error?.diagnostics?.reason==='TLS_CERTIFICATE') throw error;
           }
         }
         return '';
@@ -487,13 +501,13 @@
         if (failure?.code === 'NETWORK' && failure.diagnostics?.reason === 'DNS' && !failure.status) {
           failure = new ParkError(ErrorCode.NETWORK, '网络连接失败', {diagnostics: failure.diagnostics});
         }
-        if (!replayable || (failure ? !recoverable(failure) : ![403, 502, 503, 504].includes(response.status))) {
+        if (source.network?.pinned || source.network?.allowFallback === false || !replayable || (failure ? !recoverable(failure) : ![403, 502, 503, 504].includes(response.status))) {
           if (failure) throw failure;
           return {response, origin: base};
         }
         let next = '';
         try { next = await refresh(source, base); }
-        catch (error) { if (error?.code === 'CANCELLED') throw error; }
+        catch (error) { if (error?.code === 'CANCELLED' || error?.diagnostics?.reason==='TLS_CERTIFICATE') throw error; }
         if (!next) {
           if (failure) throw failure;
           return {response, origin: base};
@@ -606,6 +620,9 @@
       return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
     },
     sleep(ms) {
+      // Hidden WebViews can coalesce short JS timers into one-second ticks.
+      if (Park.__native?.sleep && Number.isFinite(ms) && ms > 0 && ms <= 60000)
+        return Park.__native.sleep(Math.ceil(ms));
       return new Promise((resolve) => setTimeout(resolve, ms));
     },
     /** Serialises calls so that consecutive starts are at least `interval` ms apart. */
@@ -769,10 +786,341 @@
     return result;
   }
 
+  // An endpoint is a selectable route, never an additional network permission.
+  function endpointPlan(def) {
+    const network = def.network || {};
+    const explicit = network.endpoints;
+    const originOf = raw => /^https:\/\/[a-z0-9.-]+(?=\/|$)/i.exec(raw || '')?.[0].toLowerCase();
+    const fallback = originOf(network.origin) || originOf(def.homepage);
+    const list = explicit ?? (fallback ? [{key:'primary', origin:fallback}] : []);
+    const invalid = () => { throw new ParkError(ErrorCode.CONFIG, '站点配置无效'); };
+    if (!Array.isArray(list) || list.length > 16 || (explicit && !list.length)) invalid();
+    const keys = new Set(), origins = new Set();
+    const allowed = def.domains?.length ? def.domains :
+      [def.homepage, network.origin, def.account?.loginUrl, def.account?.cookieUrl].map(originOf).filter(Boolean).map(o=>o.slice(8));
+    for (const item of list) {
+      if (!item || typeof item.key !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(item.key) ||
+          keys.has(item.key) || origins.has(item.origin)) invalid();
+      if (explicit && (typeof item.origin !== 'string' ||
+          item.origin.length>261 || !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(item.origin) ||
+          /\.(local|localhost|internal)$/.test(item.origin) ||
+          !allowed.some(d => typeof d==='string' && (d.startsWith('*.') ? item.origin.endsWith(d.slice(1)) :
+            item.origin.slice(8) === d || item.origin.endsWith('.'+d))))) invalid();
+      keys.add(item.key);
+      origins.add(item.origin);
+    }
+    if (explicit && network.origin && !origins.has(network.origin)) invalid();
+    if (explicit && network.purpose && !['browse','api'].includes(network.purpose)) invalid();
+    if (network.fallback && !['manual','readonly'].includes(network.fallback)) invalid();
+    const saved = def.settings_?.siteEndpointOrder;
+    const preferred = typeof saved === 'string' ? saved.split(',') : [];
+    const legacy = network.legacySetting && def.settings_?.[network.legacySetting];
+    if (saved == null && legacy) preferred.push(list.find(e=>e.origin === 'https://'+legacy)?.key);
+    if (saved == null && network.legacyIndex && /^\d+$/.test(String(def.settings_?.[network.legacyIndex]))) {
+      const index = Number(def.settings_[network.legacyIndex]);
+      const origin = def.routes?.[index] ? 'https://'+def.routes[index] : list[index]?.origin;
+      preferred.push(list.find(e=>e.origin===origin)?.key);
+    }
+    const ordered = [...new Set([...preferred, ...keys])].map(key=>list.find(e=>e.key===key)).filter(Boolean);
+    return {list,ordered};
+  }
+
+  function diagnosticPlan(def, m) {
+    const caps = m.capabilities, spec = def.diagnostics;
+    const feeds = m.feeds.filter(f=>f.directory?.mode !== 'page');
+    const feed = feeds.find(f=>f.key===spec?.feed) || feeds.find(f=>f.key===m.anonymousDefaultFeed) || feeds.find(f=>f.key===m.defaultFeed) || feeds[0];
+    const entry = m.rankingOnly && m.rankings.length ? 'ranking' : feed && typeof def.feed==='function' ? 'feed' :
+      caps.search || caps.metadataSearch ? 'search' : caps.subscription ? 'subscription' : caps.reverseSearch ? 'reverse' : '';
+    const supported = {
+      feed: !!feed && typeof def.feed==='function', ranking: m.rankings.length>0,
+      page2: !!entry && !['reverse','subscription'].includes(entry),
+      search: caps.search || caps.metadataSearch, filters: caps.filterOptions,
+      detail: caps.detail || caps.metadataDetail, cover: !!feed || caps.detail || caps.metadataDetail,
+      comments: caps.comments, article: m.type==='article' && caps.detail, comic: caps.chapter && m.type==='comic', novel: caps.textChapter,
+      media: caps.videos || caps.webVideo, game: caps.onlineGame, offers: caps.gameResources,
+      card: caps.tavernAsset, magnets: caps.metadataMagnets, subscription: caps.subscription && entry==='subscription',
+      reverse: caps.reverseSearch
+    };
+    if (spec != null && (typeof spec!=='object' || !spec.checks || (spec.speed != null &&
+        (typeof spec.speed !== 'object' || typeof spec.speed.method !== 'string'))))
+      throw new ParkError(ErrorCode.CONFIG, '站点配置无效');
+    const rules = spec?.checks ?? {[entry || 'auto']:!!entry};
+    const invalid = () => { throw new ParkError(ErrorCode.CONFIG, '站点配置无效'); };
+    if (!rules || Array.isArray(rules) || typeof rules !== 'object' ||
+        ('auto' in rules && typeof rules.auto !== 'boolean')) invalid();
+    for (const [key,value] of Object.entries(rules)) {
+      if (key==='auto') continue;
+      if (!Object.prototype.hasOwnProperty.call(supported,key) || (value && !supported[key])) invalid();
+      if (typeof value!=='boolean' && !(key==='search' && value && Array.isArray(value.samples) &&
+          value.samples.length && value.samples.every(s=>['title','tag','author','workCode'].includes(s)))) invalid();
+    }
+    const checks = Object.keys(supported).filter(k=>supported[k] && (rules[k] ?? rules.auto));
+    const speed = spec?.speed?.method ?? entry;
+    const speedFeed = spec?.speed?.feed ?? feed?.key;
+    if (spec && (!speed || !checks.includes(speed) ||
+        (spec.feed != null && (typeof spec.feed!=='string' || !feeds.some(f=>f.key===spec.feed))) || !['','feed','ranking','search','subscription','reverse'].includes(speed) ||
+        (speed!==entry && (['subscription','reverse'].includes(speed) || ['subscription','reverse'].includes(entry))) ||
+        (spec.speed?.feed != null && (speed!=='feed' || !feeds.some(f=>f.key===speedFeed))) ||
+        checks.includes('page2') && !checks.includes(entry) ||
+        ['comic','novel','media','offers','game','magnets','card'].some(k=>checks.includes(k)) && supported.detail && !checks.includes('detail'))) invalid();
+    for (const endpoint of m.network.endpoints) {
+      const exclude = endpoint.diagnostics?.exclude ?? [];
+      if (!Array.isArray(exclude) || exclude.some(k=>!checks.includes(k))) invalid();
+    }
+    return {checks, entry, speed, feed:feed?.key, speedFeed, declared:!!spec, explicitEndpoints:!!def.network?.endpoints};
+  }
+
+  function routeSource(def, invocation, endpoint, diagnostic) {
+    const {ordered} = endpointPlan(def);
+    const chosen = endpoint ? ordered.find(e=>e.key===endpoint) : ordered[0];
+    if (endpoint && !chosen) throw new ParkError(ErrorCode.CONFIG, '站点配置无效');
+    const view = Object.create(def);
+    // Host-defined custom headers may contain credentials bound to the original site.
+    const bound = def.settings_?.__siteHeaders === true && ordered.length>1;
+    const primary = def.network?.origin || def.network?.endpoints?.[0]?.origin;
+    if (diagnostic && bound && chosen?.origin!==primary) throw new ParkError(ErrorCode.CONFIG,'站点配置无效');
+    view.network = {...def.network, origin:chosen?.origin || def.network?.origin,
+      endpoints:ordered, headerOrigin:bound ? primary : null, pinned:diagnostic, ordered:!!def.settings_?.siteEndpointOrder,
+      allowFallback:!bound && !diagnostic && def.network?.fallback==='readonly' && def.settings_?.siteEndpointFallback!==false};
+    if (diagnostic) {
+      // Keep route discovery, cookies and user preferences out of speculative writes.
+      const overlay = new Map(Object.entries(JSON.parse(JSON.stringify(def.store.all()))));
+      view.store = {
+        get:(key,fallback)=>overlay.has(key)?overlay.get(key):fallback,
+        set:(key,value)=>{if (value==null) overlay.delete(key); else overlay.set(key,value);},
+        all:()=>Object.fromEntries(overlay), flush:async()=>{}
+      };
+    }
+    view.http = createHttp(view, invocation);
+    view.chatHttp = createChatHttp(view, invocation);
+    view.cookies = createCookies(view, invocation);
+    if (diagnostic) {
+      const blocked = () => { throw new ParkError(ErrorCode.UNSUPPORTED, '访问受限'); };
+      view.cookies = {...view.cookies, set:blocked, clear:blocked};
+      view.chatHttp = {request:blocked};
+    }
+    return view;
+  }
+  // Only fixed read operations are admitted. A plugin cannot supply a callback or URL here.
+  async function diagnose(def, options, invocation) {
+    const m = manifestOf(def), plan = m.diagnostics;
+    const {ordered} = endpointPlan(def);
+    const routes = options.endpoint ? ordered.filter(e=>e.key===options.endpoint)
+      : options.all ? ordered : ordered.slice(0,1);
+    const custom = options.checks;
+    if (!routes.length || (!options.speed && !options.pages) ||
+        (custom != null && (!Array.isArray(custom) || custom.length>32 || !custom.every(k=>typeof k==='string'))))
+      throw new ParkError(ErrorCode.CONFIG, '站点配置无效');
+    const results = [];
+    for (const route of routes) {
+      let site;
+      try { site = routeSource(def, invocation, route.key, true); }
+      catch (e) {
+        if (e?.code!=='CONFIG') throw e;
+        results.push({key:route.key, origin:route.origin, steps:[{name:'entry',code:'CONFIG'}]});
+        continue;
+      }
+      const excluded = route.diagnostics?.exclude || [];
+      const separateSpeed = options.speed && !excluded.includes(plan.speed) &&
+        (plan.speed !== plan.entry || (plan.speed==='feed' && plan.speedFeed!==plan.feed));
+      const requested = plan.checks.filter(k=>!excluded.includes(k) &&
+        ((options.speed && !separateSpeed && k===plan.speed) || (options.pages &&
+          (custom ? custom.includes(k) : options.full || k===plan.entry))));
+      const steps = [];
+      const samples = {};
+      results.push({key:route.key, origin:route.origin, steps,...(options.nativeSamples===true ? {samples} : {})});
+      let stopped = false;
+      const fail = code => { throw new ParkError(code,''); };
+      const validate = (value, code='EMPTY') => {if (!value) fail(code);};
+      const step = async (name, work, needed=false) => {
+        if (!needed && !requested.includes(name)) return;
+        const start = Date.now();
+        let code='OK';
+        try {
+          if (stopped || (name!=='account' && name!=='speed' && (excluded.includes(name) || !plan.checks.includes(name)))) fail('SKIPPED');
+          return await work();
+        } catch (e) {
+          const reason = e?.diagnostics?.reason || e?.code;
+          if (['CANCELLED','CANCELED'].includes(reason) || e?.code==='CANCELLED') throw e;
+          code = ['TLS_CERTIFICATE','DNS','PROXY','CLOUDFLARE','CONFIRM_REQUIRED','VERIFICATION_REQUIRED',
+            'FIREWALL_BLOCKED','TIMEOUT','NETWORK','LOGIN_REQUIRED','CONFIG','UNSUPPORTED','BLOCKED','EMPTY',
+            'NO_CREDENTIALS','INVALID_CREDENTIALS','AUTH_UNVERIFIED',
+            'MISMATCH','REPEATED','SKIPPED','PARSE','HTTP','DENIED','RESOLVED','UPLOAD_REQUIRED','NO_SAMPLE'].includes(reason)
+            ? reason : 'ERROR';
+          if (['CONNECT_TIMEOUT','RECEIVE_TIMEOUT','SEND_TIMEOUT'].includes(reason)) code='TIMEOUT';
+          if (code==='ERROR' && e?.code==='NETWORK') code='NETWORK';
+          const status = Number(e?.status ?? e?.params?.status);
+          if (m.account?.required && (code==='LOGIN_REQUIRED' || (code==='HTTP' && status===401))) {
+            code='INVALID_CREDENTIALS';
+            stopped=true;
+          }
+          if ([401,403,429,451].includes(status) && code==='HTTP') code='DENIED';
+          if (['TLS_CERTIFICATE','CLOUDFLARE','FIREWALL_BLOCKED','DENIED','CONFIRM_REQUIRED','VERIFICATION_REQUIRED'].includes(code))
+            stopped = true;
+        } finally {
+          const ms=Math.max(0,Math.min(3600000,Date.now()-start));
+          // Authentication is a prerequisite. Never rank an endpoint by its login check.
+          if (name!=='account' || code!=='OK')
+            steps.push({name,code,...(options.speed && name!=='account' ? {ms} : {})});
+        }
+      };
+      if (!requested.length && !separateSpeed) {
+        steps.push({name:'entry',code:'UNSUPPORTED'});
+        continue;
+      }
+      if (m.account?.required) {
+        const ready = await step('account',async()=>{
+          if (typeof site.account.status!=='function') fail('AUTH_UNVERIFIED');
+          const status=await site.account.status.call(site);
+          if (status?.loggedIn===true) return true;
+          if (status?.configured===false) fail('NO_CREDENTIALS');
+          if (status?.configured===true && status.loggedIn===false && status.verified!==false)
+            fail('INVALID_CREDENTIALS');
+          fail('AUTH_UNVERIFIED');
+        },true);
+        if (!ready) continue;
+      }
+      const rows = page => Array.isArray(page) ? page : [...(page?.items||[]),...(page?.sections||[]).flatMap(s=>s.items||[])];
+      const nonempty = page => {
+        validate(rows(page).some(r=>String(r?.title || r?.name || '').trim()));
+        return page;
+      };
+      const feed = m.feeds.find(f=>f.key===plan.feed);
+      const board = m.rankings[0];
+      const query = (item,page=1,cursor) => ({page,cursor,offset:0,common:{},
+        options:Object.fromEntries((item?.options||[]).filter(o=>o.default!==undefined).map(o=>[o.key,o.default]))});
+      const rank = q => typeof site.ranking==='function' ? site.ranking(board.key,q) : site.feed(board.feed,q);
+      const search = (keyword,q) => typeof site.search==='function'
+        ? site.search({...q,keyword,filters:{}}) : site.metadataSearch(keyword);
+      const list = (page,cursor,offset=0) => {
+        const q = {...query(plan.entry==='ranking' ? board : feed,page,cursor),offset};
+        return plan.entry==='ranking' ? rank(q) : plan.entry==='search' ? search('test',q) : site.feed(plan.feed,q);
+      };
+      if (separateSpeed) {
+        await step('speed',async()=>{
+          const speedFeed=m.feeds.find(f=>f.key===plan.speedFeed);
+          const page=plan.speed==='ranking' ? await rank(query(board)) :
+            plan.speed==='search' ? await search('test',query()) : await site.feed(plan.speedFeed,query(speedFeed));
+          nonempty(page);
+        },true);
+      }
+      if (plan.entry==='reverse') {
+        await step('reverse',()=>fail('UPLOAD_REQUIRED'));
+        continue;
+      }
+      if (plan.entry==='subscription') {
+        await step('subscription',async()=>{
+          if (!m.idExample || !site.subscription.resolve) fail('NO_SAMPLE');
+          const target=await site.subscription.resolve.call(site,m.idExample);
+          validate(target?.id);
+          nonempty(await site.subscription.posts.call(site,target.id,{cursor:null}));
+        });
+        continue;
+      }
+      const needsSample = requested.some(k=>!['ranking','filters','reverse'].includes(k));
+      const first = plan.entry && await step(plan.entry,async()=>nonempty(await list(1)),needsSample);
+      if (plan.entry!=='ranking') await step('ranking',async()=>nonempty(await rank(query(board))));
+      await step('filters',async()=>{
+        const dynamic = o=>o.dynamic && !o.dependsOn?.length;
+        const f=m.feeds.find(f=>f.options?.some(dynamic));
+        const filter=(f?.options || m.searchFilters).find(dynamic);
+        if (!filter) fail('NO_SAMPLE');
+        const choices=await site.filterOptions({scope:f?'feed':'search',feed:f?.key,keyword:'',filter:filter.key,values:{}});
+        validate(Array.isArray(choices) && choices.length);
+      });
+      await step('page2',async()=>{
+        if (!first?.hasNext) fail('SKIPPED');
+        const next=nonempty(await list(2,first.cursor,rows(first).length));
+        const ids=new Set(rows(first).map(r=>r.id||r.title));
+        validate(rows(next).some(r=>!ids.has(r.id||r.title)),'REPEATED');
+      });
+      const item=rows(first).find(r=>r.workId || r.id);
+      const id=String(item?.workId || item?.id || '');
+      const detail = await step('detail',async()=>{
+        if (!id) fail('SKIPPED');
+        const d=site.detail ? await site.detail(id,item) : await site.metadataDetail(id,item);
+        validate(d?.title);
+        if (d.id!=null) validate(String(d.id)===id,'MISMATCH');
+        return d;
+      },requested.some(k=>['comic','novel','media','game','offers','card','magnets','comments','article'].includes(k)) && plan.checks.includes('detail'));
+      if (plan.entry!=='search') await step('search',async()=>{
+        if (!item) fail('SKIPPED');
+        const fields=def.diagnostics?.checks?.search?.samples || ['workCode','tag','author','title'];
+        // Keep spelling and underscores in structured tags. Fall back to short title
+        // fragments so a synthetic title or an empty query cannot fail the entire check.
+        const entries=[detail,item].filter(Boolean);
+        const text=t=>typeof t==='string' ? t : t?.keyword || t?.name;
+        const firstText=values=>values.map(text).find(t=>typeof t==='string' && t.trim());
+        const tags=entries.flatMap(r=>Array.isArray(r.tags)?r.tags:[]).flatMap(t=>t?.tags || t);
+        const titles=[...entries,...rows(first).slice(1,5)].flatMap(row=>
+          String(row.title || row.name || '').match(/[\u3400-\u9fff]{2,4}|[\p{L}\p{N}_-]+/gu) || []);
+        const words={
+          workCode:[firstText(entries.flatMap(r=>[r.workCode,r.code]))],
+          tag:[firstText(tags)],
+          author:[firstText(entries.flatMap(r=>r.authors||[]))],
+          title:titles.map(t=>t.replace(/^[-_]+|[-_]+$/g,''))
+        };
+        const valid=word=>typeof word==='string' && word.trim().length>=2 && word.length<=40 &&
+          /\p{L}/u.test(word) && word.toLowerCase()!==m.key.toLowerCase();
+        const candidates=[...new Set(fields.flatMap(f=>words[f]).filter(valid))].slice(0,3);
+        if (!candidates.length) fail('NO_SAMPLE');
+        for (const word of candidates) {
+          const found=await search(word.slice(0,40),query());
+          if (rows(found).length) return nonempty(found);
+        }
+        fail('EMPTY');
+      });
+      const resolved = url => {validate(/^https:\/\/[^/]+/i.test(url||''));fail('RESOLVED');};
+      await step('cover',()=>{
+        if (!item) fail('SKIPPED');
+        samples.cover={url:detail?.cover||item.cover};
+        resolved(samples.cover.url);
+      });
+      const chapter=detail?.chapters?.[0]?.id || detail?.singleChapterId || '_';
+      const content = (name,run) => step(name,()=>detail ? run() : fail('SKIPPED'));
+      await content('comments',async()=>validate(Array.isArray((await site.comments(id,{page:1,url:detail.url}))?.items),'PARSE'));
+      await content('article',()=>validate(detail.blocks?.some(b=>['text','image','video'].includes(b.type))));
+      await content('comic',async()=>{
+        const page=await site.chapter(id,chapter);
+        const first=(page?.pages||page)?.[0];
+        validate(first);
+        if (typeof first==='string' || first.url) samples.comic={url:typeof first==='string'?first:first.url};
+        fail('RESOLVED');
+      });
+      await content('novel',async()=>{
+        const text=await site.textChapter(id,chapter);
+        validate((typeof text==='string'?text:text?.text)?.trim() || text?.paragraphs?.length);
+      });
+      await content('media',async()=>{
+        let episode=detail.blocks?.find(b=>b.type==='video')?.id || chapter;
+        if (m.type==='article' && episode==='_') fail('NO_SAMPLE');
+        let node=detail.voiceRoot;
+        for(let i=0;i<5 && node?.type==='directory' && site.voiceDirectory;i++) {
+          const entries=rows(await site.voiceDirectory(id,node.id,{page:1}));
+          node=entries.find(n=>['video','audio'].includes(n.type)) || entries.find(n=>n.type==='directory');
+        }
+        episode=node?.id || episode;
+        if (site.videos) {
+          const lines=await site.videos(id,episode);
+          samples.media=lines?.find?.(line=>line.preferred) || lines?.[0];
+          resolved(samples.media?.url);
+        }
+        else resolved((await site.webVideo(id,episode))?.url);
+      });
+      await content('offers',async()=>{const r=await site.gameResources(id);validate((r?.items || r?.resources || r)?.length);});
+      await content('game',async()=>resolved((await site.onlineGame(id))?.url));
+      await content('card',async()=>validate(await site.tavernAsset(id,item)));
+      await content('magnets',async()=>{const r=await site.metadataMagnets(id);validate((r?.items || r)?.length);});
+      await step('reverse',()=>fail('UPLOAD_REQUIRED'));
+    }
+    return results;
+  }
+
   /** Strips functions so that the manifest can cross the bridge as JSON. */
   function manifestOf(def) {
     const pick = (obj) => JSON.parse(JSON.stringify(obj === undefined ? null : obj));
-    return {
+    const {list} = endpointPlan(def);
+    const manifest = {
       apiVersion: def.apiVersion || API_VERSION,
       minAppVersion: def.minAppVersion,
       maxAppVersion: def.maxAppVersion,
@@ -838,6 +1186,7 @@
       searchCommonFilters: pick(def.searchCommonFilters || {}),
       searchHint: def.searchHint || '',
       capabilities: {
+        diagnose: true,
         previewContent: def.previewContent === true,
         metadataSearch: typeof def.metadataSearch === 'function',
         metadataDetail: typeof def.metadataDetail === 'function',
@@ -846,6 +1195,8 @@
         danmaku: typeof def.danmaku === 'function',
         resolveContentLink: typeof def.resolveContentLink === 'function',
         searchLink: typeof def.searchLink === 'function',
+        ...(Park.__native?.authorSearch === true && typeof def.searchAuthors === 'function'
+          ? { searchAuthors: true } : {}),
         liveChat: typeof def.liveChat === 'function' && typeof def.liveChatEvent === 'function',
         reverseSearch: typeof def.reverseSearch === 'function',
         interaction: typeof def.interaction === 'function',
@@ -878,6 +1229,18 @@
         status: !!(def.account && typeof def.account.status === 'function'),
       },
     };
+    manifest.network.endpoints = pick(list);
+    manifest.diagnostics = diagnosticPlan(def, manifest);
+    if (list.length > 1) {
+      if (def.network.legacySetting) manifest.settings=manifest.settings.filter(s=>s.key!==def.network.legacySetting);
+      if (manifest.settings.some(s=>s.key==='siteEndpointOrder')) throw new ParkError(ErrorCode.CONFIG,'站点配置无效');
+      if (manifest.settings.some(s=>s.key==='siteEndpointFallback')) throw new ParkError(ErrorCode.CONFIG,'站点配置无效');
+      if (def.network?.fallback==='readonly') {
+        manifest.settings.unshift({key:'siteEndpointFallback',type:'switch',label:'只读请求失败时切换入口',default:true});
+      }
+      manifest.settings.unshift({key:'siteEndpointOrder',type:'text',label:'访问域名',endpoints:pick(list),default:''});
+    }
+    return manifest;
   }
 
   // 评论只转换成文本、链接与图片数据，绝不把原站 HTML 交给界面执行。
@@ -1270,13 +1633,16 @@
 
     // Internal bridges can move a detached JSON snapshot to the host without
     // materializing a second object graph inside the plugin runtime.
-    async __invokeEncoded(key, path, args, invocation) {
+    async __invokeEncoded(key, path, args, invocation, onFirstBatch) {
       if (invocation === null) invocation = undefined;
       const entry = sources[key];
       if (!entry) return { ok: false, error: { code: ErrorCode.CONFIG, message: '站点未加载' } };
       try {
         await entry.ready;
         // Namespaced methods ("account.login") still run with the source as `this`.
+        if (path === 'diagnose') {
+          return {ok:true,json:encodeResult(await diagnose(entry.def,args?.[0]||{},invocation))};
+        }
         let target = entry.def;
         for (const part of String(path).split('.')) target = target ? target[part] : undefined;
         if (path === 'subscription.media') {
@@ -1429,6 +1795,15 @@
           if (!feed) throw new ParkError(ErrorCode.CONFIG, '未知列表');
           const request = args?.[1] || {};
           args = [args[0], {...request, common: normalizeCommonFilters(request.common, feed.commonFilters || {})}];
+          if (typeof onFirstBatch === 'function' && request.page === 1 && !request.cursor) {
+            // Keep the callback out of queries, copied options and persisted state.
+            Object.defineProperty(args[1], 'onFirstBatch', {value(items) {
+              if (!onFirstBatch || !Array.isArray(items) || !items.length) return;
+              const send = onFirstBatch;
+              onFirstBatch = null;
+              send(items);
+            }});
+          }
         } else if (path === 'search') {
           const request = args?.[0] || {};
           args = [{...request, common: normalizeCommonFilters(request.common, entry.def.searchCommonFilters || {})}];
@@ -1441,7 +1816,9 @@
         const http = invocation === undefined ? entry.def.http : createHttp(entry.def, invocation);
         const chatHttp = invocation === undefined ? entry.def.chatHttp : createChatHttp(entry.def, invocation);
         const cookies = invocation === undefined ? entry.def.cookies : createCookies(entry.def, invocation);
-        const receiver = invocation === undefined ? entry.def : new Proxy(entry.def, {
+        const routed = entry.def.network?.endpoints?.length > 1 ? routeSource(entry.def,invocation,null,false) : null;
+        const receiver = routed ? new Proxy(routed,{set:(_,key,value)=>Reflect.set(entry.def,key,value)}) :
+          invocation === undefined ? entry.def : new Proxy(entry.def, {
           get: (def, property, receiver) => property === 'http' ? http : property === 'chatHttp' ? chatHttp :
             property === 'cookies' ? cookies : Reflect.get(def, property, receiver),
           set: (def, property, value) => Reflect.set(def, property, value),

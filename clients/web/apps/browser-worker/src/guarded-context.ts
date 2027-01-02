@@ -11,14 +11,14 @@ import {
 } from '@hentai-park/source-host';
 import { toPluginError, toAbortError, type PluginManifest, type PluginError } from '@hentai-park/source-contract';
 import { interceptRequests } from './interception.js';
-import type { BrowserCookie } from './index.js';
+import type { BrowserCookie, BrowserRoute } from './index.js';
 import { createBrowserTunnel } from './browser-tunnel.js';
 import { getSourceUserAgent } from './user-agent.js';
 
 export interface GuardedContextOptions {
   domains: string[];
   browserNetwork?: boolean;
-  prepareRequest?: (request: NetworkRequest) => Promise<Record<string, string>>;
+  prepareRequest?: (request: NetworkRequest, source: ReturnType<BrowserRoute['request']>) => Promise<Record<string, string>>;
   response?: (request: { url: string; method: string }, response: NetworkResponse) => Promise<void>;
   navigationDomains?: string[];
   frameDomains?: string[];
@@ -472,13 +472,13 @@ export async function createGuardedContext(options: GuardedContextOptions): Prom
                 ...(options.signal ? [options.signal] : []),
               ]),
             };
+            if (options.prepareRequest) input.headers = await options.prepareRequest(input, request);
             if (tunnel) {
               tunnel.approve(pinned.target, pinned.addresses);
-              await route.continueRequest!(options.prepareRequest ? await options.prepareRequest(input) : headers);
+              await route.continueRequest!(input.headers ?? headers);
               return;
             }
             const effectiveDomains = domains ?? [pinned.target.hostname];
-            if (options.prepareRequest) input.headers = await options.prepareRequest(input);
             const result = options.transport
               ? await options.transport(input, effectiveDomains)
               : await new NetworkBroker(

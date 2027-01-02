@@ -23,18 +23,15 @@ internal sealed class CommonFilterEditor
             if (rule.Shared && !heading)
             {
                 heading = true;
-                panel.Children.Add(ParkKit.SerifHeader(L.Tr("通用筛选"), 18));
+                panel.Children.Add(ParkKit.SectionHeading(L.Tr("通用筛选")));
             }
             var values = saved?[rule.Key] as JsonObject;
             panel.Children.Add(new TextBlock { Text = L.Tr(rule.Title), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-            var row = new Park.App.Controls.FlowWrapPanel { HorizontalSpacing = 8, VerticalSpacing = 6 };
-            panel.Children.Add(row);
             TextBox? Field(bool enabled, string key, string label)
             {
                 if (!enabled) return null;
                 var box = new TextBox { Header = L.Tr(label), MinWidth = 124, Text = values?[key]?.ToString() ?? "" };
                 box.TextChanged += (_, _) => Validate();
-                row.Children.Add(box);
                 return box;
             }
             var min = Field(rule.Min, "min", "最小值");
@@ -54,7 +51,13 @@ internal sealed class CommonFilterEditor
                             if (other.Order != null && other.Order != order) other.Order.SelectedIndex = 0;
                     Validate();
                 };
-                row.Children.Add(order);
+            }
+            var range = new FrameworkElement?[] { min, max }.OfType<FrameworkElement>().ToArray();
+            if (range.Length > 0) panel.Children.Add(ParkKit.Fields(range));
+            if (order != null)
+            {
+                order.HorizontalAlignment = HorizontalAlignment.Stretch;
+                panel.Children.Add(order);
             }
             _fields.Add((rule, min, max, order));
         }

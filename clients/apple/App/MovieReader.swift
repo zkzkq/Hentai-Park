@@ -138,6 +138,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
   private var incognito = false
   private var playlistPermission: AuthorPlaylistPermission?
   @Published private(set) var temporarySpeed = false
+  @Published var skipHint: ParkAdjustment?
   private var priorRate: Float = 1
   private var stamp: Int64 = 0
   private var lastPosition: Int64?
@@ -147,7 +148,8 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
   private var draining: Task<Void, Never>? { didSet { reaper.draining = draining } }
 
   func load(key: ChapterKey, title: String, incognito: Bool, library: SourceLibrary?, bundle: ChapterKey?,
-            recording: RecordingVolume?, line: Line?, playlistPermission: AuthorPlaylistPermission?, initialOffsetMS:Int64?=nil, live: Bool = false)
+            recording: RecordingVolume?, line: Line?, playlistPermission: AuthorPlaylistPermission?, initialOffsetMS:Int64?=nil, live: Bool = false,
+            prepared: VideoLines? = nil, restartCompleted: Bool = false)
     async
   {
     let closed = close()
@@ -174,7 +176,9 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
       } else if let bundle {
         route = try await session.bundleMedia(bundle, node: key.chapterId)
       } else if let library {
-        let choices = try await session.videoChoices(library, key: key)
+        let choices: VideoLines
+        if let prepared { choices = prepared }
+        else { choices = try await session.videoChoices(library, key: key) }
         if let web = choices.webPlayback() {
           try Task.checkCancellation()
           guard identity == generation else { throw CancellationError() }
@@ -219,7 +223,8 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
       let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
       preparingPlayer = player
       let end = playbackSeconds(time.seconds).flatMap { $0 > 0 ? $0 : nil }
-      let savedStart=min(end ?? Int64.max,max(0,previous?.positionSeconds ?? 0))
+      var savedStart = min(end ?? Int64.max, max(0, previous?.positionSeconds ?? 0))
+      if restartCompleted, let end, savedStart >= end - 1 { savedStart = 0 }
       var seekTime=CMTime(value:savedStart,timescale:1)
       if let ms=initialOffsetMS {
         let exact=CMTime(value:max(0,ms),timescale:1000)
@@ -322,6 +327,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
     return save
   }
 
+  private(set) var heldRate: Float = 2
   func skip(_ seconds: Double) {
     guard let player, let duration = player.currentItem?.duration.seconds,
           duration.isFinite, duration > 0 else { return }
@@ -329,22 +335,29 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
     guard current.isFinite else { return }
     let destination = min(duration, max(0, current + seconds))
     player.seek(to: CMTime(seconds: destination, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    if let target = Int64(exactly: destination.rounded(.down)), let total = Int64(exactly: duration.rounded(.down)) {
+      skipHint = ParkAdjustment(text: ParkAspect.formatSeconds(target) + " / " + ParkAspect.formatSeconds(total))
+    }
   }
 
   func holdSpeed(_ pressed: Bool) {
     if pressed {
       guard !temporarySpeed, let player, player.timeControlStatus == .playing, player.rate > 0 else { return }
       priorRate = player.rate
-      player.rate = 2
+      let speed = UserDefaults.standard.integer(forKey: "videoLongPressSpeed")
+      heldRate = Float((2...4).contains(speed) ? speed : 2)
+      player.rate = heldRate
+      skipHint = nil
       temporarySpeed = true
     } else if temporarySpeed {
       temporarySpeed = false
-      if let player, player.rate == 2 { player.rate = priorRate }
+      if let player, player.rate == heldRate { player.rate = priorRate }
     }
   }
 
   func interrupt() {
     VoiceRemoteControls.shared.end(self)
+    skipHint = nil
     holdSpeed(false)
     webPaused = true
     player?.pause()
@@ -444,16 +457,35 @@ enum ShortCachePlan {
   }
 }
 
+// An explicit next action can arrive while a speculative page is already
+// loading. Keep just one request, tied to the clip the user was watching.
+struct ShortPageAdvance {
+  private(set) var origin: String?
+  mutating func request(from id: String?) { origin = id }
+  mutating func cancel() { origin = nil }
+
+  mutating func consume(focus: String?, inserted: String?, hasNext: Bool) -> String? {
+    guard let origin, origin == focus else { cancel(); return nil }
+    if inserted != nil || !hasNext { cancel() }
+    return inserted
+  }
+}
+
 @MainActor private final class ShortMovieDeck:ObservableObject {
   @Published var current:MoviePlayback?
   @Published var registerFailed=false
+  // Keep the same AVKit controller mounted when a fast swipe outruns preloading.
+  let placeholder = AVPlayer()
   private var playingID:String?
+  private var sound: (muted: Bool, volume: Float)?
   private var recent=[String]()
   private var slots=[String:MoviePlayback]()
+  func preparedPlayer(_ id: String) -> AVPlayer? { slots[id]?.player }
   private var loads=[String:Task<Void,Never>]()
   private var work:Task<Void,Never>?
   private var generation=UUID()
   func reset(){
+    if let player = current?.player { sound = (player.isMuted, player.volume) }
     generation=UUID();work?.cancel();work=nil
     for loader in loads.values{loader.cancel()};loads=[:]
     for slot in slots.values{slot.close()};slots=[:];playingID=nil;recent=[];current=nil
@@ -463,7 +495,11 @@ enum ShortCachePlan {
     guard let chosen=rows.first(where:{$0.id==id}) else{return}
     let old=playingID
     if old != id || force {
-      if let old,let previous=slots[old]{previous.interrupt();previous.setIncognito(true)}
+      if let old,let previous=slots[old] {
+        if let player=previous.player { sound=(player.isMuted,player.volume) }
+        previous.interrupt()
+        previous.setIncognito(true)
+      }
     }
     if force {loads[id]?.cancel();loads[id]=nil;slots.removeValue(forKey:id)?.close()}
     playingID=id;recent.removeAll{$0==id};recent.insert(id,at:0)
@@ -493,7 +529,8 @@ enum ShortCachePlan {
           else {
             let episode=row.singleChapterId.flatMap{$0.isEmpty ? nil : $0} ?? "_"
             pending=Task{await slot.load(key:ChapterKey(source:site.key,workId:row.id,chapterId:episode),
-              title:row.title,incognito:true,library:library,bundle:nil,recording:nil,line:nil,playlistPermission:nil)}
+              title:row.title,incognito:true,library:library,bundle:nil,recording:nil,line:nil,playlistPermission:nil,
+              restartCompleted: true)}
             self.loads[key]=pending
           }
           await pending.value
@@ -502,7 +539,18 @@ enum ShortCachePlan {
         }
         if key==id {
           slot.setIncognito(incognito)
-          if play {slot.player?.play()}
+          if (old != id || force), let player = slot.player, let sound = self.sound {
+            player.isMuted = sound.muted
+            player.volume = sound.volume
+          }
+          if play, let player = slot.player {
+            if let duration = player.currentItem?.duration.seconds, duration.isFinite, duration > 0,
+               player.currentTime().seconds >= duration - 0.2 {
+              guard await player.seek(to: .zero), !Task.isCancelled,
+                    self.generation == ticket, slot.player === player else { return }
+            }
+            player.play()
+          }
         }
       }
     }
@@ -517,8 +565,8 @@ enum ShortCachePlan {
   @Environment(\.privacyObscured) private var obscured
   var body: some View {
     Button(tr("去确认")) { visiting = true }
-      .sheet(isPresented: $visiting) {
-        SiteVisit(playback: page, tr: tr) { resume in
+      .parkSheet(isPresented: $visiting) {
+        SiteVisit(playback: page, tr: tr, isCurrent: { visiting }) { resume in
           visiting = false
           if resume && !obscured { retry() }
         }
@@ -528,6 +576,66 @@ enum ShortCachePlan {
   }
 }
 
+private struct MovieGestureSettings: View {
+  let tr: (String) -> String
+  @AppStorage("videoLongPressSpeed") private var rate = 2
+  @AppStorage("videoDoubleTapSeekSeconds") private var seconds = 5
+
+  static var jump: Double {
+    let value = UserDefaults.standard.integer(forKey: "videoDoubleTapSeekSeconds")
+    return Double([5,10,15,30].contains(value) ? value : 5)
+  }
+  var body: some View {
+    Picker(tr("双击快进或快退的时长"),selection:$seconds) {
+      ForEach([5,10,15,30],id:\.self) { value in Text(tr("{seconds}秒").replacingOccurrences(of: "{seconds}", with: String(value))).tag(value) }
+    }
+    Picker(tr("长按时的播放速度"),selection:$rate) {
+      ForEach([2,3,4],id:\.self) { value in Text("\(value)×").tag(value) }
+    }
+  }
+}
+
+@MainActor private struct FailedMovieNavigation: ViewModifier {
+  let move: ((Int) -> Void)?
+  @Environment(\.scenePhase) private var phase
+  @Environment(\.privacyObscured) private var obscured
+
+  @ViewBuilder func body(content: Content) -> some View {
+    if let move {
+      content.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+        #if os(iOS)
+        .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { gesture in
+          let delta = gesture.translation
+          guard phase == .active, !obscured, abs(delta.height) >= 48,
+                abs(delta.height) > abs(delta.width) * 1.5 else { return }
+          move(delta.height < 0 ? 1 : -1)
+        })
+        #else
+        .background(MovieMouseHold(enabled: phase == .active && !obscured,
+          change: { _ in }, skip: { _ in }, move: move))
+        #endif
+    } else { content }
+  }
+}
+
+#if os(iOS)
+// A preview attaches to an existing silent slot. It never loads or plays an item itself.
+@MainActor private struct AdjacentMovieFrame: UIViewRepresentable {
+  final class Surface: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+  }
+  let player: AVPlayer?
+  func makeUIView(context: Context) -> Surface {
+    let surface = Surface()
+    surface.backgroundColor = .black
+    surface.isUserInteractionEnabled = false
+    return surface
+  }
+  func updateUIView(_ view: Surface, context: Context) { (view.layer as? AVPlayerLayer)?.player = player }
+  static func dismantleUIView(_ view: Surface, coordinator: ()) { (view.layer as? AVPlayerLayer)?.player = nil }
+}
+#endif
+
 @MainActor private struct ShortMovieSurface:View {
   @ObservedObject var playback:MoviePlayback
   @Environment(\.scenePhase) private var phase
@@ -535,40 +643,219 @@ enum ShortCachePlan {
   let tr:(String)->String
   let retry:()->Void
   let finished:()->Void
+  let move: (Int) -> Void
+  let placeholder: AVPlayer
+  let immersive: Bool
+  let neighbor: (Int) -> AVPlayer?
+  @State private var drag: CGFloat = 0
   var body:some View {
     Group {
-      if let player=playback.player,!playback.failed {
+      if !playback.failed && playback.web == nil {
+        let player = playback.player ?? placeholder
         Group {
           #if os(iOS)
           MovieTouchPlayer(playback: playback, player: player, holdEnabled: phase == .active && !obscured,
-            automaticNowPlaying: false, isLive: false, change: playback.holdSpeed, skip: playback.skip, chat: nil)
+            automaticNowPlaying: false, isLive: false, change: playback.holdSpeed, skip: playback.skip, chat: nil, move: move,
+            paging: immersive, previewOffset: { drag = $0 })
+            .background {
+              if immersive && drag != 0 && !obscured {
+                GeometryReader { bounds in
+                  AdjacentMovieFrame(player: neighbor(drag < 0 ? 1 : -1))
+                    .offset(y: drag + (drag < 0 ? bounds.size.height : -bounds.size.height))
+                    .accessibilityHidden(true)
+                }
+              }
+            }.clipped()
           #else
-          VideoPlayer(player: player)
-            .background(MovieMouseHold(enabled: phase == .active && !obscured, change: playback.holdSpeed, skip: playback.skip))
+          VerticalMoviePlayer(player: player, input: MovieMouseHold(enabled: phase == .active && !obscured,
+            change: playback.holdSpeed, skip: playback.skip, move: move))
           #endif
         }
           .overlay(alignment: .top) {
-            if playback.temporarySpeed {
-              Text("2×").monospacedDigit().padding(6).background(.regularMaterial, in: Capsule())
-                .padding().allowsHitTesting(false)
+            ParkAdjustmentBadge(adjustment: $playback.skipHint, held: playback.temporarySpeed ? "\(Int(playback.heldRate))×" : nil)
+          }
+          .overlay { if playback.player == nil { ProgressView().allowsHitTesting(false) } }
+          .accessibilityIdentifier("short-native-player")
+          .task(id: ObjectIdentifier(playback)) {
+            while !Task.isCancelled {
+              do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+              playback.tick()
             }
           }
-          .accessibilityIdentifier("short-native-player")
-          .task {while !Task.isCancelled {do{try await Task.sleep(nanoseconds:2_000_000_000)}catch{return};playback.tick()}}
           .onReceive(NotificationCenter.default.publisher(for:.AVPlayerItemDidPlayToEndTime)){event in
             guard let item=event.object as? AVPlayerItem,item===player.currentItem else{return}
             playback.checkpoint()
             finished()
           }
-      } else if playback.failed || playback.web != nil {
+      } else {
         VStack {
           if let page = playback.confirmation {
             Text(tr("站点需要在浏览器中确认后访问"))
             MovieConfirmationButton(page: page, tr: tr, retry: retry)
           } else { Text(tr(playback.failureMessage ?? "短视频播放失败")) }
           Button(tr("重试"), action: retry)
+        }.modifier(FailedMovieNavigation(move: move))
+      }
+    }
+  }
+}
+
+private extension Notification.Name {
+  static let verticalModeChanged = Notification.Name("park.verticalModeChanged")
+}
+
+@MainActor private struct VerticalModeHost<Content: View>: View {
+  let session: ProgressSession
+  let tr: (String) -> String
+  let close: () -> Void
+  @ViewBuilder let content: (Bool) -> Content
+  @State private var mode: String?
+  @State private var saving = false
+  @State private var failed = false
+  @State private var attempt = 0
+
+  var body: some View {
+    Group {
+      if let mode, mode != "ask" {
+        content(mode == "immersive")
+      } else if mode == "ask" || failed {
+        ScrollView {
+          VStack(spacing: 18) {
+            Text(tr("竖屏播放模式")).font(.headline)
+            Text(tr("标准模式保留原有布局，沉浸模式以画面为主，操作靠右。稍后可在设置中更改。"))
+            if failed { Text(tr("保存失败，请重试")) }
+            if mode == nil {
+              Button(tr("重试")) { attempt += 1 }
+            } else {
+              Button(tr("标准模式")) { choose("standard") }.buttonStyle(.bordered)
+              Button(tr("沉浸模式")) { choose("immersive") }.buttonStyle(.bordered)
+            }
+            Button(tr("返回"), action: close)
+          }.disabled(saving).padding().frame(maxWidth: 460).frame(maxWidth: .infinity)
         }
-      } else {ParkPageLoading()}
+      } else { ProgressView() }
+    }
+    .task(id: attempt) {
+      do { mode = try await session.verticalPlaybackMode(); failed = false }
+      catch { if !Task.isCancelled { failed = true } }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .verticalModeChanged)) { event in
+      if let value = event.object as? String, value != "ask" { mode = value }
+    }
+  }
+  private func choose(_ value: String) {
+    guard !saving else { return }
+    saving = true
+    Task {
+      defer { saving = false }
+      do {
+        try await session.setVerticalPlaybackMode(value)
+        mode = value
+        NotificationCenter.default.post(name: .verticalModeChanged, object: value)
+      } catch { failed = true }
+    }
+  }
+}
+
+struct VerticalMovieItem {
+  let session: ProgressSession
+  let source: String
+  let id: String
+  let locale: String
+  let library: SourceLibrary?
+  let site: InstalledSite?
+  let summary: SiteWork?
+  let stored: LibraryWork?
+  var downloadable: Bool { library != nil && site?.nativeVideo == true && summary != nil }
+}
+
+@MainActor private struct VerticalMovieActions: View {
+  let item: VerticalMovieItem
+  let tr: (String) -> String
+  let incognito: Bool
+  @Binding var downloading: Bool
+  @Binding var commenting: Bool
+  @State private var favorite: Bool?
+  @State private var busy = false
+  @State private var failed = false
+  @State private var revision = 0
+
+  var body: some View {
+    VStack(spacing: 12) {
+      Button(action: toggle) {
+        Image(systemName: favorite == true ? "heart.fill" : "heart")
+      }
+      .accessibilityLabel(tr(favorite == true ? "取消应用内收藏" : "应用内收藏"))
+      .disabled(busy || favorite == nil)
+      if let library = item.library, let site = item.site, let row = item.summary, site.comments && row.allowsComments {
+        Button { commenting = true } label: { Image(systemName: "bubble.left") }
+          .accessibilityLabel(tr("评论"))
+          .parkSheet(isPresented: $commenting) {
+            VStack {
+              ParkSubpageHeader(title: tr("评论"), backLabel: tr("返回")) { commenting = false }
+              ScrollView {
+                DetailEntriesPanel(initiallyExpanded: true, session: item.session, library: library, site: site, work: row,
+                  kind: .comments, locale: item.locale, incognito: incognito, tr: tr, select: { _ in }).padding()
+              }
+            }.parkPageSurface()
+          }
+      }
+    }
+    .buttonStyle(ParkCircleGlassButtonStyle())
+    .padding(.trailing, 12)
+    .task(id: revision) {
+      do { favorite = try await item.session.isFavorite(source: item.source, work: item.id) }
+      catch { if !Task.isCancelled { failed = true } }
+    }
+    .alert(tr("保存失败，请重试"), isPresented: $failed) {
+      Button(tr("重试")) { revision += 1 }
+    }
+    .parkSheet(isPresented: $downloading) {
+      if let library = item.library, let site = item.site, let row = item.summary {
+        VerticalDownload(item: item, library: library, site: site, row: row, tr: tr)
+      }
+    }
+  }
+
+  private func toggle() {
+    guard !busy, let favorite else { return }
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        if let library = item.library, let site = item.site, let summary = item.summary {
+          _ = try await item.session.changeSiteWorkFavorite(library, site: site, item: summary, favorite: !favorite)
+        } else if let stored = item.stored {
+          try await item.session.setStoredFavorite(stored, enabled: !favorite)
+        }
+        self.favorite = !favorite
+      } catch { failed = true }
+    }
+  }
+}
+
+@MainActor private struct VerticalDownload: View {
+  let item: VerticalMovieItem
+  let library: SourceLibrary
+  let site: InstalledSite
+  let row: SiteWork
+  let tr: (String) -> String
+  @State private var work: LibraryWork?
+  @State private var failed = false
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    Group {
+      if let work {
+        SiteDownload(session: item.session, library: library, detail: row, work: work, tr: tr)
+      } else if failed {
+        Button(tr("返回")) { dismiss() }
+        Text(tr("加载失败"))
+      } else { ProgressView() }
+    }.task {
+      if let stored = item.stored { work = stored; return }
+      do { work = try await item.session.openSiteWork(library, site: site, item: row, incognito: true) }
+      catch { if !Task.isCancelled { failed = true } }
     }
   }
 }
@@ -577,10 +864,20 @@ enum ShortCachePlan {
   let session:ProgressSession
   let library:SourceLibrary
   let site:InstalledSite
+  let locale: String
   let initialID:String?
+  let seed: [SiteWork]
+  let seedPage: Int
+  let seedCursor: String?
+  let seedCursors: Set<String>
+  let seedNext: Bool
+  let seedReveal: Bool
+  let filter: ([SiteWork]) -> [SiteWork]
   let incognito:Bool
   let tr:(String)->String
   let close:()->Void
+  let showDetails: (SiteWork) -> Void
+  let remember: (String) -> Void
   let load:(Int,String?,Bool,ManualRead?) async throws->SiteWorkPage
   @Environment(\.scenePhase) private var phase
   @Environment(\.privacyObscured) private var obscured
@@ -599,6 +896,9 @@ enum ShortCachePlan {
   @State private var limited=false
   @State private var reveal=false
   @State private var confirmReveal=false
+  @State private var pendingAdvance = ShortPageAdvance()
+  @State private var advanceAfterEnd = false
+  @State private var autoplay = false
   @State private var pure=false
   @State private var details=false
   @State private var setup=false
@@ -608,142 +908,317 @@ enum ShortCachePlan {
   @State private var wasPlaying=true
   @State private var visible=false
   private var index:Int? {rows.firstIndex{$0.id==focus}}
+  @State private var downloading = false
+  @State private var commenting = false
   private var active:Bool {visible && phase == .active && !obscured}
   var body:some View {
-    VStack {
-      HStack {
-        Button(tr("返回"),action:close)
-        Text(site.name ?? site.key).lineLimit(1).opacity(pure ? 0 : 1).accessibilityHidden(pure)
-        Spacer()
-        Menu {
-          Button(tr("刷新")){restart()}
-          Button(tr(reveal ? "隐藏已屏蔽内容" : "显示已屏蔽内容")){if reveal{reveal=false;restart()}else{confirmReveal=true}}
-          Button(tr("短视频设置")){setup=true}
-        } label:{Image(systemName:"ellipsis.circle").frame(minWidth:44,minHeight:44).accessibilityLabel(tr("更多"))}
-        Button { pure.toggle() } label: {
+    VerticalModeHost(session: session, tr: tr, close: close) { immersive in
+      sequence(immersive)
+    }
+  }
+  private func sequenceHeader(_ immersive: Bool) -> some View {
+    HStack(spacing: 8) {
+      ParkBackButton(label: tr("返回"), action: close)
+      if !pure { Text(site.name ?? site.key).lineLimit(1).truncationMode(.tail) }
+      Spacer(minLength: 0)
+      if immersive {
+        Button { pure.toggle(); details = false } label: {
+          Label(tr(pure ? "带信息" : "仅视频"), systemImage: pure ? "eye" : "eye.slash").labelStyle(.iconOnly)
+        }.buttonStyle(ParkCircleGlassButtonStyle())
+      }
+      Menu {
+        Button(tr("刷新")){restart()}
+        Button(tr(reveal ? "隐藏已屏蔽内容" : "显示已屏蔽内容")){if reveal{reveal=false;restart()}else{confirmReveal=true}}
+        Toggle(tr("自动连播"), isOn: $autoplay)
+        if immersive {
+          if index != nil && !pure && site.nativeVideo { Button(tr("下载")) { downloading = true } }
+        } else if let i = index { Button(tr("作品详情")) { showDetails(rows[i]) } }
+        if immersive, let i = index {
+          Button(tr("上一条")) { move(-1) }.disabled(i == 0)
+          Button(tr("下一条")) { move(1) }.disabled(i+1 == rows.count && !next)
+        }
+        MovieGestureSettings(tr: tr)
+        Button(tr("短视频设置")){setup=true}
+      } label: { Image(systemName: "ellipsis") }
+      .buttonStyle(ParkCircleGlassButtonStyle())
+      .accessibilityLabel(tr("更多"))
+      if !immersive {
+        Button { pure.toggle(); details = false } label: {
           Label(tr(pure ? "带信息" : "仅视频"), systemImage: pure ? "eye" : "eye.slash")
         }.buttonStyle(ParkGlassPillButtonStyle())
-      }.padding(.horizontal)
+      }
+    }
+    .parkGlassGroup()
+    .padding(.horizontal)
+  }
+  private func sequence(_ immersive: Bool) -> some View {
+    VStack {
+      if !immersive { sequenceHeader(false) }
       if let i=index {
-        if deck.registerFailed {Button(tr("重试")){updateDeck(force:true)}}
+        if deck.registerFailed {Button(tr("重试")){updateDeck(force:true)}.modifier(FailedMovieNavigation(move: move))}
         else if let slot=deck.current {
           ShortMovieSurface(playback:slot,tr:tr,retry:{updateDeck(force:true)},finished:{
-            guard active, !setup, !confirmReveal, deck.current === slot else { return }
-            move(1)
+            guard active, !setup, !confirmReveal, !downloading, !commenting, deck.current === slot else { return }
+            if autoplay { moveClip(1, ended:true) }
+            else if let player = slot.player { player.seek(to: .zero); player.play() }
+          }, move: move, placeholder: deck.placeholder, immersive: immersive, neighbor: { delta in
+            guard rows.indices.contains(i + delta) else { return nil }
+            return deck.preparedPlayer(rows[i + delta].id)
           })
-            .simultaneousGesture(DragGesture(minimumDistance:45).onEnded{v in
-              guard abs(v.translation.height)>1.6*abs(v.translation.width) else{return};move(v.translation.height<0 ? 1 : -1)
-            })
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .trailing) {
+              if immersive && !pure {
+                VerticalMovieActions(item: VerticalMovieItem(session: session, source: site.key,
+                  id: rows[i].id, locale: locale, library: library, site: site, summary: rows[i], stored: nil),
+                  tr: tr, incognito: incognito, downloading: $downloading, commenting: $commenting).id(rows[i].id)
+              }
+            }
+            .overlay(alignment: .bottomLeading) {
+              if immersive && !pure { caption(rows[i]) }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityValue(Text(verbatim: "\(i + 1) / \(rows.count)"))
+            .accessibilityAction(named: Text(tr("上一条"))) { move(-1) }
+            .accessibilityAction(named: Text(tr("下一条"))) { move(1) }
         } else {ParkPageLoading()}
-        VStack(spacing: 4) {
-          Text(rows[i].title).font(.headline).lineLimit(2)
-          HStack{
-            Button {move(-1)} label:{Image(systemName:"chevron.up").frame(minWidth:44,minHeight:44)}.accessibilityLabel(tr("上一集")).disabled(i==0)
-            Text(verbatim:"\(i+1) / \(rows.count)")
-            Button {move(1)} label:{Image(systemName:"chevron.down").frame(minWidth:44,minHeight:44)}.accessibilityLabel(tr("下一集")).disabled(i+1==rows.count && !next)
-            if rows[i].description?.isEmpty==false{Button(tr(details ? "收起简介" : "展开简介")){details.toggle()}}
+        if !immersive {
+          VStack(spacing: 4) {
+            if !pure { Text(rows[i].title).font(.headline).lineLimit(2) }
+            HStack{
+              Button {move(-1)} label:{Image(systemName:"chevron.up").frame(minWidth:44,minHeight:44)}.accessibilityLabel(tr("上一条")).disabled(i==0)
+              Text(verbatim:"\(i+1) / \(rows.count)")
+              Button {move(1)} label:{Image(systemName:"chevron.down").frame(minWidth:44,minHeight:44)}.accessibilityLabel(tr("下一条")).disabled(i+1==rows.count && (!next || (job != nil && pendingAdvance.origin == focus)))
+              if !pure && rows[i].description?.isEmpty==false{Button(tr(details ? "收起简介" : "展开简介")){details.toggle()}}
+            }
+            #if os(iOS)
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .parkFloatingGlass(in: Capsule())
+            #endif
+            if !pure && details,let description=rows[i].description{ScrollView{Text(description)}.frame(maxHeight:120)}
           }
-          if details,let description=rows[i].description{ScrollView{Text(description)}.frame(maxHeight:120)}
         }
-        .opacity(pure ? 0 : 1)
-        .allowsHitTesting(!pure)
-        .accessibilityHidden(pure)
       } else if !ready || job != nil {
         ParkPageLoading()
       } else if message == nil {
         if wanted != nil && !next {Text(tr("没有找到相关作品"))}
         else {Text(tr(next ? "当前页没有可显示的短视频，可继续加载" : "暂时没有更多短视频"))}
       }
-      if index != nil && job != nil {ProgressView()}
+      if index != nil && job != nil {ProgressView().allowsHitTesting(false)}
       if let message {Text(tr(message));Button(tr("重试")){if limited || !next{restart()}else{fetch()}}}
       else if next && job == nil && (rows.isEmpty || limited){Button(tr("加载更多")){limited=false;fetch()}}
-    }.padding(.vertical).siteConfirmation(prompt,tr:tr)
-    .sheet(isPresented:$setup){ShortVideoSettings(session:session,tr:tr,close:{setup=false},changed:{p,r in preload=p;retained=r;updateDeck(play:deck.current?.player?.timeControlStatus != .paused)})}
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    .overlay(alignment: .top) {
+      if immersive { sequenceHeader(true) }
+    }.padding(.vertical, immersive ? 4 : 12)
+    .background(immersive ? Color.black : Color.clear)
+    .preferredColorScheme(immersive ? .dark : nil)
+    .siteConfirmation(prompt,tr:tr)
+    .parkSheet(isPresented:$setup){ShortVideoSettings(session:session,tr:tr,close:{setup=false},changed:{p,r in preload=p;retained=r;updateDeck(play:deck.current?.player?.timeControlStatus != .paused)})}
     .alert(tr("内容已屏蔽"),isPresented:$confirmReveal){Button(tr("取消"),role:.cancel){};Button(tr("继续")){reveal=true;restart()}}
     .task{
-      visible=true;wanted=initialID
-      do {let limits=try await session.shortVideoLimits();try Task.checkCancellation();preload=limits.preload;retained=limits.retained;ready=true;fetch()}
+      visible = true
+      do {
+        let limits = try await session.shortVideoLimits()
+        try Task.checkCancellation()
+        preload = limits.preload
+        retained = limits.retained
+        if !ready {
+          wanted = initialID
+          reveal = seedReveal
+          rows = filter(seed)
+          if !rows.isEmpty {
+            page = seedPage + 1
+            cursor = seedCursor
+            cursors = seedCursors
+            next = seedNext
+            focus = ShortCachePlan.initial(rows.map(\.id), requested: wanted)
+            if focus != nil { wanted = nil }
+          }
+          ready = true
+        }
+        updateDeck(play: wasPlaying)
+        if index.map({ $0 >= rows.count - max(1, preload) }) ?? true { fetch() }
+      }
       catch{if !Task.isCancelled{ready=true;message=siteMessage(error)}}
     }
     .onChange(of:phase){_ in visibilityChanged()}
     .onChange(of:obscured){_ in visibilityChanged()}
-    .onChange(of:incognito){_ in let play=deck.current?.player?.timeControlStatus != .paused;deck.reset();updateDeck(play:play)}
-    .onDisappear{visible=false;epoch=UUID();job?.cancel();job=nil;deck.reset()}
+    .onChange(of:incognito){_ in
+      let play=deck.current?.player?.timeControlStatus != .paused
+      pendingAdvance.cancel();epoch=UUID();job?.cancel();job=nil
+      deck.reset();updateDeck(play:play)
+      if focus == nil { fetch() }
+    }
+    .onDisappear{visible=false;pendingAdvance.cancel();epoch=UUID();job?.cancel();job=nil;deck.reset()}
+  }
+  private func caption(_ item: SiteWork) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(item.title).font(.headline).lineLimit(2)
+      if let text = item.description ?? item.subtitle, !text.isEmpty && text != item.title {
+        if details { ScrollView { Text(text) }.frame(maxHeight: 96) }
+        else { Text(text).lineLimit(2) }
+        Button(tr(details ? "收起简介" : "展开简介")) { details.toggle() }.buttonStyle(.plain)
+      }
+    }.padding(12).foregroundStyle(.white).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+      .padding(.leading, 12).padding(.trailing, 76).padding(.bottom, 80)
   }
   private func visibilityChanged(){
     if active {updateDeck(play:wasPlaying);if rows.isEmpty && job==nil && next {fetch()}}
-    else {if let player=deck.current?.player{wasPlaying=player.timeControlStatus != .paused};job?.cancel();job=nil;epoch=UUID();deck.reset()}
+    else {if let player=deck.current?.player{wasPlaying=player.timeControlStatus != .paused};pendingAdvance.cancel();job?.cancel();job=nil;epoch=UUID();deck.reset()}
   }
   private func restart(){
+    pendingAdvance.cancel()
     let selection=focus ?? wanted ?? initialID
     epoch=UUID();job?.cancel();job=nil;deck.reset();rows=[];focus=nil;wanted=selection;page=1;cursor=nil;cursors=[];next=true;message=nil;limited=false;details=false;fetch()
   }
-  private func fetch(advance:Bool=false){
+  private func fetch(){
     guard active,ready,next,job==nil else{return}
     let stamp=epoch;message=nil
     job=Task{
       defer{if epoch==stamp{job=nil}}
+      var advanced = false
       do{
         for _ in 0..<3{
           let number=page,token=cursor
           let result=try await prompt.perform{ticket in try await load(number,token,reveal,ticket)}
           try Task.checkCancellation();guard epoch==stamp else{return}
           let old=rows.count
-          rows=SourceResultsMerge.page(rows,result.items,replace:false,id:\.id)
+          rows=SourceResultsMerge.page(rows,filter(result.items + result.sections.flatMap(\.items)),replace:false,id:\.id)
           let nextCursor=result.cursor.flatMap{$0.isEmpty ? nil : $0}
           let cycle=nextCursor.map{!cursors.insert($0).inserted} ?? false
           next=result.hasNext && !cycle && !(nextCursor==nil && rows.count==old && result.receivedCount==0)
           cursor=nextCursor;page+=1
           if cycle && result.hasNext {message="短视频分页数据无效";limited=true}
           if focus==nil,let resolved=ShortCachePlan.initial(rows.map(\.id),requested:wanted){focus=resolved;wanted=nil}
-          if advance && rows.count>old{focus=rows[old].id;details=false}
+          if let destination = pendingAdvance.consume(focus: focus, inserted: rows.count > old ? rows[old].id : nil, hasNext: next) {
+            focus = destination
+            details = false
+            advanced = true
+          }
           if !next || (rows.count>old && wanted==nil) {limited=false;break}
           limited=true
         }
-        updateDeck(play:deck.current?.player?.timeControlStatus != .paused || advance)
+        updateDeck(play:deck.current?.player?.timeControlStatus != .paused || (advanced && advanceAfterEnd))
       }catch{if !Task.isCancelled && epoch==stamp {message=siteMessage(error)}}
     }
   }
-  private func move(_ distance:Int){
-    guard let i=index else{return}
-    if rows.indices.contains(i+distance){focus=rows[i+distance].id;details=false;updateDeck();if distance>0 && i+distance>=rows.count-max(1,preload){fetch()}}
-    else if distance>0 && next{fetch(advance:true)}
+  private func move(_ distance:Int){ moveClip(distance, ended:false) }
+  private func moveClip(_ distance:Int, ended:Bool){
+    guard active, !setup, !confirmReveal, !downloading, !commenting, deck.current?.temporarySpeed != true, let i=index else{return}
+    if rows.indices.contains(i+distance) {
+      pendingAdvance.cancel()
+      focus = rows[i+distance].id
+      details = false
+      updateDeck(play: ended || deck.current?.player?.timeControlStatus != .paused)
+      if distance>0 && i+distance>=rows.count-max(1,preload) { fetch() }
+    } else if distance>0 && next {
+      advanceAfterEnd = ended
+      pendingAdvance.request(from: focus)
+      fetch()
+    }
   }
   private func updateDeck(force:Bool=false,play:Bool=true){
     guard active,let focus else{return}
+    remember(focus)
     deck.focus(rows,id:focus,preload:preload,retained:retained,session:session,library:library,site:site,incognito:incognito,play:play,force:force)
   }
 }
 
-@MainActor struct ShortVideoSettings:View {
-  let session:ProgressSession
-  let tr:(String)->String
-  let close:()->Void
-  var changed:((Int,Int)->Void)?=nil
-  @State private var preload=2
-  @State private var retained=2
-  @State private var ready=false
-  @State private var saving=false
-  @State private var failed=false
-  @State private var attempt=0
-  var body:some View {
-    Form{
-      Button(tr("返回"),action:close)
-      Text(tr("短视频设置")).font(.headline)
-      if failed {Button(tr("重试")){attempt+=1}}
+@MainActor struct ShortVideoLimitSection: View {
+  let session: ProgressSession
+  let tr: (String) -> String
+  var changed: ((Int, Int) -> Void)? = nil
+  @State private var preload = 2
+  @State private var retained = 2
+  @State private var ready = false
+  @State private var saving = false
+  @State private var failed = false
+  @State private var attempt = 0
+  @State private var mode = "ask"
+
+  var body: some View {
+    Section(header: Text(tr("短视频"))) {
+      if failed { Button(tr("重试")) { attempt += 1 } }
       if ready {
-        Stepper(value:Binding(get:{preload},set:{set(true,$0)}),in:0...20){Text(tr("预加载视频数")+" · "+String(preload))}
-        Stepper(value:Binding(get:{retained},set:{set(false,$0)}),in:0...5){Text(tr("保留已看视频数")+" · "+String(retained))}
-        Text(tr("提前加载后续视频，保留最近看过的视频及缓冲。仅在当前页面有效；设为 0 可关闭，数量越多占用的内存和流量越多。")).font(.caption)
+        Picker(tr("竖屏播放模式"), selection: Binding(get: { mode }, set: { value in
+          saving = true
+          Task {
+            defer { saving = false }
+            do {
+              try await session.setVerticalPlaybackMode(value)
+              mode = value
+              failed = false
+              NotificationCenter.default.post(name: .verticalModeChanged, object: value)
+            } catch { failed = true }
+          }
+        })) {
+          Text(tr("首次播放时询问")).tag("ask")
+          Text(tr("标准模式")).tag("standard")
+          Text(tr("沉浸模式")).tag("immersive")
+        }
+        Stepper(value: Binding(get: { preload }, set: { set(true, $0) }), in: 0...20) {
+          Text(tr("提前加载的视频数") + " · " + String(preload))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Stepper(value: Binding(get: { retained }, set: { set(false, $0) }), in: 0...5) {
+          Text(tr("保留供回看的视频数") + " · " + String(retained))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Text(tr("提前加载后续视频，保留最近看过的视频及缓冲。仅在当前页面有效；设为 0 可关闭，数量越多占用的内存和流量越多。"))
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else if !failed {
+        ProgressView()
       }
-    }.disabled(saving).task(id:attempt){
-      do {let v=try await session.shortVideoLimits();try Task.checkCancellation();preload=v.preload;retained=v.retained;failed=false;ready=true;changed?(preload,retained)}
-      catch{if !Task.isCancelled{failed=true}}
+    }
+    .allowsHitTesting(!saving)
+    .task(id: attempt) {
+      do {
+        mode = try await session.verticalPlaybackMode()
+        let v = try await session.shortVideoLimits()
+        try Task.checkCancellation()
+        preload = v.preload
+        retained = v.retained
+        failed = false
+        ready = true
+        changed?(preload, retained)
+      } catch {
+        if !Task.isCancelled { failed = true }
+      }
     }
   }
-  private func set(_ ahead:Bool,_ value:Int){
-    guard !saving else{return};saving=true
-    Task{defer{saving=false};do{try await session.setShortVideoLimit(preload:ahead,value:value);if ahead{preload=value}else{retained=value};failed=false;changed?(preload,retained)}catch{failed=true}}
+
+  private func set(_ ahead: Bool, _ value: Int) {
+    guard !saving else { return }
+    saving = true
+    Task {
+      defer { saving = false }
+      do {
+        try await session.setShortVideoLimit(preload: ahead, value: value)
+        if ahead { preload = value } else { retained = value }
+        failed = false
+        changed?(preload, retained)
+      } catch { failed = true }
+    }
+  }
+}
+
+@MainActor struct ShortVideoSettings: View {
+  let session: ProgressSession
+  let tr: (String) -> String
+  let close: () -> Void
+  var changed: ((Int, Int) -> Void)? = nil
+
+  var body: some View {
+    VStack(spacing: 0) {
+      ParkSubpageHeader(title: tr("短视频设置"), backLabel: tr("返回"), back: close)
+      Form {
+        ShortVideoLimitSection(session: session, tr: tr, changed: changed)
+      }
+      .parkPageSurface()
+    }
+    .parkPageSurface()
   }
 }
 
@@ -966,6 +1441,97 @@ struct MovieReader: View {
   var playlistItems: [AuthorVideoItem] = []
   var choosePlaylistItem: ((String) -> Void)? = nil
   var selectTrack: ((VoiceNode, Bool) -> Void)? = nil
+  var episodes: [OfflineChapter] = []
+  var verticalEpisodes = false
+  var moveWork: ((Int) -> Void)? = nil
+  var clipMove: ((Int) -> Void)? = nil
+  var clipAutoplay = false
+  @State private var autoplay = true
+  @State private var clean = false
+  private var verticalMove: ((Int) -> Void)? {
+    if let clipMove {
+      return { distance in
+        guard phase == .active, !obscured, !playback.temporarySpeed else { return }
+        if let player = playback.player {
+          let rate = player.rate > 0 ? player.rate : 1
+          linePlayback = (player.timeControlStatus != .paused,player.isMuted,player.volume,rate)
+        }
+        clipMove(distance)
+      }
+    }
+    if verticalEpisodes, let moveWork {
+      return { delta in
+        guard phase == .active, !obscured, !playback.temporarySpeed else { return }
+        moveWork(delta)
+      }
+    }
+    guard verticalEpisodes && episodes.count > 1 else { return nil }
+    return { moveEpisode($0) }
+  }
+  var selectEpisode: ((ChapterKey) -> Void)? = nil
+  var verticalItem: VerticalMovieItem? = nil
+  @State private var verticalDownload = false
+  @State private var verticalComments = false
+  @State private var prepared: (key: ChapterKey, choices: VideoLines)?
+  @State private var transitioningPlayer: AVPlayer?
+  @State private var loadedKey: ChapterKey?
+  @State private var startAtBeginning: ChapterKey?
+  private var episodeIndex: Int? { episodes.firstIndex { $0.id == key.chapterId } }
+
+  static func identity(_ key: ChapterKey, sequence: Bool) -> ChapterKey {
+    sequence ? ChapterKey(source: key.source, workId: key.workId, chapterId: "") : key
+  }
+
+  private func episode(at index: Int) -> ChapterKey? {
+    guard episodes.indices.contains(index) else { return nil }
+    return ChapterKey(source: key.source, workId: key.workId, chapterId: episodes[index].id)
+  }
+
+  private func moveEpisode(_ distance: Int, ended: Bool = false) {
+    guard phase == .active, !obscured, !changing, !transitioned, !playback.temporarySpeed,
+          let index = episodeIndex, let target = episode(at: index + distance), target != key,
+          let selectEpisode else { return }
+    let shouldPlay = ended || playback.player.map { $0.timeControlStatus != .paused } == true
+    transitioned = true
+    playback.interrupt()
+    Task {
+      guard await playback.checkpoint()?.value != false, phase == .active, !obscured, loadedKey == key else {
+        transitioned = false
+        return
+      }
+      transitioningPlayer = playback.player
+      if let player = playback.player {
+        var rate: Float = 1
+        if #available(iOS 16, macOS 13, *) { rate = player.defaultRate }
+        linePlayback = (shouldPlay, player.isMuted, player.volume, rate)
+      }
+      line = nil
+      startAtBeginning = ended ? target : nil
+      selectEpisode(target)
+    }
+  }
+
+  @ViewBuilder private var episodeMenu: some View {
+    if let current = episodeIndex, episodes.count > 1 {
+      Menu {
+        Toggle(tr("自动连播"), isOn: $autoplay)
+        Button(tr("上一集")) { moveEpisode(-1) }.disabled(current == 0)
+        Button(tr("下一集")) { moveEpisode(1) }.disabled(current + 1 == episodes.count)
+        Divider()
+        ForEach(episodes.indices, id: \.self) { index in
+          Button { moveEpisode(index - current) } label: {
+            if current == index { Label(episodes[index].title, systemImage: "checkmark") }
+            else { Text(episodes[index].title) }
+          }.disabled(current == index)
+        }
+      } label: {
+        if verticalEpisodes {
+          Label(tr("选集") + "  \(current + 1)/\(episodes.count)", systemImage: "list.bullet")
+        } else { Image(systemName: "list.bullet") }
+      }
+        .accessibilityLabel(Text(tr("选集"))).disabled(transitioned || changing)
+    }
+  }
   @State private var transitioned = false
   @State private var caption: VoiceNode?
   @State private var showingVoiceInfo = false
@@ -1019,6 +1585,16 @@ struct MovieReader: View {
     }
   }
   var body: some View {
+    if let item = verticalItem {
+      VerticalModeHost(session: item.session, tr: tr, close: back) { immersive in
+        movie(immersive)
+      }
+    } else {
+      movie(false)
+    }
+  }
+
+  private func movie(_ immersive: Bool) -> some View {
     VStack(spacing: liveFullScreen ? 0 : nil) {
       if !liveFullScreen {
       HStack(spacing: 10) {
@@ -1032,9 +1608,16 @@ struct MovieReader: View {
           .buttonStyle(ParkCircleGlassButtonStyle())
           .accessibilityLabel(Text(tr("返回")))
         }
-        Text(voiceAudio ? tr("音声") : title).font(.subheadline.weight(.semibold)).lineLimit(1)
+        if !clean { Text(voiceAudio ? tr("音声") : title).font(.subheadline.weight(.semibold)).lineLimit(1) }
+        if verticalMove != nil || immersive {
+          Button { clean.toggle() } label: {
+            Label(tr(clean ? "带信息" : "仅视频"), systemImage: clean ? "eye" : "eye.slash")
+              .labelStyle(.iconOnly)
+          }
+          .buttonStyle(ParkCircleGlassButtonStyle(size: 34))
+        }
         Spacer(minLength: 4)
-        if timedSource == key.source, playback.player != nil, !playback.failed, !isLive, !voiceAudio {
+        if !clean, timedSource == key.source, playback.player != nil, !playback.failed, !isLive, !voiceAudio {
           Button { timedEnabled.toggle() } label: {
             Label(tr(timedEnabled ? "关闭弹幕" : "开启弹幕"), systemImage: timedEnabled ? "text.bubble.fill" : "text.bubble")
           }
@@ -1056,19 +1639,37 @@ struct MovieReader: View {
           .accessibilityLabel(Text(tr("全屏")))
         }
         #endif
-        if playlistPermission != nil {
+        if !immersive && !isLive && !voiceAudio && playback.player != nil && !clean {
+          Menu { MovieGestureSettings(tr: tr) } label: { Image(systemName: "hand.tap") }
+            .buttonStyle(ParkCircleGlassButtonStyle(size: 34))
+            .accessibilityLabel(Text(tr("播放设置")))
+        }
+        if !immersive { episodeMenu }
+        if immersive && !clean {
+          Menu {
+            if verticalItem?.downloadable == true { Button(tr("下载")) { verticalDownload = true } }
+            if verticalEpisodes { Button(tr("作品详情")) { playback.interrupt(); back() } }
+            MovieGestureSettings(tr: tr)
+          } label: { Image(systemName: "ellipsis") }
+          .accessibilityLabel(tr("更多"))
+          .buttonStyle(ParkCircleGlassButtonStyle())
+        }
+        if playlistPermission != nil, let choosePlaylistItem, playlistItems.contains(where: { $0.id != key.workId }) {
           Menu {
             ForEach(playlistItems) { item in
-              Button { leaveForPlaylistItem { choosePlaylistItem?(item.id) } } label: {
+              Button { leaveForPlaylistItem { choosePlaylistItem(item.id) } } label: {
                 if item.id == key.workId { Label(item.title, systemImage: "checkmark") }
                 else { Text(item.title) }
               }.disabled(item.id == key.workId)
             }
           } label: { Image(systemName: "list.bullet") }
+            .buttonStyle(ParkCircleGlassButtonStyle(size: 34))
             .accessibilityLabel(Text(tr("播放列表"))).disabled(transitioned)
           Button { leaveForPlaylistItem(playlistPrevious) } label: { Image(systemName: "backward.end") }
+            .buttonStyle(ParkCircleGlassButtonStyle(size: 34))
             .accessibilityLabel(Text(tr("上一集"))).disabled(playlistPrevious == nil || transitioned)
           Button { leaveForPlaylistItem(playlistNext) } label: { Image(systemName: "forward.end") }
+            .buttonStyle(ParkCircleGlassButtonStyle(size: 34))
             .accessibilityLabel(Text(tr("下一集"))).disabled(playlistNext == nil || transitioned)
         }
         if playback.options.count > 1, let selected = playback.selectedLine {
@@ -1108,11 +1709,13 @@ struct MovieReader: View {
           .disabled(changing)
         }
       }
+      .parkGlassGroup(spacing: 10)
       .padding(.horizontal, 12)
       .padding(.vertical, 8)
       .padding(.horizontal, 4)
       }
       if playback.failed {
+        VStack {
         if let page = playback.confirmation {
           Text(tr("站点需要在浏览器中确认后访问"))
           MovieConfirmationButton(page: page, tr: tr) { retry += 1 }
@@ -1120,6 +1723,7 @@ struct MovieReader: View {
           ParkEmptyStateView(icon: "exclamationmark.triangle", title: tr(playback.failureMessage ?? "媒体播放失败"))
         }
         Button(tr("重试")) { retry += 1 }.buttonStyle(ParkPrimaryPillButtonStyle())
+        }.modifier(FailedMovieNavigation(move: verticalMove))
       } else if let web = playback.web {
         IsolatedSitePage(
           policy: .video(web), suspended: playback.webPaused || obscured || phase != .active,
@@ -1134,7 +1738,7 @@ struct MovieReader: View {
         } else if playback.webPaused {
           Button(tr("播放")) { playback.startWeb() }.disabled(obscured || phase != .active)
         }
-      } else if let player = playback.player {
+      } else if let player = playback.player ?? transitioningPlayer {
         if voiceAudio {
           ScrollView {
             VStack(spacing: 16) {
@@ -1160,24 +1764,54 @@ struct MovieReader: View {
           }
         } else {
           playerContent(player)
+            .overlay(alignment: .trailing) {
+              if immersive && !clean, let item = verticalItem {
+                VerticalMovieActions(item: item, tr: tr, incognito: incognito, downloading: $verticalDownload, commenting: $verticalComments).id(item.id)
+              }
+            }
+            .overlay(alignment: .bottomLeading) {
+              if immersive && !clean, let item = verticalItem {
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(item.summary?.title ?? item.stored?.title ?? title).font(.headline).lineLimit(2)
+                  if let description = item.summary?.description, !description.isEmpty {
+                    ScrollView { Text(description) }.frame(maxHeight: 64)
+                  }
+                  if verticalEpisodes { episodeMenu }
+                }
+                .padding(12).foregroundStyle(.white).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.leading, 12).padding(.trailing, 76).padding(.bottom, 80)
+              }
+            }
           trackNavigation
-          playbackOptions(player)
+          if !clean { playbackOptions(player) }
         }
       } else {
         ParkPageLoading()
       }
     }
-    .task(id: retry) {
-      let needsLoad = loadedRetry != retry || (playback.player == nil && playback.web == nil)
+    .background(immersive ? Color.black : Color.clear)
+    .preferredColorScheme(immersive ? .dark : nil)
+    .task(id: LoadRequest(key: key, retry: retry)) {
+      let needsLoad = loadedKey != key || loadedRetry != retry || (playback.player == nil && playback.web == nil)
       if needsLoad {
+        if clipMove != nil, loadedKey != key, linePlayback == nil, let player = playback.player {
+          linePlayback = (player.timeControlStatus != .paused, player.isMuted, player.volume, player.rate > 0 ? player.rate : 1)
+        }
         loadedRetry = retry
+        loadedKey = key
+        let choices = prepared?.key == key ? prepared?.choices : nil
+        prepared = nil
         webReady = false
         webFailed = false
-        let requestedMS=tracks.isEmpty ? nil : voiceTimeline?.requestedOffset(key.chapterId)
+        let requestedMS: Int64? = startAtBeginning == key ? 0 : (tracks.isEmpty ? nil : voiceTimeline?.requestedOffset(key.chapterId))
         await playback.load(
           key: key, title: title, incognito: incognito, library: library, bundle: bundle, recording: recording, line: line,
-          playlistPermission: playlistPermission, initialOffsetMS: requestedMS, live: isLive)
+          playlistPermission: playlistPermission, initialOffsetMS: requestedMS, live: isLive,
+          prepared: choices, restartCompleted: !isLive)
         guard !Task.isCancelled else{return}
+        if playback.player != nil { startAtBeginning = nil }
+        transitioningPlayer = nil
+        transitioned = false
         if let state=voiceTimeline, !tracks.isEmpty, let player=playback.player {
           if let seconds=player.currentItem?.duration.seconds {state.length(key.chapterId,seconds)}
           if let requestedMS {state.acknowledge(key.chapterId,ms:requestedMS)}
@@ -1185,13 +1819,28 @@ struct MovieReader: View {
         if voiceAudio, let opened=playback.session {
           let value=(try? await opened.voiceBackgroundEnabled()) ?? false
           guard !Task.isCancelled, playback.session === opened else{return}
+          if let sound = voiceTimeline?.sound {
+            playback.player?.isMuted = sound.muted
+            playback.player?.volume = sound.volume
+          }
           voiceBackground=value;syncVoiceControls()
+          if phase != .active && playOnOpen && allowsBackground { playback.player?.play() }
         }
       }
       while !Task.isCancelled && playback.player != nil && !playback.failed {
         do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
         playback.tick()
       }
+    }
+    .task(id: PreviewRequest(key: key, active: phase == .active && !obscured && playback.player != nil, incognito: incognito)) {
+      guard verticalEpisodes, phase == .active, !obscured, !incognito, loadedKey == key, let library,
+            playback.player != nil, let session = playback.session, let index = episodeIndex,
+            let target = episode(at: index + 1), prepared?.key != target else { return }
+      // Only resolve the next grant. Do not open a second player or update its progress.
+      guard let limits = try? await session.shortVideoLimits(), limits.preload > 0, !Task.isCancelled,
+            let lines = try? await session.videoChoices(library, key: target),
+            !Task.isCancelled, loadedKey == key, lines.webPlayback() == nil else { return }
+      prepared = (target, lines)
     }
     .onChange(of: playback.failed) { failed in
       if failed { liveFullScreen = false }
@@ -1200,6 +1849,10 @@ struct MovieReader: View {
       guard let player else { return }
       let previous = linePlayback
       linePlayback = nil
+      if let sound = voiceTimeline?.sound {
+        player.isMuted = sound.muted
+        player.volume = sound.volume
+      }
       if let previous {
         player.isMuted = previous.muted
         player.volume = previous.volume
@@ -1221,15 +1874,26 @@ struct MovieReader: View {
       if !voiceBackground && phase != .active { playback.interrupt() }
     }
     .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { event in
-      guard playlistPermission != nil, phase == .active, !obscured,
+      guard phase == .active, !obscured, !verticalDownload, !verticalComments,
             let item = event.object as? AVPlayerItem, playback.player?.currentItem === item else { return }
-      leaveForPlaylistItem(playlistNext)
+      if let clipMove {
+        if clipAutoplay {
+          if let player = playback.player { linePlayback = (true,player.isMuted,player.volume,1) }
+          clipMove(1)
+        }
+        else { playback.player?.seek(to: .zero); playback.player?.play() }
+      } else if episodeIndex != nil {
+        playback.checkpoint()
+        if autoplay { moveEpisode(1, ended: true) }
+      }
+      else if playlistPermission != nil { leaveForPlaylistItem(playlistNext) }
     }
     #if os(macOS)
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in leavingForeground() }
     #endif
     .onChange(of: obscured) { if $0 { playback.interrupt() } }
     .onChange(of: incognito) { enabled in
+      prepared = nil
       playback.setIncognito(enabled)
       voiceTimeline?.clear();showingVoiceTimeline=false;showingVoiceInfo=false
       if enabled && VoiceRemoteControls.shared.owns(playback) { playback.interrupt() } else {syncVoiceControls()}
@@ -1247,10 +1911,13 @@ struct MovieReader: View {
       }
     #endif
   }
+  private struct LoadRequest: Equatable { let key: ChapterKey; let retry: Int }
+  private struct PreviewRequest: Equatable { let key: ChapterKey; let active: Bool; let incognito: Bool }
+
   private func playerContent(_ player: AVPlayer) -> some View {
     movieSurface(player)
       .overlay {
-        if timedEnabled, timedSource == key.source, phase == .active, !obscured, !isLive, !voiceAudio,
+        if !clean, timedEnabled, timedSource == key.source, phase == .active, !obscured, !isLive, !voiceAudio,
            let session = playback.session, let library, bundle == nil, recording == nil {
           TimedOverlay(session: session, library: library, key: key, player: player, tr: tr).id(key)
         }
@@ -1273,15 +1940,13 @@ struct MovieReader: View {
         await chat.listen(library, session: session, key: key)
       }
       .overlay(alignment: .topTrailing) {
-        if playback.temporarySpeed {
-          Text("2×").monospacedDigit().padding(6).background(.regularMaterial, in: Capsule())
-            .padding().allowsHitTesting(false)
-        }
+        ParkAdjustmentBadge(adjustment: $playback.skipHint, held: playback.temporarySpeed ? "\(Int(playback.heldRate))×" : nil)
       }
       .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { event in
-        guard !obscured, phase == .active, let item = event.object as? AVPlayerItem,
+        guard !obscured, phase == .active || allowsBackground, voiceTimeline?.autoplay != false,
+          let item = event.object as? AVPlayerItem,
           item === player.currentItem, let index = tracks.firstIndex(where: { $0.id == key.chapterId }),
-          index + 1 < tracks.count else { return }
+          index + 1 < tracks.count, phase == .active || tracks[index+1].type == "audio" else { return }
         changeTrack(tracks[index + 1], play: true, offset:0)
       }
   }
@@ -1295,7 +1960,7 @@ struct MovieReader: View {
   @ViewBuilder private func playbackOptions(_ player: AVPlayer) -> some View {
     if let state=voiceTimeline,let choices=voiceCaptions,!tracks.isEmpty,let session=playback.session {
       Button(tr("字幕时间轴")){showingVoiceTimeline=true}
-        .sheet(isPresented:$showingVoiceTimeline) {
+        .parkSheet(isPresented:$showingVoiceTimeline) {
           VoiceSequencePanel(state:state,tracks:tracks,current:key.chapterId,choices:choices,
             read:{node in try await session.voiceCues(library,key:bundle ?? key,node:node.id)},
             now:{
@@ -1311,20 +1976,20 @@ struct MovieReader: View {
     }
     if let voiceInfo, !tracks.isEmpty {
       Button(tr("作品详情")) {showingVoiceInfo=true}
-        .sheet(isPresented:$showingVoiceInfo) {
+        .parkSheet(isPresented:$showingVoiceInfo) {
           VoiceInformationPage(info:voiceInfo, key:key, session:incognito ? nil:playback.session, track:title, offline:bundle != nil, tr:tr,
             close:{showingVoiceInfo=false})
         }
     }
     if voiceAudio {
-      Toggle(tr("后台播放"),isOn:Binding(get:{voiceBackground},set:setVoiceBackground))
+      Toggle(tr("在后台继续播放音声"),isOn:Binding(get:{voiceBackground},set:setVoiceBackground))
         .disabled(incognito || obscured || savingVoiceBackground || playback.session == nil)
       if voiceBackgroundError { Text(tr("后台播放不可用")) }
     }
     if let session = playback.session, !captions.isEmpty {
       Menu(tr("字幕")) {
         ForEach(captions) { node in Button(node.name) { caption = node } }
-      }.sheet(item: $caption) { node in
+      }.parkSheet(item: $caption) { node in
         VoiceCaptionPage(session: session, library: library, key: bundle ?? key, node: node, tr: tr,
           dismiss: { caption = nil }, seek: { milliseconds in
             player.seek(to: CMTime(value: milliseconds, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -1359,6 +2024,10 @@ struct MovieReader: View {
         .accessibilityValue(Text(index + 1 < tracks.count ? tracks[index + 1].name : "")).disabled(index + 1 >= tracks.count)
     }
     .buttonStyle(.plain)
+    #if os(iOS)
+    .padding(.horizontal, 6)
+    .parkFloatingGlass(in: Capsule())
+    #endif
     .disabled(transitioned || selectTrack == nil)
   }
 
@@ -1384,6 +2053,7 @@ struct MovieReader: View {
                   .buttonStyle(ParkGlassPillButtonStyle())
               }
             }
+            .parkGlassGroup(spacing: 10)
             .padding(.top, 14)
             .zIndex(10)
           }
@@ -1392,14 +2062,20 @@ struct MovieReader: View {
       } else {
         MovieTouchPlayer(playback: playback, player: player, holdEnabled: phase == .active && !obscured && !voiceAudio,
           automaticNowPlaying: !voiceAudio && !incognito && !obscured, isLive: false, change: playback.holdSpeed, skip: playback.skip,
-          chat: chatActive ? chat : nil)
+          chat: chatActive ? chat : nil, move: verticalMove)
           .accessibilityIdentifier("movie-player")
       }
     #else
-      VideoPlayer(player: player)
-        .overlay { if chatActive { MovieChatCanvas(chat: chat).allowsHitTesting(false) } }
-        .accessibilityIdentifier("movie-player")
-        .background(MovieMouseHold(enabled: phase == .active && !obscured && !isLive && !voiceAudio, change: playback.holdSpeed, skip: playback.skip))
+      if let verticalMove {
+        VerticalMoviePlayer(player: player, input: MovieMouseHold(enabled: phase == .active && !obscured,
+          change: playback.holdSpeed, skip: playback.skip, move: verticalMove))
+          .accessibilityIdentifier("movie-player")
+      } else {
+        VideoPlayer(player: player)
+          .overlay { if chatActive { MovieChatCanvas(chat: chat).allowsHitTesting(false) } }
+          .accessibilityIdentifier("movie-player")
+          .background(MovieMouseHold(enabled: phase == .active && !obscured && !isLive && !voiceAudio, change: playback.holdSpeed, skip: playback.skip))
+      }
     #endif
   }
 
@@ -1416,6 +2092,7 @@ struct MovieReader: View {
   private func changeTrack(_ track: VoiceNode, play: Bool? = nil, offset:Int64?=nil) {
     guard !transitioned, let selectTrack else { return }
     let resume = play ?? (playback.player?.timeControlStatus != .paused && playback.player != nil)
+    if let player = playback.player { voiceTimeline?.sound = (player.isMuted, player.volume) }
     transitioned = true
     playback.interrupt()
     Task {
@@ -1561,14 +2238,18 @@ struct MovieReader: View {
   let change: (Bool) -> Void
   let skip: (Double) -> Void
   let chat: MovieChat?
+  var move: ((Int) -> Void)? = nil
+  var paging = false
+  var previewOffset: ((CGFloat) -> Void)? = nil
 
   // AVKit moves the presentation to a different view hierarchy during fullscreen.
   // Keep the player attached through the transition, including interactive cancellation.
   @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate, AVPlayerViewControllerDelegate {
     private static var leaseKey: UInt8 = 0
-    let playback: MoviePlayback
+    var playback: MoviePlayback
     init(playback: MoviePlayback) { self.playback = playback }
     private var fullScreen = false
+    private var presentationChange: UUID?
     private var detached = false
     private var pictureInPicture = false
 
@@ -1602,22 +2283,47 @@ struct MovieReader: View {
 
     func playerViewController(_ controller: AVPlayerViewController,
         willBeginFullScreenPresentationWithAnimationCoordinator transition: UIViewControllerTransitionCoordinator) {
-      fullScreen = true
-      reconcile(controller)
-      transition.animate(alongsideTransition: nil) { [weak self, weak controller] context in
-        guard let self, let controller, context.isCancelled else { return }
-        self.fullScreen = false
-        self.reconcile(controller)
-      }
+      changePresentation(controller, transition, entering: true)
     }
 
     func playerViewController(_ controller: AVPlayerViewController,
         willEndFullScreenPresentationWithAnimationCoordinator transition: UIViewControllerTransitionCoordinator) {
-      transition.animate(alongsideTransition: nil) { [weak self, weak controller] context in
-        guard let self, let controller, !context.isCancelled else { return }
-        self.fullScreen = false
-        self.reconcile(controller)
+      changePresentation(controller, transition, entering: false)
+    }
+
+    private func changePresentation(_ controller: AVPlayerViewController,
+        _ transition: UIViewControllerTransitionCoordinator, entering: Bool) {
+      let changeID = UUID()
+      presentationChange = changeID
+      // Finish only our own gestures before AVKit takes over the view geometry.
+      let swiping = swipe.state == .began || swipe.state == .changed
+      let inputs: [UIGestureRecognizer] = [swipe, hold, edgeTap]
+      for gesture in inputs where gesture.isEnabled {
+        gesture.isEnabled = false
+        gesture.isEnabled = true
       }
+      if swiping {
+        swipe.view?.transform = .identity
+        if paging { previewOffset?(0) }
+      }
+      swipe.view?.layer.removeAnimation(forKey: "verticalPage")
+      swipe.view?.layer.removeAnimation(forKey: "verticalRebound")
+      fullScreen = true
+      reconcile(controller)
+      if !transition.animate(alongsideTransition: nil, completion: { [weak self, weak controller] context in
+        guard let self, let controller else { return }
+        self.finishPresentation(controller, changeID, entering: entering, cancelled: context.isCancelled)
+      }) {
+        finishPresentation(controller, changeID, entering: entering, cancelled: transition.isCancelled)
+      }
+    }
+
+    private func finishPresentation(_ controller: AVPlayerViewController, _ changeID: UUID,
+                                    entering: Bool, cancelled: Bool) {
+      guard presentationChange == changeID else { return }
+      presentationChange = nil
+      fullScreen = cancelled ? !entering : entering
+      reconcile(controller)
     }
 
     func playerViewControllerWillStartPictureInPicture(_ controller: AVPlayerViewController) {
@@ -1630,6 +2336,80 @@ struct MovieReader: View {
     }
     func playerViewController(_ controller: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
       playerViewControllerDidStopPictureInPicture(controller)
+    }
+
+    func bind(_ current: MoviePlayback, to controller: AVPlayerViewController) {
+      guard playback !== current else { return }
+      if playback.presentedController === controller { playback.presentedController = nil }
+      if playback.waitingController === controller { playback.waitingController = nil }
+      playback = current
+      reconcile(controller)
+    }
+
+    var move: ((Int) -> Void)?
+    var paging = false
+    var previewOffset: ((CGFloat) -> Void)?
+    lazy var swipe: UIPanGestureRecognizer = {
+      let pan = UIPanGestureRecognizer(target: self, action: #selector(page(_:)))
+      pan.maximumNumberOfTouches = 1
+      pan.cancelsTouchesInView = false
+      pan.delegate = self
+      return pan
+    }()
+
+    func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+      guard presentationChange == nil else { return false }
+      guard gesture === swipe else { return true }
+      let velocity = swipe.velocity(in: swipe.view)
+      return move != nil && !pictureInPicture && !playback.temporarySpeed && abs(velocity.y) > abs(velocity.x) * (paging ? 1.05 : 1.5)
+    }
+
+    @objc private func page(_ pan: UIPanGestureRecognizer) {
+      guard presentationChange == nil, let view = pan.view else { return }
+      let dy = pan.translation(in: view).y
+      let threshold = min(112, max(48, view.bounds.height * 0.15))
+      switch pan.state {
+      case .began, .changed:
+        if pan.state == .began { view.layer.removeAnimation(forKey: "verticalRebound") }
+        if !UIAccessibility.isReduceMotionEnabled {
+          let height = view.bounds.height
+          let offset = paging ? min(height, max(-height, dy)) : min(100, max(-100, dy * 0.4))
+          view.transform = CGAffineTransform(translationX: 0, y: offset)
+          if paging { previewOffset?(offset) }
+        }
+      case .ended, .cancelled, .failed:
+        let velocity = pan.velocity(in: view).y
+        let flick = paging && abs(dy) > 20 && velocity * dy > 0 && abs(velocity) > 550
+        let commit = pan.state == .ended && (abs(dy) >= threshold || flick) && !playback.temporarySpeed
+        if paging {
+          if commit {
+            previewOffset?(0)
+            view.transform = .identity
+            if !UIAccessibility.isReduceMotionEnabled {
+              let transition = CATransition()
+              transition.type = .push
+              transition.subtype = dy < 0 ? .fromTop : .fromBottom
+              transition.duration = 0.18
+              view.layer.add(transition, forKey: "verticalPage")
+            }
+            move?(dy < 0 ? 1 : -1)
+            return
+          }
+          withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.14)) { previewOffset?(0) }
+        }
+        let offset = view.transform.ty
+        view.transform = .identity
+        if offset != 0 && !UIAccessibility.isReduceMotionEnabled {
+          let rebound = CABasicAnimation(keyPath: "transform.translation.y")
+          rebound.fromValue = offset
+          rebound.toValue = 0
+          rebound.duration = 0.14
+          rebound.timingFunction = CAMediaTimingFunction(name: .easeOut)
+          view.layer.add(rebound, forKey: "verticalRebound")
+        }
+        if commit { move?(dy < 0 ? 1 : -1) }
+      default: break
+      }
     }
 
     var chatOverlay: MovieChatOverlayView?
@@ -1646,8 +2426,8 @@ struct MovieReader: View {
     @objc private func jump(_ tap: UITapGestureRecognizer) {
       guard let view = tap.view, view.bounds.width > 0 else { return }
       let x = tap.location(in: view).x / view.bounds.width
-      if x < 0.2 { skip?(-5) }
-      else if x > 0.8 { skip?(5) }
+      if x < 0.2 { skip?(-MovieGestureSettings.jump) }
+      else if x > 0.8 { skip?(MovieGestureSettings.jump) }
     }
 
     lazy var hold: UILongPressGestureRecognizer = {
@@ -1678,7 +2458,14 @@ struct MovieReader: View {
     }
 
     func gestureRecognizer(_ gesture: UIGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+      gesture !== swipe && other !== swipe
+    }
+
+    func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+      gesture === swipe && other is UIPanGestureRecognizer && !(other is UIScreenEdgePanGestureRecognizer)
+    }
   }
 
   func makeCoordinator() -> Coordinator { Coordinator(playback: playback) }
@@ -1704,12 +2491,18 @@ struct MovieReader: View {
     attach(controller)
     controller.view.addGestureRecognizer(context.coordinator.hold)
     controller.view.addGestureRecognizer(context.coordinator.edgeTap)
+    controller.view.addGestureRecognizer(context.coordinator.swipe)
     return controller
   }
 
   func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
     controller.updatesNowPlayingInfoCenter = automaticNowPlaying
+    context.coordinator.bind(playback, to: controller)
     attach(controller)
+    context.coordinator.move = move
+    context.coordinator.paging = paging
+    context.coordinator.previewOffset = previewOffset
+    context.coordinator.swipe.isEnabled = holdEnabled && move != nil
     context.coordinator.change = change
     context.coordinator.hold.isEnabled = holdEnabled
     context.coordinator.skip = skip
@@ -1745,30 +2538,71 @@ struct MovieReader: View {
     removeChat(coordinator)
     controller.view.removeGestureRecognizer(coordinator.hold)
     controller.view.removeGestureRecognizer(coordinator.edgeTap)
+    controller.view.removeGestureRecognizer(coordinator.swipe)
+    coordinator.move = nil
     coordinator.skip = nil
     coordinator.change?(false)
     coordinator.change = nil
+    coordinator.previewOffset = nil
     coordinator.detach(controller)
   }
 }
 #endif
 
 #if os(macOS)
+// Keep the event monitor inside the AVKit surface when it moves to a fullscreen window.
+@MainActor private struct VerticalMoviePlayer: NSViewRepresentable {
+  let player: AVPlayer
+  let input: MovieMouseHold
+
+  func makeCoordinator() -> MovieMouseHold.Monitor { MovieMouseHold.Monitor() }
+
+  func makeNSView(context: Context) -> AVPlayerView {
+    let view = AVPlayerView()
+    view.controlsStyle = .floating
+    view.showsFullScreenToggleButton = true
+    let monitor = context.coordinator
+    let parent = view.contentOverlayView ?? view
+    monitor.frame = parent.bounds
+    monitor.autoresizingMask = [.width, .height]
+    parent.addSubview(monitor)
+    return view
+  }
+
+  func updateNSView(_ view: AVPlayerView, context: Context) {
+    if view.player !== player { view.player = player }
+    input.configure(context.coordinator)
+  }
+
+  static func dismantleNSView(_ view: AVPlayerView, coordinator: MovieMouseHold.Monitor) {
+    coordinator.stop()
+    view.player = nil
+  }
+}
+
 @MainActor private struct MovieMouseHold: NSViewRepresentable {
   let enabled: Bool
   let change: (Bool) -> Void
   let skip: (Double) -> Void
 
+  var move: ((Int) -> Void)? = nil
+
   func makeNSView(context: Context) -> Monitor { Monitor() }
-  func updateNSView(_ view: Monitor, context: Context) {
+  func updateNSView(_ view: Monitor, context: Context) { configure(view) }
+
+  func configure(_ view: Monitor) {
     view.change = change
     view.skip = skip
+    view.move = move
     view.enabled = enabled
     if !enabled { view.endHold() }
   }
   static func dismantleNSView(_ view: Monitor, coordinator: ()) { view.stop() }
 
   final class Monitor: NSView {
+    private static let windowNotifications = [
+      NSWindow.didResignKeyNotification, NSWindow.willEnterFullScreenNotification, NSWindow.willExitFullScreenNotification,
+    ]
     var change: ((Bool) -> Void)?
     var skip: ((Double) -> Void)?
     var enabled = false
@@ -1776,6 +2610,11 @@ struct MovieReader: View {
     private var timer: Timer?
     private var start: CGPoint?
     private var held = false
+    var move: ((Int) -> Void)?
+    private var dragOrigin: CGPoint?
+    private var wheelDelta: CGFloat = 0
+    private var lastWheel: TimeInterval = 0
+    private var stepped = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -1783,20 +2622,59 @@ struct MovieReader: View {
       super.viewDidMoveToWindow()
       stop()
       guard let window else { return }
-      NotificationCenter.default.addObserver(self, selector: #selector(resigned(_:)), name: NSWindow.didResignKeyNotification, object: window)
-      events = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+      for name in Self.windowNotifications {
+        NotificationCenter.default.addObserver(self, selector: #selector(windowChanging(_:)), name: name, object: window)
+      }
+      events = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel, .keyDown]) { [weak self] event in
+        if event.type == .scrollWheel || event.type == .keyDown {
+          return self?.navigate(event) == true ? nil : event
+        }
         self?.handle(event)
         return event
       }
     }
 
+    private func navigate(_ event: NSEvent) -> Bool {
+      guard enabled, let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil,
+            !visibleRect.isEmpty, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
+      if event.type == .keyDown {
+        guard let move, !(window.firstResponder is NSTextView), [116, 121].contains(event.keyCode) else { return false }
+        if !event.isARepeat { move(event.keyCode == 116 ? -1 : 1) }
+        return true
+      }
+      let point = convert(event.locationInWindow, from: nil)
+      guard visibleRect.contains(point), abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return false }
+      guard let move, event.momentumPhase.isEmpty else { return true }
+      if event.phase == .began || event.timestamp - lastWheel > 0.22 {
+        wheelDelta = 0
+        stepped = false
+      }
+      lastWheel = event.timestamp
+      wheelDelta += event.scrollingDeltaY
+      if !stepped && (!event.hasPreciseScrollingDeltas || abs(wheelDelta) >= 50) {
+        stepped = true
+        move(wheelDelta < 0 ? 1 : -1)
+      }
+      return true
+    }
+
     private func handle(_ event: NSEvent) {
-      if event.type == .leftMouseUp { endHold(); return }
+      if event.type == .leftMouseUp {
+        defer { endHold() }
+        guard let origin = dragOrigin, !held, enabled, let window, event.window === window, window.isKeyWindow else { return }
+        let dy = event.locationInWindow.y - origin.y
+        let dx = event.locationInWindow.x - origin.x
+        if abs(dy) >= min(112, max(48, bounds.height * 0.15)), abs(dy) > abs(dx) * 1.5 { move?(dy > 0 ? 1 : -1) }
+        return
+      }
       guard enabled, let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil else { endHold(); return }
       let point = convert(event.locationInWindow, from: nil)
       guard visibleRect.contains(point) else { endHold(); return }
       if event.type == .leftMouseDragged {
-        if let start, hypot(point.x - start.x, point.y - start.y) > 10 { endHold() }
+        if let start, hypot(point.x - start.x, point.y - start.y) > 10 {
+          if held { endHold() }
+          else { timer?.invalidate(); timer = nil }
+        }
         return
       }
       endHold()
@@ -1808,11 +2686,12 @@ struct MovieReader: View {
       }
       if event.clickCount == 2 {
         let x = point.x / max(1, bounds.width)
-        if x < 0.2 { skip?(-5) }
-        else if x > 0.8 { skip?(5) }
+        if x < 0.2 { skip?(-MovieGestureSettings.jump) }
+        else if x > 0.8 { skip?(MovieGestureSettings.jump) }
         return
       }
       start = point
+      dragOrigin = event.locationInWindow
       let wait = Timer(timeInterval: 0.45, target: self, selector: #selector(beginHold(_:)), userInfo: nil, repeats: false)
       timer = wait
       RunLoop.main.add(wait, forMode: .common)
@@ -1824,18 +2703,28 @@ struct MovieReader: View {
       change?(true)
     }
 
-    @objc private func resigned(_ note: Notification) { endHold() }
+    @objc private func windowChanging(_ note: Notification) { resetInput() }
+
+    private func resetInput() {
+      endHold()
+      wheelDelta = 0
+      lastWheel = 0
+      stepped = false
+    }
 
     func endHold() {
       timer?.invalidate()
       timer = nil
       start = nil
+      dragOrigin = nil
       if held { held = false; change?(false) }
     }
 
     func stop() {
-      endHold()
-      NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+      resetInput()
+      for name in Self.windowNotifications {
+        NotificationCenter.default.removeObserver(self, name: name, object: nil)
+      }
       if let events { NSEvent.removeMonitor(events); self.events = nil }
     }
   }

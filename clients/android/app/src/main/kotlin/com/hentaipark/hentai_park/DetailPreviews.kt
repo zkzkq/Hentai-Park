@@ -11,8 +11,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -75,16 +73,18 @@ internal fun DetailPreviews(
     open: (Int) -> Unit,
 ) {
     val context = LocalContext.current
-    val local = remember(detail) { detail.optJSONArray("thumbnails").previewItems() }
+    val initialCount = 8
+    val batchSize = 20
+    var rows by remember(detail) { mutableStateOf(detail.optJSONArray("thumbnails").previewItems()) }
     var nextIndex by remember(detail) { mutableIntStateOf(detail.optJSONArray("thumbnails")?.length() ?: 0) }
     val total = (detail.opt("thumbnailsTotal") as? Number)?.toInt()
-    var rows by remember(detail) { mutableStateOf(local.take(20)) }
-    var more by remember(detail) { mutableStateOf(local.size > rows.size || remote && (total == null || total > rows.size)) }
-    var automatic by remember(detail) { mutableStateOf(false) }
+    var remoteMore by remember(detail) { mutableStateOf(remote && (total == null || total > rows.size)) }
+    var visibleCount by remember(detail) { mutableIntStateOf(minOf(initialCount, rows.size)) }
+    val more = visibleCount < rows.size || remoteMore
     var requested by remember(detail) { mutableIntStateOf(0) }
     var page by remember(detail) { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(false) }
-    var failure by remember { mutableStateOf<String?>(null) }
+    var loading by remember(detail) { mutableStateOf(false) }
+    var failure by remember(detail) { mutableStateOf<String?>(null) }
     var columnsMenu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
@@ -93,22 +93,16 @@ internal fun DetailPreviews(
         loading = true
         failure = null
         try {
-            if (local.size > rows.size) {
-                rows = local.take(rows.size + 40)
-                more = local.size > rows.size || remote && (total == null || total > rows.size)
-            } else {
-                val args = JSONArray().put(id).put(page + 1)
-                val result = JSONObject(reader.read(context) { s, r -> s.browse(source, BrowseMethod.THUMBNAILS, args.toString(), r) })
-                val previousSize = rows.size
-                val batch = result.optJSONArray("thumbnails")
-                val seen = rows.mapTo(mutableSetOf()) { it.identity }
-                val fresh = batch.previewItems(nextIndex).filter { seen.add(it.identity) }
-                rows = rows + fresh
-                if (fresh.isNotEmpty()) nextIndex += batch?.length() ?: 0
-                if (rows.size == previousSize) automatic = false
-                page++
-                more = result.optBoolean("hasNext")
-            }
+            val args = JSONArray().put(id).put(page + 1)
+            val result = JSONObject(reader.read(context) { s, r -> s.browse(source, BrowseMethod.THUMBNAILS, args.toString(), r) })
+            val batch = result.optJSONArray("thumbnails")
+            val seen = rows.mapTo(mutableSetOf()) { it.identity }
+            val fresh = batch.previewItems(nextIndex).filter { seen.add(it.identity) }
+            rows = rows + fresh
+            if (fresh.isNotEmpty()) nextIndex += batch?.length() ?: 0
+            visibleCount = minOf(rows.size, visibleCount + batchSize)
+            page++
+            remoteMore = result.optBoolean("hasNext")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -136,25 +130,25 @@ internal fun DetailPreviews(
             Box {
                 fun columnLabel(n: Int) = if (n == 0) prefs.tr("自动") else prefs.tr("每行 {count} 个", mapOf("count" to n.toString()))
                 ParkMenuChip(columnLabel(columns), false, { columnsMenu = true })
-                DropdownMenu(columnsMenu, { columnsMenu = false }) {
+                ParkDropdownMenu(columnsMenu, { columnsMenu = false }) {
                     for (n in listOf(0, 2, 3, 4, 5, 6, 7, 8)) {
-                        DropdownMenuItem(
-                            text = { Text(columnLabel(n)) },
-                            onClick = {
-                                columnsMenu = false
-                                scope.launch { prefs.changePreviewColumns(n) }
-                            },
-                        )
+                        ParkChoiceMenuItem(
+                            label = columnLabel(n),
+                            selected = n == prefs.previewColumns,
+                        ) {
+                            columnsMenu = false
+                            scope.launch { prefs.changePreviewColumns(n) }
+                        }
                     }
                 }
             }
         }
         val shape = RoundedCornerShape(ParkRadii.small)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (start in rows.indices step columns) {
+            for (start in 0 until visibleCount step columns) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (position in start until start + columns) {
-                        val thumb = rows.getOrNull(position)
+                        val thumb = if (position < visibleCount) rows[position] else null
                         if (thumb == null) {
                             Spacer(Modifier.weight(1f))
                             continue
@@ -195,34 +189,25 @@ internal fun DetailPreviews(
                 }
             }
         }
-        if (more) key(rows.size) {
-            var visible by remember { mutableStateOf(false) }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 36.dp)
-                    .padding(top = ParkGap.xs)
-                    .onGloballyPositioned {
-                        val bounds = it.boundsInWindow()
-                        visible = bounds.width > 0 && bounds.height > 0
-                    },
-                contentAlignment = Alignment.Center,
+        if (loading) {
+            CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).size(20.dp), strokeWidth = 2.dp)
+        } else if (more || visibleCount > initialCount) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(ParkGap.s, Alignment.CenterHorizontally),
             ) {
-                if (loading) {
-                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                } else if (!automatic || failure != null) {
-                    OutlinedButton(onClick = { automatic = true; loading = true; requested++ }) {
-                        Icon(painterResource(R.drawable.expand_more), null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(ParkGap.xs))
-                        Text(prefs.tr("加载更多预览"))
-                    }
+                if (more) ParkSecondaryButton(onClick = {
+                    if (visibleCount < rows.size) visibleCount = minOf(rows.size, visibleCount + batchSize)
+                    else requested++
+                }) {
+                    Icon(painterResource(R.drawable.expand_more), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(ParkGap.xs))
+                    Text(prefs.tr(if (failure != null) "重试" else "加载更多预览"))
                 }
-            }
-            LaunchedEffect(visible, automatic, loading, failure) {
-                if (visible && automatic && !loading && failure == null) {
-                    loading = true
-                    requested++
-                }
+                if (visibleCount > initialCount) TextButton(onClick = {
+                    visibleCount = initialCount
+                    failure = null
+                }) { Text(prefs.tr("收起")) }
             }
         }
     }

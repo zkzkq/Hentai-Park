@@ -1,8 +1,9 @@
 Park.register({
-  key: 'metadata-javbus', name: 'JavBus', version: '0.0.5', minAppVersion: '0.11.0',
+  key: 'metadata-javbus', name: 'JavBus', version: '0.0.6', minAppVersion: '0.11.0',
   type: 'video', category: 'jav', metadataOnly: true,
   description: '作品资料与磁链', homepage: 'https://www.javbus.com/',
-  domains: ['javbus.com'], network: {
+  diagnostics: {checks: {auto: true}},
+  domains: ['javbus.com'], network: {endpoints: [{key: 'primary', origin: 'https://www.javbus.com'}],
     mode: 'browser', origin: 'https://www.javbus.com', vpnHint: true,
     confirmation: {
       selector: '#ageVerify, form:has(input[name^="userAnswers"])',

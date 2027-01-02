@@ -49,7 +49,7 @@
       "ru": {"高分推荐": "С высоким рейтингом", "黄豆短剧": "Короткие сериалы Huangdou"},
       "ar": {"高分推荐": "الأعلى تقييمًا", "黄豆短剧": "مسلسلات Huangdou القصيرة"},
     },
-    key: 'huangdou', name: '黄豆短剧', version: '0.0.15', minAppVersion: '0.13.6',
+    key: 'huangdou', name: '黄豆短剧', version: '0.0.16', minAppVersion: '0.13.6',
     type: 'video', category: 'aiDrama', color: '#FFC857',
     description: 'AI短剧与漫剧，支持分类、排行、搜索和分集播放',
     homepage: 'https://aihuangdou.com',
@@ -61,7 +61,8 @@
     imageDecrypt: {
       type: 'aes-cbc', key: 'f5d965df75336270', iv: '97b60394abc2fbe1'
     },
-    network: { mode: 'native', vpnHint: true },
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [INITIAL_ORIGIN, ...BUILTIN_ORIGINS.filter(o=>o!==INITIAL_ORIGIN)].map(origin=>({key:origin.slice(8).replace(/[^a-z0-9]/g,'_'),origin})), fallback: 'readonly', mode: 'native', vpnHint: true },
     media: {
       mode: 'native', scope: 'session', origin: 'https://aihuangdou.com',
       referrerDomains: ['sezbfidww.cc', 'fqbsvqpl.cc', 'mcdkghtu.cc'],

@@ -4,17 +4,19 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -175,20 +177,26 @@ internal fun TavernSourceDetail(store: ProgressStore, source: String, id: String
                 if (cover.isNotBlank()) OnlinePicture(images, cover, title, prefs, cover = true,
                     sourceBlurred = summary.optBoolean("coverBlurred"), modifier = Modifier.size(112.dp).clip(MaterialTheme.shapes.small))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(ParkGap.s)) {
-                    Text(title, style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Serif,
-                        fontWeight = FontWeight.SemiBold)
-                    if (character) Button(enabled = !busy, onClick = { action("创建会话失败") {
+                    DetailTitles(title, null, prefs)
+                    if (character) ParkButton(enabled = !busy, onClick = { action("创建会话失败") {
                         val previous = if (prefs.incognito) emptyList() else withContext(Dispatchers.IO) { asset.sessions(store) }
                         if (previous.isEmpty()) newChat() else sessions = previous
                     } }) { Text(prefs.tr("开始对话")) }
+                    else ParkButton(enabled = !busy && !saved, onClick = {
+                        action("保存失败，请重试") { withContext(Dispatchers.IO) { asset.save(store) }; saved = true }
+                    }) { Text(prefs.tr(if (saved) "已保存" else "保存到本地")) }
                 }
             }
         }
+        val url = Uri.parse(original)
+        val validUrl = url.scheme in listOf("https", "http") && !url.host.isNullOrBlank() && url.userInfo == null
         item {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
-                ParkTool(prefs.tr(if (saved) "已保存" else "保存到本地"),
-                    if (saved) R.drawable.check_action else R.drawable.nav_downloads, enabled = !busy && !saved) {
-                    action("保存失败，请重试") { withContext(Dispatchers.IO) { asset.save(store) }; saved = true }
+                if (character) {
+                    ParkTool(prefs.tr(if (saved) "已保存" else "保存到本地"),
+                        if (saved) R.drawable.check_action else R.drawable.nav_downloads, enabled = !busy && !saved) {
+                        action("保存失败，请重试") { withContext(Dispatchers.IO) { asset.save(store) }; saved = true }
+                    }
                 }
                 ParkTool(prefs.tr("导出原文件"), R.drawable.folder_action, enabled = !busy) {
                     val name = title.map { if (it.isLetterOrDigit() || it in " -_") it else '_' }.joinToString("").take(64).ifBlank { "resource" }
@@ -201,43 +209,90 @@ internal fun TavernSourceDetail(store: ProgressStore, source: String, id: String
                     }
                 }
                 ParkTool(prefs.tr("编辑"), R.drawable.edit_action) { editing = true }
+                if (validUrl) {
+                    ParkTool(prefs.tr("打开原站"), R.drawable.open_external) {
+                        action("无法打开原站，请稍后重试") { context.startActivity(Intent(Intent.ACTION_VIEW, url)) }
+                    }
+                }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
-        if(entries.isNotEmpty()) item {
-            TextButton(onClick={showEntries=true}){Text(prefs.copy.text("{count} 条世界书词条",mapOf("count" to entries.size.toString())))}
-            if(character) {
-                TextButton(onClick={related=true}){Text(prefs.tr("查看关联资源"))}
-                TextButton(enabled=!busy,onClick={action("关联资源导入失败，请重试"){
-                    val fallback=prefs.tr("世界书")
-                    withContext(Dispatchers.IO){asset.importRelatedBook(store,fallback)}
-                    saved=true;notice="已导入关联资源"
-                }}){Text(prefs.tr("导入关联角色卡/世界书"))}
+        if (entries.isNotEmpty()) item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                Column {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { showEntries = true }
+                            .padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                    ) {
+                        Icon(painterResource(R.drawable.auto_stories), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(prefs.copy.text("{count} 条世界书词条", mapOf("count" to entries.size.toString())), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Icon(painterResource(R.drawable.settings_next), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (character) {
+                        HorizontalDivider(Modifier.padding(horizontal = ParkGap.m), color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { related = true }
+                                .padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                        ) {
+                            Icon(painterResource(R.drawable.settings_info), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(prefs.tr("查看关联资源"), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            Icon(painterResource(R.drawable.settings_next), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        HorizontalDivider(Modifier.padding(horizontal = ParkGap.m), color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !busy, role = Role.Button) {
+                                action("关联资源导入失败，请重试") {
+                                    val fallback = prefs.tr("世界书")
+                                    withContext(Dispatchers.IO) { asset.importRelatedBook(store, fallback) }
+                                    saved = true; notice = "已导入关联资源"
+                                }
+                            }.padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                        ) {
+                            Icon(painterResource(R.drawable.nav_downloads), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(prefs.tr("导入关联角色卡/世界书"), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
             }
         }
-        if (notice.isNotEmpty()) item { Text(prefs.tr(notice)) }
-        val url = Uri.parse(original)
-        if (url.scheme in listOf("https", "http") && !url.host.isNullOrBlank() && url.userInfo == null) item {
-            ParkTool(prefs.tr("打开原站"), R.drawable.open_external) {
-                action("无法打开原站，请稍后重试") { context.startActivity(Intent(Intent.ACTION_VIEW, url)) }
-            }
-        }
+        if (notice.isNotEmpty()) item { Text(prefs.tr(notice), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (character) {
             for ((field, label) in listOf("creator_notes" to "作者说明","description" to "角色设定", "personality" to "性格", "scenario" to "场景", "mes_example" to "示例对话")) {
                 val value = fields.optString(field)
                 if (value.isNotBlank()) item(key=field) { TavernSection(prefs.tr(label),value) }
             }
             if (greetings.isNotEmpty()) item {
-                Text(prefs.tr("开场白"), style = MaterialTheme.typography.titleMedium)
-                if (greetings.size > 1) Box {
-                    TextButton(onClick = { expanded = true }) { Text(prefs.tr("选择开场白")) }
-                    DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-                        greetings.indices.forEach { i -> DropdownMenuItem(text = {
-                            Text(prefs.copy.text("开场白 {number}", mapOf("number" to (i + 1).toString())))
-                        }, onClick = { greeting = i; expanded = false }) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(prefs.tr("开场白"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    if (greetings.size > 1) Box {
+                        ParkTool(
+                            prefs.copy.text("开场白 {number}", mapOf("number" to (greeting + 1).toString())),
+                            R.drawable.dropdown_arrow,
+                        ) { expanded = true }
+                        ParkDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                            greetings.indices.forEach { i ->
+                                ParkChoiceMenuItem(
+                                    label = prefs.copy.text("开场白 {number}", mapOf("number" to (i + 1).toString())),
+                                    selected = i == greeting,
+                                ) { greeting = i; expanded = false }
+                            }
+                        }
                     }
                 }
-                Text(greetings.getOrElse(greeting) { greetings.first() })
+                Spacer(Modifier.height(ParkGap.xs))
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(greetings.getOrElse(greeting) { greetings.first() }, style = MaterialTheme.typography.bodyMedium)
+                }
             }
 
         }
@@ -250,11 +305,35 @@ internal fun TavernSourceDetail(store: ProgressStore, source: String, id: String
 }
 
 @Composable
-private fun TavernSection(title:String,body:String,subtitle:String="") {
-    var expanded by rememberSaveable(title){mutableStateOf(false)}
-    Column {
-        TextButton(onClick={expanded=!expanded}) { Text(title,style=MaterialTheme.typography.titleMedium) }
-        if(subtitle.isNotEmpty()) Text(subtitle,style=MaterialTheme.typography.bodySmall)
-        if(expanded) androidx.compose.foundation.text.selection.SelectionContainer { Text(body) }
+private fun TavernSection(title: String, body: String, subtitle: String = "") {
+    var expanded by rememberSaveable(title) { mutableStateOf(false) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { expanded = !expanded }
+                    .padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.titleSmall)
+                    if (subtitle.isNotEmpty()) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Icon(
+                    painterResource(if (expanded) R.drawable.expand_less else R.drawable.expand_more),
+                    null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (expanded) {
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(body, Modifier.padding(start = ParkGap.m, end = ParkGap.m, bottom = ParkGap.m), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
     }
 }

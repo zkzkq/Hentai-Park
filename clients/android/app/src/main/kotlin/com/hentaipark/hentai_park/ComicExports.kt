@@ -21,7 +21,7 @@ import kotlinx.coroutines.sync.withLock
 import uniffi.park_ffi.*
 import java.io.File
 
-private data class ExportResult(val files: List<File> = emptyList(), val failed: Boolean = false)
+private data class ExportResult(val files: List<File> = emptyList(), val error: String? = null)
 private data class ExportKey(val source: String, val work: String, val format: ComicFormat)
 private object ExportJobs {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -47,7 +47,14 @@ private object ExportJobs {
                 }
                 tasks[key] = ExportResult(names.map { File(directory, it) })
             } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { tasks[key] = ExportResult(failed = true) }
+            catch (error: Exception) {
+                tasks[key] = ExportResult(error = when (error) {
+                    is StorageException.UnavailableDownload -> "离线文件不可用，请检查存储位置后重试"
+                    is StorageException.IoFailure, is java.io.IOException, is SecurityException -> "导出失败，请检查存储空间和写入权限"
+                    is StorageException.InvalidDownload -> "下载内容无效或图片无法处理，请检查后重新下载"
+                    else -> "导出失败，请重试"
+                })
+            }
         }
     }
 }
@@ -130,7 +137,7 @@ internal fun ExportLibrary(prefs:ReaderPreferences, back:()->Unit) {
                 ListItem(headlineContent={Text(ExportJobs.titles[key].orEmpty()+" · "+key.format.name)},
                     supportingContent={Text(when {
                         result==null -> prefs.tr("正在导出…")
-                        result.failed -> prefs.tr("导出失败，请重试")
+                        result.error != null -> prefs.tr(result.error)
                         else -> prefs.tr("已导出 {value0} 个文件",mapOf("value0" to result.files.size.toString()))
                     })},trailingContent={if(result!=null)TextButton(onClick={ExportJobs.tasks.remove(key);ExportJobs.titles.remove(key)}){Text(prefs.tr("移除记录"))}})
             }
@@ -162,7 +169,7 @@ internal fun ExportLibrary(prefs:ReaderPreferences, back:()->Unit) {
                     } catch(e:CancellationException){throw e}
                     catch(_:Exception){failed=true}
                 }
-            }){Text(prefs.tr("删除"))}})
+            }){Text(prefs.tr("删除"), color = MaterialTheme.colorScheme.error)}})
     }
 }
 
@@ -182,8 +189,17 @@ internal fun ComicExports(work: LibraryWork, prefs: ReaderPreferences, menuDone:
         menuDone?.invoke()
     }
     if (menuDone != null) {
-        ListItem(headlineContent={Text(prefs.tr("导出为 CBZ"))}, modifier=Modifier.clickable(enabled=jobs.none { it.key.format==ComicFormat.CBZ && it.value==null }) { run(ComicFormat.CBZ,0) })
-        ListItem(headlineContent={Text(prefs.tr("导出为 PDF"))}, supportingContent={Text(prefs.tr("按已完成章节导出，动图仅保留第一帧"))}, modifier=Modifier.clickable(enabled=jobs.none { it.key.format==ComicFormat.PDF && it.value==null }) { choosePages=true })
+        ParkSheetAction(
+            label = prefs.tr("导出为 CBZ"),
+            icon = R.drawable.save_action,
+            enabled = jobs.none { it.key.format == ComicFormat.CBZ && it.value == null },
+        ) { run(ComicFormat.CBZ, 0) }
+        ParkSheetAction(
+            label = prefs.tr("导出为 PDF"),
+            icon = R.drawable.save_action,
+            description = prefs.tr("按已完成章节导出，动图仅保留第一帧"),
+            enabled = jobs.none { it.key.format == ComicFormat.PDF && it.value == null },
+        ) { choosePages = true }
     } else {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             Row {
@@ -192,7 +208,7 @@ internal fun ComicExports(work: LibraryWork, prefs: ReaderPreferences, menuDone:
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             for (result in jobs.values.filterNotNull()) {
-                if (result.failed) Text(prefs.tr("导出失败，请重试"))
+                if (result.error != null) Text(prefs.tr(result.error))
                 for (file in result.files) TextButton(onClick = {
                     val uri = ExportFileProvider.grant(context,file)
                     val mime = if (file.extension == "pdf") "application/pdf" else "application/vnd.comicbook+zip"
@@ -208,10 +224,10 @@ internal fun ComicExports(work: LibraryWork, prefs: ReaderPreferences, menuDone:
     fun cancelPdf() { choosePages=false; menuDone?.invoke() }
     if (choosePages) AlertDialog(onDismissRequest=::cancelPdf,title={Text(prefs.tr("导出 PDF"))},text={
         Column {
-            Text(prefs.tr("每个文件最多页数"))
+            Text(prefs.tr("每个 PDF 的页数上限"))
             FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 choices.forEach { pages ->
-                    ParkFilterChip(selected=limit==pages, onClick={limit=pages;editError=false}, label={
+                    ParkFilterChip(selected=limit==pages, multi=false, onClick={limit=pages;editError=false}, label={
                         Text(if(pages==0)prefs.tr("不限") else prefs.tr("{value0} 页",mapOf("value0" to pages.toString())))
                     })
                 }

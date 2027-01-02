@@ -3,8 +3,9 @@ Park.register({
   i18n: {
     "zh-Hant": {"里番目录、搜索与 HLS 播放": "裏番目錄、搜尋與 HLS 播放"}, ja: {"里番目录、搜索与 HLS 播放": "アニメの一覧・検索・HLS再生"}, ko: {"里番目录、搜索与 HLS 播放": "리반 카탈로그, 검색 및 HLS 재생"}, en: {"里番目录、搜索与 HLS 播放": "Anime catalog, search and HLS playback"}, es: {"里番目录、搜索与 HLS 播放": "Catálogo de anime, búsqueda y reproducción HLS"}, ru: {"里番目录、搜索与 HLS 播放": "Каталог аниме, поиск и воспроизведение HLS"}, ar: {"里番目录、搜索与 HLS 播放": "دليل أنمي مع البحث وتشغيل HLS"},
   },
-  key: 'hentaihaven', name: 'HentaiHaven', version: '0.0.6', minAppVersion: '0.13.6', type: 'video', category: 'anime', language: 'en', color: '#9c4dcc',
-  homepage: 'https://hentaihaven.xxx/', description: '里番目录、搜索与 HLS 播放', domains: ['hentaihaven.xxx'], network: {mode: 'browser', origin: 'https://hentaihaven.xxx', vpnHint: true},
+  key: 'hentaihaven', name: 'HentaiHaven', version: '0.0.7', minAppVersion: '0.13.6', type: 'video', category: 'anime', language: 'en', color: '#9c4dcc',
+  diagnostics: {checks: {auto: true}},
+  homepage: 'https://hentaihaven.xxx/', description: '里番目录、搜索与 HLS 播放', domains: ['hentaihaven.xxx'], network: {endpoints: [{key: 'primary', origin: 'https://hentaihaven.xxx'}], mode: 'browser', origin: 'https://hentaihaven.xxx', vpnHint: true},
   media: {mode: 'native', origin: 'https://hentaihaven.xxx', scope: 'session'},
   imageHeaders: {Referer: 'https://hentaihaven.xxx/'}, idPattern: '^[a-z0-9-]{1,240}$', defaultFeed: 'trending', feeds: [{key: 'trending', label: '热门'}], API: 'https://hentaihaven.xxx/api/manga/',
   validId(v) { const id = String(v || ''); if (!/^[a-z0-9-]{1,240}$/.test(id)) throw Park.error('NOT_FOUND', '作品编号无效'); return id; },

@@ -161,6 +161,8 @@ return { browser: {
 
 匿名アクセスは可能でもおすすめにログインが必要なソースは `anonymousDefaultFeed: 'ranking'` を宣言します。`feeds` 内で匿名アクセスを実際に確認した項目を指定し、ランキングを優先します。ホームとサイト画面では未ログイン時にこの項目、ログイン時に `defaultFeed` を使用し、ユーザーが明示的に選んだタブは保持します。空の一覧やネットワークエラーをすべて未ログインと判断しないでください。
 
+`feed(key, req)` の最初のページで、ホストが `req.onFirstBatch` を提供することがあります。プラグインは `req.onFirstBatch?.(items)` を一度だけ呼び出し、絞り込み後の先頭の作品を最終結果と同じ順序で先に表示できます。これらを含むページ全体を返してください。ページ送りとキャッシュには最終結果だけを使います。後続の取得に失敗した場合も通常どおりエラーを返してください。
+
 ### オプション定義
 
 `siteUserAgent`、`siteRequestHeaders`、`siteCookieImport` はクライアントの予約キーです。プラグインがこれらのサイト設定を宣言する必要はなく、`this.config` から読み取ることもできません。
@@ -234,7 +236,7 @@ async filterOptions({scope, feed, filter, keyword, values}) {
   同一オリジンの公開 HTML ページには `document: true` を指定できます。Windows の `auto` または `browser` モードでは、HTTPS 443 のテキスト GET をスクリプト無効の隔離文書で読み込めます。リダイレクトを許可し、カスタムヘッダー、本文、接続先アドレスの指定を省いてください。他のホストの動作は変わりません。許可ドメインや認証後の再読み込み権限は増えません。
 
 - `network.vpnHint: true`：中国本土で VPN やプロキシが必要かもしれないサイトに宣言します。8 秒を超える待機や失敗時に「VPN またはプロキシが必要な場合があります」と表示します。すべてのエラーを VPN のせいにしないでください。
-- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android と Windows は確認画面、本文、必要な Cookie を確認します。成人であることを確認した後、隔離ページで宣言済みの同一オリジンの確認操作を実行できます。サイト上での手動操作も可能です。文書と URL が 500 ミリ秒以上安定した後、元の読み取りだけを一度再試行できます。別オリジンへの転送、セッション失効、キャンセル時は再試行しません。
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android、Apple、Windows、Linux、Web は確認画面、本文、必要な Cookie を確認します。成人であることを確認した後、隔離ページで宣言済みの同一オリジンの確認操作を実行できます。サイト上での手動操作も可能です。文書と URL が 500 ミリ秒以上安定した後、元の読み取りだけを一度再試行できます。別オリジンへの転送、セッション失効、キャンセル時は再試行しません。宣言された生年月日フォームの送信は確認処理ごとに 1 回までです。JSON 応答を受け取った場合は元のページを再確認し、応答だけで成功と判定しません。
 - ネットワークエラーには安全な `diagnostics` フィールド `host`、`transport`、`reason` が付き、TLS 証明書、ハンドシェイク、DNS、接続、タイムアウトを区別します。自動ログにはこれらの許可されたフィールドだけを記録します。`reason: 'TLS_HANDSHAKE_TERMINATED'` はネイティブの `HandshakeException.message` が `Connection terminated during handshake` と完全一致した場合だけで（ハンドシェイク完了前の切断であり、証明書の失敗ではありません）、本文のない HTTPS の GET / HEAD だけが 1 回再試行され、ほかは再試行しません。
 
 ### 画像
@@ -267,6 +269,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 ```
 
 - `media.mode` は `'native'` か `'browser'`。`media.origin` はプラグインの所属サイトに含まれ、HTTPS の既定ポート 443 を使い、認証情報・クエリ・フラグメントを含めません。
+- ブラウザーモードでは、`videos()` が返す `headers.Origin` で HLS 再生の開始元を指定できます。値は `domains` 内の HTTPS オリジンのみとし、省略時は `media.origin` を使います。
 - `'native'`：サイト Cookie、Authorization、プロキシ認証を使わない独立クライアントで、接続前に各リダイレクトを検査します。許可ヘッダーは `Referer`、`Origin`、`Accept`、`Accept-Language`。最初の二つは言語サブドメインを含む宣言済みサイトに属し、`Origin` は origin のみです。
 - 任意の `media.referrerDomains` はネイティブ動画メディア専用で、有効な公開ドメインを最大 16 個指定できます（サブドメインを含む）。上記のサイトドメイン制限の例外として `Referer` の許可先だけを追加します。`Origin`、メディア URL、文書の遷移、Cookie の権限は拡張しません。`imageNetwork` とブラウザメディアでは使用できません。
 - 応答はストリーミング中にサイズを制限し、最終アドレスを再確認します。プレイリスト最大 2 MiB、セグメント最大 32 MiB、AES-128 の鍵はちょうど 16 バイト。超過、空の応答、許可されないアドレスはすべて拒否します。
@@ -437,6 +440,8 @@ WorkItem の全フィールドに加えて：
 - 再生時は `127.0.0.1` だけにバインドしたランダムなポートとランダムなトークンを使い、限定された URL 登録から検証済みのセグメントを必要に応じて読み出します。セッションを閉じるとリクエストは取り消されます。ネイティブのオフラインダウンロードはセグメントごとに検証して SHA-256 を保存し、再開と取り消しができ、単一トラック MPEG-TS をシーク用の `sidx` 索引付き fMP4 にまとめます。`#EXT-X-DISCONTINUITY` の前後で初期化パラメータが非互換な場合は復号済みローカル `.m3u8` と TS セグメントとして保存します。fMP4 は初期化とメディアを順に保存し、完全なファイルだけがオフラインライブラリに入ります。
 
 ### 小説：`textChapter`
+
+Web、macOS、Linux、Windows の混合ソースでは既存の種類を維持し、作品の `mediaKind: 'novel'` と `textChapter` で小説を提供できます。異なるメディアで作品 ID が重複しないようにします。任意の `characterCount` は文字数を表す非負整数です。作品の `interactionAvailable: false` はサイト上の操作を、`relatedAvailable: false` はリモートのおすすめを無効にします。静的な関連項目は残ります。フィードや検索フィルターの選択肢で `albumAvailable: false` を指定するとアルバムが無効になります。省略時はソースの機能に従います。 Pixiv の小説一覧、検索フィルター、リンク、本文はホストが `Park.__native.mixedNovel === true` を宣言した場合のみ利用できます。
 
 小説プラグインは `type: 'novel', category: 'novel'` を宣言し、`textChapter` を実装すると `capabilities.textChapter: true` が出力されます。一覧と詳細では `mediaKind: 'novel'` と `language: 'zh'` または `'en'` を指定します。本物の表紙がなければ `cover: ''` を返し、アプリは架空の画像を要求せずに文字の表紙を表示します。
 
@@ -662,6 +667,7 @@ Park.register({
 ### バージョンと更新の規則
 
 - プラグインは minAppVersion（例：0.9.2）を宣言し、公式インデックスと一致させる必要があります。現在の apiVersion は 2 で、HentaiPark 0.9.2 以降が必要です。更新と URL インストールは置き換え前に互換性を確認し、非対応の場合は既存プラグインを保持します。自動通知では更新可能なものとアプリ更新が必要なものを分けます。「このバージョンを通知しない」は表示中のアプリ・プラグインのバージョンだけに適用され、再起動後も保持されます。手動確認には影響しません。
+- `minAppVersion <= appVersion < maxAppVersion`. 新しい実行環境の機能が必須の場合にのみ最低バージョンを上げます。旧版はドメインと診断の宣言を無視できます。上限に達した場合や API が異なる場合は、更新で解決できると案内せず、原因を表示します。
 
 - バージョンはドット区切りで先頭ゼロのない 3 つの非負整数（例：`0.0.1`）で、各部分を数値で比較します。欠けた部分、余分な部分、プレリリースの接尾辞は受け付けません。
 - 公式の更新ではスクリプトの UTF-8 原文の `sha256`（空白の除去や改行の変換をしない）が必要で、スクリプトが宣言した `key`、`version` はインデックスと一致する必要があります。`apiVersion` は現在のアプリのランタイムと完全に一致しなければ更新を拒否します。
@@ -731,6 +737,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+Pixiv はホスト（Web、macOS、Linux、Windows）が `Park.__native.authorSearch === true` を提供する場合に限り、`searchAuthors` と `searchLink` を登録し作者リンクを有効にします。候補には `{keyword, page}`、作者とタブの取得には `{url}` を渡します。作者は作品と別にサイト内 ID で識別し、アバターにはセッション認可を使います。
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - `WorkItem`、`WorkDetail`、`SubscriptionPost` の任意のトップレベルフィールド `commentsAvailable?: boolean` は、その作品でコメントが有効かを示します。厳密な真偽値 `false` はコメント入口を非表示にし、`true` でもソースの `capabilities.comments` が必要です。省略または真偽値以外は不明として、ソースの能力に従って表示します。件数 0 はコメントの無効化を意味しません。読み取り時に元投稿のコメントが無効だと判明した場合は、空の一覧で隠さず `UNSUPPORTED` を送出します。
 - `workId` はソース内の作品識別子です。`context` は元のページ、エピソード、ランキングの情報を保持します。コメントを作品とエピソードごとに分離してください。
 - `id` は安定した空でない文字列です。`author.name` は空でも構いませんが、名前を作らないでください。本文には空でないテキストまたは有効な画像が必要です。画像だけのコメントも保持します。`date` は原サイトの表示または ISO 時刻、`likes` と `replyCount` は非負数、`rating` は 0–5、`spoiler` はネタバレの印です。
@@ -794,3 +804,28 @@ liveChatEvent(state, event) {
 酒場ソースは `type: 'tavern', category: 'tavern'` を宣言し、一覧項目に `mediaKind: 'tavern'` と `tavernKind: 'character' | 'lorebook'` を設定します。`tavernAsset(id)` の実装で能力が自動公開されます。完全な JSON は `{kind, format: 'json', data}`、標準カード情報を含む PNG は `{kind: 'character', format: 'png', url}` を返します。URL と全リダイレクトは宣言ドメイン内の認証情報を含まない公開 HTTPS に限り、上限は 12 MiB です。表紙のみの画像や外部スクリプトを使わないでください。
 
 共通 Rust サービスを使うクライアントと Web サーバーは `{kind: 'character', format: 'charx', url}` にも対応します。アーカイブ直下の `card.json` を JSON キャラクターカードとして保存します。アーカイブは一時ファイルに書き込み、上限は 192 MiB です。展開後のカードの上限は 12 MiB です。
+
+## ドメインの優先順位とサイト診断
+
+公式プラグインは登録時に以下の項目を宣言します。旧形式では既存の HTTPS 入口のみを確認します。各候補は `domains` の権限内に限定し、`this.network.origin` を使います。`this.network.pinned` が有効な間は切り替えません。`auto` は実装済みの読み取りだけを選びます。
+
+```js
+({
+  domains: ['example.com'],
+  network: {
+    purpose: 'browse', fallback: 'manual',
+    endpoints: [
+      {key: 'main', origin: 'https://example.com'},
+      {key: 'east', origin: 'https://east.example.com', diagnostics: {exclude: ['search']}}
+    ]
+  },
+  diagnostics: {
+    speed: {method: 'feed', feed: 'recent'},
+    checks: {auto: true, search: {samples: ['workCode', 'tag', 'author', 'title']}, comments: false}
+  }
+})
+```
+
+サイト設定でドメインの優先順位を保存したり、初期値に戻したりできます。単一サイトまたは有効なサイトをまとめて診断できます。1 回の操作ですべてのドメインの応答時間を測定し、対応する各ページへの接続を確認します。診断の中止や失敗したサイトの再確認も可能です。完全な確認では通信量が増えます。Web ではサーバーの回線を使います。URL の取得だけでは再生を確認できません。診断時に並べ替え、無効化、画像アップロードを自動実行することはありません。
+
+`account.required` の診断では先に `account.status()` を呼びます。認証情報が未設定ならスキップし、無効なら再ログインを案内します。有効な場合は続行し、未確認なら `verified:false` を返します。通信エラーは区別し、自動ログインや登録は行いません。

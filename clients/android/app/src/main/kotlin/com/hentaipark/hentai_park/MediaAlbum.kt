@@ -269,28 +269,26 @@ internal fun MediaAlbum(
                             val formatter = remember {
                                 DateFormat.getDateInstance(DateFormat.SHORT).apply { timeZone = TimeZone.getTimeZone("UTC") }
                             }
-                            ParkTool(
+                            ParkClearableTool(
                                 label = if (start != null && end != null) {
                                     "${formatter.format(Date(start!!))} – ${formatter.format(Date(end!!))}"
                                 } else {
                                     prefs.tr("日期范围")
                                 },
                                 icon = R.drawable.calendar_action,
+                                active = start != null,
+                                clearLabel = prefs.tr("清除日期"),
+                                onClear = { applyFilter { start = null; end = null } },
                             ) { dates = true }
-                            if (start != null) {
-                                IconButton(onClick = { applyFilter { start = null; end = null } }) {
-                                    Icon(painterResource(R.drawable.close_action), prefs.tr("清除日期"))
-                                }
-                            }
                             Box {
                                 fun count(n: Int) = prefs.tr("每行 {count} 个", mapOf("count" to n.toString()))
                                 ParkMenuChip(count(prefs.albumColumns), false, { columnsMenu = true })
-                                DropdownMenu(columnsMenu, { columnsMenu = false }) {
+                                ParkDropdownMenu(columnsMenu, { columnsMenu = false }) {
                                     for (n in 1..6) {
-                                        DropdownMenuItem(
-                                            text = { Text(count(n)) },
-                                            onClick = { columnsMenu = false; persist { prefs.changeAlbumColumns(n) } },
-                                        )
+                                        ParkChoiceMenuItem(
+                                            label = count(n),
+                                            selected = n == prefs.albumColumns,
+                                        ) { columnsMenu = false; persist { prefs.changeAlbumColumns(n) } }
                                     }
                                 }
                             }
@@ -313,7 +311,7 @@ internal fun MediaAlbum(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(prefs.tr("收起同一作品的媒体"), style = MaterialTheme.typography.bodyLarge)
+                                Text(prefs.tr("默认收起同一作品的图片和视频"), style = MaterialTheme.typography.bodyLarge)
                                 Text(
                                     prefs.tr("仅显示首个匹配媒体，叠层标记表示已收起"),
                                     style = MaterialTheme.typography.bodySmall,
@@ -463,7 +461,7 @@ internal fun MediaAlbum(
                                 }
                             }
                             busy -> if (!initialLoad && !pulling) CircularProgressIndicator()
-                            more -> OutlinedButton(onClick = {
+                            more -> ParkSecondaryButton(onClick = {
                                 busy = true
                                 autoPages = 0
                                 request++

@@ -20,13 +20,14 @@ import {
   createGuardedContext,
   // 记录执行器持有的页面及其关闭接口。
   type GuardedPageContext,
+  type GuardedContextOptions,
 } from './guarded-context.js';
-import { confirmPage, browserOperationError } from './confirmation.js';
+import { confirmPage, browserOperationError, matchesBirthSubmission } from './confirmation.js';
 import type { Response } from 'playwright';
 import { waitForChallenge, challengeFailure } from './challenge.js';
 
 type RequestHandlers = {
-  prepare: (request: import('@hentai-park/source-host').NetworkRequest) => Promise<Record<string, string>>;
+  prepare: NonNullable<GuardedContextOptions['prepareRequest']>;
   response: (request: { url: string; method?: string }, response: NetworkResponse) => Promise<void>;
 };
 
@@ -443,6 +444,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
     let succeeded = false;
     let reserved = false;
     let onResponse: ((response: Response) => void) | undefined;
+    let permittedForm: string | undefined;
 
     const cancel = () => {
       if (session) void this.retire(input.source, session).catch(() => {});
@@ -450,7 +452,13 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
     };
 
     try {
-      const prepareRequest = async (raw: import('@hentai-park/source-host').NetworkRequest) => {
+      const prepareRequest: RequestHandlers['prepare'] = async (raw, source) => {
+        if (confirmation?.auto?.birthDate && documentRequest && !['GET', 'HEAD'].includes(raw.method ?? 'GET')) {
+          if (!matchesBirthSubmission(source, permittedForm) || !this.options.adultConfirmed?.() || signal.aborted) {
+            throw failure('BLOCKED');
+          }
+          permittedForm = undefined;
+        }
         const active = (fetching || documentRequest) && raw.url === expected && (raw.method ?? 'GET') === expectedMethod;
         const headers = { ...raw.headers };
         if (active && !applied) {
@@ -518,12 +526,13 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
           domains: manifest.domains,
           navigationDomains: manifest.domains,
           frameDomains: [...(manifest.frameDomains ?? []), 'challenges.cloudflare.com'],
-          relaxStaticSubresources: true,
+          // Native confirmation forms do not need third-party analytics or media.
+          relaxStaticSubresources: !confirmation?.auto?.birthDate,
           cookies: input.cookies,
           executablePath: this.options.executablePath,
           lookup,
           browserNetwork: !this.options.transport,
-          prepareRequest: (raw) => handlers.prepare(raw),
+          prepareRequest: (raw, source) => handlers.prepare(raw, source),
           response: (raw, res) => handlers.response(raw, res),
           transport: this.options.transport,
         });
@@ -556,7 +565,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
         const active = await guarded.context.cookies([target.href]);
         confirmedSession = requiredCookies.every(name => active.some(cookie => cookie.name === name && cookie.value));
       }
-      const bootstrap = documentRequest && (!confirmation || verified || confirmedSession) ? target : origin;
+      const bootstrap = documentRequest && (!confirmation || verified || confirmedSession || confirmation.auto?.birthDate) ? target : origin;
       let documentContext = !reuseDocument && documentRequest && target.href === bootstrap.href;
       fetching = documentContext;
       const deadline = Date.now() + 30000;
@@ -570,22 +579,39 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
 
       let confirmedOrigin = false;
       let confirmationReady = false;
+      let submissions = 0;
+      let submittedDocument: number | undefined;
+      let receiptAction: string | undefined;
+      let returned = false;
       const confirmDocument = async () => {
         if (confirmation) {
           let observedUntil: number | undefined;
           let gateSeen = false;
-          let acted = false;
+          const maxSubmissions = confirmation.auto?.birthDate ? 1 : 4;
+          const budget = confirmation.auto?.questionnaire ? 24000 : 18000;
           let stable: { url: string; documentId: number; since: number } | undefined;
           const required = confirmation.requiredCookies ?? [];
           for (;;) {
             signal.throwIfAborted();
+            if (observedUntil && Date.now() >= Math.min(deadline, observedUntil)) throw failure('VERIFICATION_REQUIRED');
             await waitForChallenge(guarded!.page, () => documentResponse, signal, 'confirmation', deadline, request.challengeDeadlineAt, request.reportStage, confirmation?.readySelector);
-            const state = await confirmPage(guarded!.page, confirmation, origin.href,
-              !acted && (!confirmation.auto?.birthDate || this.options.adultConfirmed?.() === true),
-              Math.max(1, deadline - Date.now()));
+            const page = guarded!.page;
+            const canAct = !verified && documentRequest && documentResponse?.status() === 200 &&
+              this.options.adultConfirmed?.() === true && submissions < maxSubmissions;
+            const state = await confirmPage(page, confirmation, origin.href, canAct,
+              Math.max(1, Math.min(deadline, observedUntil ?? deadline) - Date.now()), submittedDocument,
+              action => { permittedForm = action; });
             if (!state.valid) throw failure('VERIFICATION_REQUIRED');
-            if (state.gate) observedUntil ??= Date.now() + 4000;
-            if (state.gate) request.reportStage?.('confirmation');
+            if (state.receipt) {
+              if (returned || !receiptAction || page.url() !== receiptAction || documentResponse?.status() !== 200 ||
+                  documentResponse.request().method() !== 'POST') throw failure('VERIFICATION_REQUIRED');
+              returned = true;
+              stable = undefined;
+              await page.goto(target.href, {waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now())});
+              continue;
+            }
+            if (state.gate) observedUntil ??= Date.now() + (canAct && confirmation.auto ? budget : 4000);
+            if (state.gate && !gateSeen) request.reportStage?.('confirmation');
             gateSeen = gateSeen || state.gate;
             // 与挑战页相同，仅在确实能看到确认层时提前回传给业务调用。
             if (state.gate && request.challengeDeadlineAt && Date.now() >= request.challengeDeadlineAt - 1000) {
@@ -593,14 +619,18 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
             }
             // 页面与 Cookie 可能先后就绪。同址刷新也要重新计时，不重复执行确认操作。
             if (state.gate || !state.ready) stable = undefined;
-            if (state.acted) acted = state.navigated ? false : true;
+            if (state.acted) {
+              submissions++;
+              submittedDocument = state.documentId;
+              receiptAction = state.formAction;
+            }
             if (!state.gate && state.ready && (gateSeen || required.length)) {
               const url = guarded!.page.url();
-              const cookies = await guarded!.context.cookies([url]);
+              const cookies = await guarded!.context.cookies([target.href]);
               const now = Date.now();
               signal.throwIfAborted();
               if (now >= Math.min(deadline, request.challengeDeadlineAt ?? deadline)) throw failure('VERIFICATION_REQUIRED');
-              if (url !== guarded!.page.url() ||
+              if (url !== guarded!.page.url() || documentResponse?.status() !== 200 ||
                   required.some((name) => !cookies.some((cookie) => cookie.name === name && cookie.value))) {
                 stable = undefined;
               } else if (stable?.url !== url || stable.documentId !== state.documentId) {
@@ -611,18 +641,29 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
                 continue;
               }
             }
-            if (!state.gate) {
-              if (gateSeen && state.ready) request.reportStage?.('resuming');
+            if (!state.gate && !state.loading) {
               if (documentContext) {
+                // A 200 POST or an in-place update cannot stand in for the original GET.
+                const needsRead = receiptAction && !permittedForm && !returned &&
+                  (state.documentId === submittedDocument || documentResponse?.request().method() === 'POST');
+                if (state.ready && gateSeen && submissions > 0 && (needsRead || page.url() !== target.href)) {
+                  if (returned) throw failure('VERIFICATION_REQUIRED');
+                  returned = true;
+                  stable = undefined;
+                  await page.goto(target.href, {waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now())});
+                  continue;
+                }
                 const html = await guarded!.page.evaluate(() => document.contentType === 'text/html');
-                if (state.ready || confirmedOrigin || !html || (documentResponse?.status() ?? 200) >= 400) {
+                if (state.ready || (!gateSeen && (confirmedOrigin || !html || (documentResponse?.status() ?? 200) >= 400))) {
+                  if (gateSeen && state.ready) request.reportStage?.('resuming');
                   confirmationReady = state.ready && html && required.length > 0;
                   break;
                 }
               } else if (state.ready || !gateSeen) {
+                if (gateSeen && state.ready) request.reportStage?.('resuming');
                 if (!documentRequest) break;
                 if (state.ready) {
-                  const cookies = await guarded!.context.cookies([guarded!.page.url()]);
+                  const cookies = await guarded!.context.cookies([target.href]);
                   confirmedOrigin = (confirmation.requiredCookies ?? []).every((name) =>
                     cookies.some((cookie) => cookie.name === name && cookie.value),
                   );
@@ -631,7 +672,6 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
                 fetching = true;
                 observedUntil = undefined;
                 gateSeen = false;
-                acted = false;
                 if (guarded!.page.url() !== target.href) {
                   await guarded!.page.goto(target.href, {
                     waitUntil: 'domcontentloaded',
@@ -646,7 +686,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
           if (documentContext || gateSeen) {
-            const cookies = await guarded!.context.cookies([guarded!.page.url()]);
+            const cookies = await guarded!.context.cookies([target.href]);
             if ((confirmation.requiredCookies ?? []).some((name) => !cookies.some((cookie) => cookie.name === name && cookie.value))) {
               throw failure('VERIFICATION_REQUIRED');
             }
@@ -666,6 +706,7 @@ export class BrowserNetworkExecutor implements SourceBrowserExecutor {
         await waitForChallenge(guarded.page, () => documentResponse, signal, 'target-document', deadline, request.challengeDeadlineAt, request.reportStage);
       }
       await confirmDocument();
+      permittedForm = undefined;
 
       const readDocument = async (): Promise<NetworkResponse & { embedded?: boolean }> => {
         if (!documentResponse) throw guarded!.lastError ?? failure('NETWORK');

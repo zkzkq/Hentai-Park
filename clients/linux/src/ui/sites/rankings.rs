@@ -187,19 +187,36 @@ fn search_sites_for(all_sites: &[Value], category: &str) -> Vec<Value> {
         .collect()
 }
 
+pub(super) fn open_from_sidebar(shell: Rc<Shell>) {
+    open_inner(shell, None, true);
+}
+
 pub(super) fn open(shell: Rc<Shell>, all_sites: &[Value]) {
-    let page = shell.page(&shell.tr("排行榜"), false);
+    open_inner(shell, Some(all_sites.to_vec()), false);
+}
+
+fn open_inner(shell: Rc<Shell>, initial_sites: Option<Vec<Value>>, root: bool) {
+    let page = shell.page(&shell.tr("排行榜"), root);
     loading(&page.body, &shell.app);
-    let catalog: Vec<Value> = all_sites.to_vec();
-    let ranking_keys: Vec<String> = catalog
-        .iter()
-        .filter(|site| site["enabled"] != false && site["rankings"] == true)
-        .map(|site| string(site, "key"))
-        .collect();
     let service = shell.app.service.clone();
     let locale = shell.app.locale();
+    let fallback_sites = initial_sites.clone();
+    let hidden = shell.app.hidden_domains();
     page.scope.clone().run(
         move |request| {
+            let mut catalog = match initial_sites {
+                Some(sites) => sites,
+                None => parse(&service.discovery_sources(request.clone()).map_err(source_error)?)?
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            catalog.retain(|site| !hidden.contains(site["category"].as_str().unwrap_or("other")));
+            let ranking_keys: Vec<String> = catalog
+                .iter()
+                .filter(|site| site["enabled"] != false && site["rankings"] == true)
+                .map(|site| string(site, "key"))
+                .collect();
             let mut commercial = Vec::new();
             let mut community = Vec::new();
             for key in ranking_keys {
@@ -274,16 +291,17 @@ pub(super) fn open(shell: Rc<Shell>, all_sites: &[Value]) {
                 }
             }
             commercial.extend(community);
-            Ok(commercial)
+            commercial.retain(|board| !hidden.contains(&board.category));
+            Ok((catalog, commercial))
         },
         move |res| {
             clear(&page.body);
-            let boards = match res {
+            let (catalog, boards) = match res {
                 Ok(v) => v,
                 Err(e) => {
-                    let (s, sites) = (shell.clone(), catalog.clone());
+                    let (s, sites) = (shell.clone(), fallback_sites.clone());
                     failure(&page.body, &shell.app, e, move || {
-                        open(s.clone(), &sites);
+                        open_inner(s.clone(), sites.clone(), root);
                     });
                     return;
                 }
@@ -299,7 +317,7 @@ pub(super) fn open(shell: Rc<Shell>, all_sites: &[Value]) {
                 sub.set_halign(gtk::Align::Center);
                 empty.append(&sub);
                 let s = shell.clone();
-                let manage = pill_button(&shell.tr("查看全部"), move || sites::manage(s.clone()));
+                let manage = pill_button(&shell.tr("查看全部"), move || s.switch_tab(Tab::Sites));
                 manage.set_halign(gtk::Align::Center);
                 empty.append(&manage);
                 page.body.append(&empty);
@@ -331,7 +349,7 @@ pub(super) fn open(shell: Rc<Shell>, all_sites: &[Value]) {
                 catalog,
                 active: RefCell::new(initial),
                 options: RefCell::new(json!({})),
-                option_defs: RefCell::new(Vec::new()),
+                options_ready: Cell::new(false),
                 items: RefCell::new(Vec::new()),
                 seen: RefCell::new(HashSet::new()),
                 cursors: RefCell::new(HashSet::new()),
@@ -341,13 +359,14 @@ pub(super) fn open(shell: Rc<Shell>, all_sites: &[Value]) {
                 has_next: Cell::new(true),
                 show_blocked: Cell::new(false),
                 generation: Cell::new(0),
-                selector_box: column(8),
+                selector_box: row(10),
+                inline_opt_box: row(8),
                 option_box: column(8),
                 metric_label: dim_label(""),
                 hidden_label: dim_label(""),
                 list_box: column(0),
                 footer_box: column(8),
-                blocked_btn: gtk::Button::from_icon_name("view-conceal-symbolic"),
+                blocked_btn: gtk::Button::new(),
             });
             state.mount();
         },
@@ -362,7 +381,7 @@ struct RankingsState {
     catalog: Vec<Value>,
     active: RefCell<BoardEntry>,
     options: RefCell<Value>,
-    option_defs: RefCell<Vec<Value>>,
+    options_ready: Cell<bool>,
     items: RefCell<Vec<Value>>,
     seen: RefCell<HashSet<String>>,
     cursors: RefCell<HashSet<String>>,
@@ -373,6 +392,7 @@ struct RankingsState {
     show_blocked: Cell<bool>,
     generation: Cell<u64>,
     selector_box: gtk::Box,
+    inline_opt_box: gtk::Box,
     option_box: gtk::Box,
     metric_label: gtk::Label,
     hidden_label: gtk::Label,
@@ -381,41 +401,70 @@ struct RankingsState {
     blocked_btn: gtk::Button,
 }
 
+fn icon_text_content(icon: &str, text: &str) -> gtk::Box {
+    let inner = row(6);
+    inner.append(&gtk::Image::from_icon_name(icon));
+    let caption = gtk::Label::new(Some(text));
+    caption.set_wrap(true);
+    caption.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    inner.append(&caption);
+    inner
+}
+
 impl RankingsState {
     fn mount(self: &Rc<Self>) {
-        let top = row(8);
+        let top = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .row_spacing(8)
+            .column_spacing(8)
+            .build();
         let heading = section_heading(&self.shell.tr("排行榜"));
         heading.set_hexpand(true);
-        top.append(&heading);
+        append_chip(&top, &heading);
 
+        let blocked_label = self.shell.tr("显示已屏蔽内容");
         self.blocked_btn
-            .set_tooltip_text(Some(&self.shell.tr("显示已屏蔽内容")));
+            .set_child(Some(&icon_text_content("view-conceal-symbolic", &blocked_label)));
+        self.blocked_btn.set_tooltip_text(Some(&blocked_label));
         self.blocked_btn.add_css_class("flat");
         let st = self.clone();
         self.blocked_btn.connect_clicked(move |_| st.toggle_blocked());
-        top.append(&self.blocked_btn);
+        append_chip(&top, &self.blocked_btn);
 
-        let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
-        refresh_btn.set_tooltip_text(Some(&self.shell.tr("刷新")));
+        let refresh_label = self.shell.tr("刷新");
+        let refresh_btn = gtk::Button::new();
+        refresh_btn.set_child(Some(&icon_text_content("view-refresh-symbolic", &refresh_label)));
+        refresh_btn.set_tooltip_text(Some(&refresh_label));
         refresh_btn.add_css_class("flat");
         let st = self.clone();
         refresh_btn.connect_clicked(move |_| st.load_page(true));
-        top.append(&refresh_btn);
+        append_chip(&top, &refresh_btn);
 
-        let cfg_btn = gtk::Button::from_icon_name("preferences-system-symbolic");
-        cfg_btn.set_tooltip_text(Some(&self.shell.tr("排行榜配置")));
+        let cfg_label = self.shell.tr("排行榜配置");
+        let cfg_btn = gtk::Button::new();
+        cfg_btn.set_child(Some(&icon_text_content("preferences-system-symbolic", &cfg_label)));
+        cfg_btn.set_tooltip_text(Some(&cfg_label));
         cfg_btn.add_css_class("flat");
         let st = self.clone();
         cfg_btn.connect_clicked(move |_| st.open_configuration());
-        top.append(&cfg_btn);
+        append_chip(&top, &cfg_btn);
 
         self.page.body.append(&top);
 
-        let panel = column(10);
+        let panel = column(0);
         panel.add_css_class("park-section");
-        panel.append(&self.selector_box);
+        let primary = column(8);
+        self.selector_box.set_margin_bottom(2);
+        primary.append(&self.selector_box);
+        self.metric_label.set_visible(false);
+        primary.append(&self.metric_label);
+        panel.append(&primary);
+        self.option_box.add_css_class("park-filter-band");
+        self.option_box.set_margin_top(10);
+        self.option_box.set_visible(false);
         panel.append(&self.option_box);
-        panel.append(&self.metric_label);
         self.page.body.append(&panel);
 
         self.hidden_label.set_halign(gtk::Align::Center);
@@ -434,16 +483,20 @@ impl RankingsState {
     fn toggle_blocked(self: &Rc<Self>) {
         let next = !self.show_blocked.get();
         self.show_blocked.set(next);
-        self.blocked_btn.set_icon_name(if next {
-            "view-reveal-symbolic"
-        } else {
-            "view-conceal-symbolic"
-        });
-        self.blocked_btn.set_tooltip_text(Some(&self.shell.tr(if next {
+        let text = self.shell.tr(if next {
             "隐藏已屏蔽内容"
         } else {
             "显示已屏蔽内容"
-        })));
+        });
+        self.blocked_btn.set_child(Some(&icon_text_content(
+            if next {
+                "view-reveal-symbolic"
+            } else {
+                "view-conceal-symbolic"
+            },
+            &text,
+        )));
+        self.blocked_btn.set_tooltip_text(Some(&text));
         if next {
             self.blocked_btn.add_css_class("park-tab-active");
         } else {
@@ -471,12 +524,131 @@ impl RankingsState {
     }
 
     fn rebuild_selectors(self: &Rc<Self>) {
+        if let Some(child) = self.inline_opt_box.parent().and_downcast::<gtk::FlowBoxChild>() {
+            child.set_child(gtk::Widget::NONE);
+        } else if self.inline_opt_box.parent().is_some() {
+            self.inline_opt_box.unparent();
+        }
         clear(&self.selector_box);
+        clear(&self.inline_opt_box);
+        self.inline_opt_box.set_visible(false);
         let board = self.active.borrow().clone();
-        let grid_row1 = row(10);
-        grid_row1.set_homogeneous(true);
-        let grid_row2 = row(10);
-        grid_row2.set_homogeneous(true);
+
+        let flow = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .row_spacing(8)
+            .column_spacing(12)
+            .min_children_per_line(1)
+            .max_children_per_line(6)
+            .hexpand(true)
+            .build();
+
+        let in_cat: Vec<BoardEntry> = self
+            .boards
+            .iter()
+            .filter(|b| b.category == board.category)
+            .cloned()
+            .collect();
+        let sections: Vec<&str> = SECTION_ORDER
+            .into_iter()
+            .filter(|s| in_cat.iter().any(|b| b.section == *s))
+            .collect();
+        if sections.len() > 1 {
+            let group = row(0);
+            group.add_css_class("linked");
+            let mut first: Option<gtk::ToggleButton> = None;
+            for sec in &sections {
+                let btn = gtk::ToggleButton::with_label(&section_label(&self.shell, sec));
+                if let Some(leader) = &first {
+                    btn.set_group(Some(leader));
+                } else {
+                    first = Some(btn.clone());
+                }
+                let active = *sec == board.section;
+                btn.set_active(active);
+                if active {
+                    btn.add_css_class("park-tab-active");
+                }
+                let st = self.clone();
+                let sec_id = (*sec).to_owned();
+                btn.connect_toggled(move |b| {
+                    if !b.is_active() {
+                        b.remove_css_class("park-tab-active");
+                        return;
+                    }
+                    b.add_css_class("park-tab-active");
+                    let current_cat = st.active.borrow().category.clone();
+                    if sec_id != st.active.borrow().section {
+                        let saved = ranking_selection(&st.shell.app);
+                        if let Some(next) =
+                            choose_board(&st.boards, &saved, &current_cat, Some(&sec_id), None)
+                        {
+                            st.select_board(next);
+                        }
+                    }
+                });
+                group.append(&btn);
+            }
+            let wrap = row(6);
+            wrap.set_valign(gtk::Align::Center);
+            wrap.append(&dim_label(&self.shell.tr("来源")));
+            wrap.append(&group);
+            append_chip(&flow, &wrap);
+        }
+
+        let in_sec: Vec<BoardEntry> = in_cat
+            .into_iter()
+            .filter(|b| b.section == board.section)
+            .collect();
+        let kinds: Vec<&str> = KIND_ORDER
+            .into_iter()
+            .filter(|k| in_sec.iter().any(|b| b.kind == *k))
+            .collect();
+        if kinds.len() > 1 {
+            let group = row(0);
+            group.add_css_class("linked");
+            let mut first: Option<gtk::ToggleButton> = None;
+            for kind in &kinds {
+                let btn = gtk::ToggleButton::with_label(&kind_label(&self.shell, kind));
+                if let Some(leader) = &first {
+                    btn.set_group(Some(leader));
+                } else {
+                    first = Some(btn.clone());
+                }
+                let active = *kind == board.kind;
+                btn.set_active(active);
+                if active {
+                    btn.add_css_class("park-tab-active");
+                }
+                let st = self.clone();
+                let kind_id = (*kind).to_owned();
+                btn.connect_toggled(move |b| {
+                    if !b.is_active() {
+                        b.remove_css_class("park-tab-active");
+                        return;
+                    }
+                    b.add_css_class("park-tab-active");
+                    let (cat, sec) = {
+                        let cur = st.active.borrow();
+                        (cur.category.clone(), cur.section.clone())
+                    };
+                    if kind_id != st.active.borrow().kind {
+                        let saved = ranking_selection(&st.shell.app);
+                        if let Some(next) =
+                            choose_board(&st.boards, &saved, &cat, Some(&sec), Some(&kind_id))
+                        {
+                            st.select_board(next);
+                        }
+                    }
+                });
+                group.append(&btn);
+            }
+            let wrap = row(6);
+            wrap.set_valign(gtk::Align::Center);
+            wrap.append(&dim_label(&self.shell.tr("类型")));
+            wrap.append(&group);
+            append_chip(&flow, &wrap);
+        }
 
         let cat_labels: Vec<String> = self
             .categories
@@ -503,80 +675,7 @@ impl RankingsState {
                 }
             }
         });
-        grid_row1.append(&labeled_field(&self.shell.tr("分类"), &cat_dd));
-
-        let in_cat: Vec<BoardEntry> = self
-            .boards
-            .iter()
-            .filter(|b| b.category == board.category)
-            .cloned()
-            .collect();
-        let sections: Vec<&str> = SECTION_ORDER
-            .into_iter()
-            .filter(|s| in_cat.iter().any(|b| b.section == *s))
-            .collect();
-        let sec_labels: Vec<String> = sections
-            .iter()
-            .map(|s| section_label(&self.shell, s))
-            .collect();
-        let sec_refs: Vec<&str> = sec_labels.iter().map(String::as_str).collect();
-        let sec_dd = gtk::DropDown::from_strings(&sec_refs);
-        let sec_idx = sections
-            .iter()
-            .position(|s| *s == board.section)
-            .unwrap_or(0);
-        sec_dd.set_selected(sec_idx as u32);
-        let st = self.clone();
-        let sections_owned: Vec<String> = sections.iter().map(|s| (*s).to_owned()).collect();
-        sec_dd.connect_selected_notify(move |dd| {
-            let idx = dd.selected() as usize;
-            if let Some(sec) = sections_owned.get(idx) {
-                let current_cat = st.active.borrow().category.clone();
-                if sec != &st.active.borrow().section {
-                    let saved = ranking_selection(&st.shell.app);
-                    if let Some(next) =
-                        choose_board(&st.boards, &saved, &current_cat, Some(sec), None)
-                    {
-                        st.select_board(next);
-                    }
-                }
-            }
-        });
-        grid_row1.append(&labeled_field(&self.shell.tr("来源"), &sec_dd));
-
-        let in_sec: Vec<BoardEntry> = in_cat
-            .into_iter()
-            .filter(|b| b.section == board.section)
-            .collect();
-        let kinds: Vec<&str> = KIND_ORDER
-            .into_iter()
-            .filter(|k| in_sec.iter().any(|b| b.kind == *k))
-            .collect();
-        let kind_labels: Vec<String> = kinds.iter().map(|k| kind_label(&self.shell, k)).collect();
-        let kind_refs: Vec<&str> = kind_labels.iter().map(String::as_str).collect();
-        let kind_dd = gtk::DropDown::from_strings(&kind_refs);
-        let kind_idx = kinds.iter().position(|k| *k == board.kind).unwrap_or(0);
-        kind_dd.set_selected(kind_idx as u32);
-        let st = self.clone();
-        let kinds_owned: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
-        kind_dd.connect_selected_notify(move |dd| {
-            let idx = dd.selected() as usize;
-            if let Some(kind) = kinds_owned.get(idx) {
-                let (cat, sec) = {
-                    let b = st.active.borrow();
-                    (b.category.clone(), b.section.clone())
-                };
-                if kind != &st.active.borrow().kind {
-                    let saved = ranking_selection(&st.shell.app);
-                    if let Some(next) =
-                        choose_board(&st.boards, &saved, &cat, Some(&sec), Some(kind))
-                    {
-                        st.select_board(next);
-                    }
-                }
-            }
-        });
-        grid_row2.append(&labeled_field(&self.shell.tr("类型"), &kind_dd));
+        append_chip(&flow, &inline_field(&self.shell.tr("分类"), &cat_dd));
 
         let matching: Vec<BoardEntry> = in_sec
             .into_iter()
@@ -599,11 +698,13 @@ impl RankingsState {
                 }
             }
         });
-        grid_row2.append(&labeled_field(&self.shell.tr("榜单"), &board_dd));
+        append_chip(&flow, &inline_field(&self.shell.tr("榜单"), &board_dd));
+        append_chip(&flow, &self.inline_opt_box);
+        if let Some(wrapper) = self.inline_opt_box.parent() {
+            wrapper.set_visible(false);
+        }
 
-        self.selector_box.append(&grid_row1);
-        self.selector_box.append(&grid_row2);
-
+        self.selector_box.append(&flow);
         self.metric_label.set_text(&board.metric);
         self.metric_label.set_visible(!board.metric.is_empty());
     }
@@ -612,6 +713,9 @@ impl RankingsState {
         self.page.scope.cancel();
         let gen = self.generation.get() + 1;
         self.generation.set(gen);
+        self.options_ready.set(false);
+        self.items.borrow_mut().clear();
+        self.option_box.set_visible(false);
         clear(&self.option_box);
         clear(&self.list_box);
         self.hidden_label.set_visible(false);
@@ -670,12 +774,24 @@ impl RankingsState {
     }
 
     fn render_options(self: &Rc<Self>, defs: Vec<Value>, dictionary: Option<Arc<park_ffi::SearchDictionary>>) {
+        clear(&self.inline_opt_box);
+        self.inline_opt_box.set_visible(false);
         clear(&self.option_box);
-        *self.option_defs.borrow_mut() = defs.clone();
+        self.option_box.set_visible(false);
+        if let Some(wrapper) = self.inline_opt_box.parent() {
+            wrapper.set_visible(false);
+        }
         let board = self.active.borrow().clone();
         let saved = ranking_selection(&self.shell.app);
         let saved_opts = &saved["options"][&board.id];
         let mut initial = json!({});
+
+        let usable_defs: Vec<&Value> = defs
+            .iter()
+            .filter(|opt| !rows(&opt["values"]).is_empty())
+            .collect();
+        let single_simple = usable_defs.len() == 1 && usable_defs[0]["type"] != "multi";
+
         let row_wrap = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .row_spacing(8)
@@ -684,12 +800,10 @@ impl RankingsState {
             .max_children_per_line(4)
             .build();
         let mut has_select = false;
+        let mut has_multi = false;
 
-        for opt in &defs {
+        for opt in &usable_defs {
             let values = rows(&opt["values"]).to_vec();
-            if values.is_empty() {
-                continue;
-            }
             let key = string(opt, "key");
             let opt_label = board.copy.text(
                 opt["label"].as_str().unwrap_or(&key).to_owned(),
@@ -706,7 +820,7 @@ impl RankingsState {
             };
             if opt["type"] == "multi" {
                 let prior = rows(&saved_opts[&key]);
-                let defaults: Vec<Value> = if !prior.is_empty()
+                let defaults: Vec<Value> = if saved_opts[&key].is_array()
                     && prior
                         .iter()
                         .all(|p| values.iter().any(|v| &v["value"] == p))
@@ -717,10 +831,9 @@ impl RankingsState {
                 };
                 initial[&key] = Value::Array(defaults.clone());
                 let box_wrap = column(4);
-                if defs.len() > 1 {
-                    box_wrap.append(&dim_label(&opt_label));
-                }
+                box_wrap.append(&dim_label(&opt_label));
                 let pills = gtk::FlowBox::builder()
+                    .min_children_per_line(1)
                     .selection_mode(gtk::SelectionMode::None)
                     .row_spacing(6)
                     .column_spacing(6)
@@ -728,8 +841,7 @@ impl RankingsState {
                 pills.add_css_class("park-tags");
                 for choice in &values {
                     let lbl = choice_label(choice);
-                    let btn = gtk::ToggleButton::with_label(&lbl);
-                    btn.add_css_class("park-action-tag");
+                    let btn = choice_button(&lbl);
                     let value = choice["value"].clone();
                     btn.set_active(defaults.contains(&value));
                     let (st, key) = (self.clone(), key.clone());
@@ -743,10 +855,11 @@ impl RankingsState {
                         st.persist_options();
                         st.load_page(true);
                     });
-                    pills.insert(&btn, -1);
+                    append_chip(&pills, &btn);
                 }
                 box_wrap.append(&pills);
                 self.option_box.append(&box_wrap);
+                has_multi = true;
                 continue;
             }
             let prior = &saved_opts[&key];
@@ -771,14 +884,31 @@ impl RankingsState {
                     st.load_page(true);
                 }
             });
-            row_wrap.insert(&labeled_field(&opt_label, &dd), -1);
-            has_select = true;
+            if single_simple {
+                self.inline_opt_box
+                    .append(&gtk::Separator::new(gtk::Orientation::Vertical));
+                self.inline_opt_box
+                    .append(&inline_field(&opt_label, &dd));
+                self.inline_opt_box.set_visible(true);
+                if let Some(wrapper) = self.inline_opt_box.parent() {
+                    wrapper.set_visible(true);
+                }
+            } else {
+                append_chip(&row_wrap, &labeled_field(&opt_label, &dd));
+                has_select = true;
+            }
         }
-        if has_select {
-            self.option_box.prepend(&row_wrap);
+        if has_select || has_multi {
+            let band_title = dim_label(&self.shell.tr("筛选"));
+            band_title.add_css_class("caption");
+            if has_select {
+                self.option_box.prepend(&row_wrap);
+            }
+            self.option_box.prepend(&band_title);
+            self.option_box.set_visible(true);
         }
-        self.option_box.set_visible(self.option_box.first_child().is_some());
         *self.options.borrow_mut() = initial;
+        self.options_ready.set(true);
         self.persist_options();
         self.load_page(true);
     }
@@ -793,6 +923,11 @@ impl RankingsState {
     }
 
     fn load_page(self: &Rc<Self>, reset: bool) {
+        // Refresh during a board change must not send the previous board's filters.
+        if !self.options_ready.get() {
+            self.load_board_options();
+            return;
+        }
         if reset {
             self.page.scope.cancel();
             let gen = self.generation.get() + 1;
@@ -1081,10 +1216,12 @@ impl RankingsState {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            let ext_btn = gtk::Button::from_icon_name("go-jump-symbolic");
+            let ext_label = self.shell.tr("打开原站");
+            let ext_btn = gtk::Button::new();
+            ext_btn.set_child(Some(&icon_text_content("go-jump-symbolic", &ext_label)));
             ext_btn.add_css_class("flat");
             ext_btn.set_valign(gtk::Align::Start);
-            ext_btn.set_tooltip_text(Some(&self.shell.tr("打开原站")));
+            ext_btn.set_tooltip_text(Some(&ext_label));
             let in_domains = url::Url::parse(url)
                 .is_ok_and(|address| park_net::authorize(&address, &domains).is_ok());
             if !in_domains {
@@ -1164,9 +1301,11 @@ impl RankingsState {
         }
 
         line.append(&info);
+        if self.list_box.first_child().is_some() {
+            self.list_box
+                .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
         self.list_box.append(&line);
-        self.list_box
-            .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     }
 
     fn open_search(&self, board: &BoardEntry, item: &Value) {
@@ -1226,7 +1365,17 @@ impl RankingsState {
                 }
             }
             work["board"] = board.board["key"].clone();
-            browse::detail(self.shell.clone(), Rc::new((*board.manifest).clone()), work);
+            let site = Rc::new((*board.manifest).clone());
+            if board.opens_work && matches!(board.category.as_str(), "shortvideo" | "aiDrama") {
+                let items = self.items.borrow().iter().filter(|v| !browse::blocked(&self.shell, &board.source, v))
+                    .cloned().map(|mut v| {
+                        if v["workId"].as_str().is_some_and(|s| !s.is_empty()) { v["id"] = v["workId"].clone(); }
+                        v
+                    }).collect();
+                browse::open_from_list(self.shell.clone(), site, work, Rc::new(RefCell::new((items, None))));
+            } else {
+                browse::detail(self.shell.clone(), site, work);
+            }
             return;
         }
         open_detail_resolver(
@@ -1316,6 +1465,14 @@ impl RankingsState {
             page.body.append(&card);
         }
     }
+}
+
+fn inline_field(title: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let line = row(6);
+    line.set_valign(gtk::Align::Center);
+    line.append(&dim_label(title));
+    line.append(widget);
+    line
 }
 
 fn labeled_field(title: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
@@ -1576,11 +1733,12 @@ pub(super) fn resources(shell: Rc<Shell>, word: String, category: String) {
                 Ok(v) => v,
                 Err(e) => return page.body.append(&label(&shell.tr(e))),
             };
+            let hidden = shell.app.hidden_domains();
             let excluded = shell.app.exclusions.borrow();
             let selected = rows(&sites)
                 .iter()
                 .filter(|site| {
-                    collections::searchable(site)
+                    collections::visible_search_site(site, &hidden)
                         && !excluded.contains(&site["key"])
                         && (category.is_empty() || site["category"] == category)
                 })

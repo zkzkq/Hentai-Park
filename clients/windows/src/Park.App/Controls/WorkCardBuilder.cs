@@ -31,20 +31,48 @@ public static class WorkCardBuilder
     private static readonly SolidColorBrush ScrimPillBrush = new(Windows.UI.Color.FromArgb(195, 17, 16, 15));
     private static readonly SolidColorBrush PillTextBrush = new(Windows.UI.Color.FromArgb(255, 245, 243, 239));
     private static readonly SolidColorBrush ProgressTrackBrush = new(Windows.UI.Color.FromArgb(150, 0, 0, 0));
+    internal static readonly SolidColorBrush HoverScrimBrush = new(Windows.UI.Color.FromArgb(14, 255, 255, 255));
+    internal static readonly SolidColorBrush BookInkBrush = new(Windows.UI.Color.FromArgb(255, 38, 37, 40));
+    private static readonly BitmapImage?[] BookPapers = new BitmapImage?[6];
 
-    private static string SourceLabel(string key, SourceManifest? manifest) => key switch
+    internal static string SourceLabel(string key, SourceManifest? manifest) => key switch
     {
         "local" => L.Tr("本地导入"),
         "tavern-session" => L.Tr("酒馆") + " · " + L.Tr("会话"),
         _ => manifest?.Name ?? key,
     };
     // UTF-8 FNV-1a keeps the same artwork across devices and translated titles.
-    private static BitmapImage BookPaper(WorkItem item)
+    internal static BitmapImage BookPaper(WorkItem item)
     {
         uint hash = 2166136261;
         foreach (var b in System.Text.Encoding.UTF8.GetBytes($"{item.Source}/{item.Id}"))
             hash = unchecked((hash ^ b) * 16777619);
-        return new BitmapImage(new Uri($"ms-appx:///BookArt/park_book_{hash % 6}.png"));
+        var idx = (int)(hash % 6);
+        return BookPapers[idx] ??= new BitmapImage(new Uri($"ms-appx:///BookArt/park_book_{idx}.png"));
+    }
+
+    internal static Grid BadgeRow(Border badge, Border star, bool reserveSelection = false)
+    {
+        var row = new Grid { Margin = new Thickness(7), ColumnSpacing = 6, VerticalAlignment = VerticalAlignment.Top };
+        row.ColumnDefinitions.Add(new());
+        row.ColumnDefinitions.Add(new() { Width = reserveSelection ? new GridLength(32) : GridLength.Auto });
+        Grid.SetColumn(star, 1);
+        row.Children.Add(badge);
+        row.Children.Add(star);
+        return row;
+    }
+
+    internal static void FitBadge(Grid row, Border badge, TextBlock meta, string? value, string? details)
+    {
+        var visible = !string.IsNullOrWhiteSpace(value);
+        var trailing = row.ColumnDefinitions[1].Width;
+        var star = row.Children[1];
+        if (trailing.IsAuto && visible) star.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+        var reserved = trailing.IsAuto ? star.DesiredSize.Width : trailing.Value;
+        var narrow = visible && row.ActualWidth > 0 && row.ActualWidth - reserved - row.ColumnSpacing < 36;
+        badge.Visibility = visible && !narrow ? Visibility.Visible : Visibility.Collapsed;
+        meta.Text = narrow ? (string.IsNullOrWhiteSpace(details) ? value : $"{value} · {details}") : details;
+        meta.Visibility = narrow || details != null ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public static Button CreateCard(
@@ -58,7 +86,9 @@ public static class WorkCardBuilder
         double? progressRatio = null,
         bool isFavorite = false,
         string? rankLabel = null,
-        bool horizontalShelf = false)
+        bool horizontalShelf = false,
+        Action<MenuFlyout>? customizeMenu = null,
+        bool reserveSelection = false)
     {
         var c = ParkTheme.Current;
         var srcManifest = AppHost.Instance.Sources.GetSource(item.Source)?.Manifest;
@@ -71,28 +101,29 @@ public static class WorkCardBuilder
         var extended = item.MediaKind is "novel" or "game" or "voice";
         var hasFixedWidth = !double.IsNaN(width) && width > 20;
         var innerInitialWidth = hasFixedWidth ? Math.Max(64, width - 12) : 174;
-        var initialCoverHeight = Math.Round(innerInitialWidth / aspect);
 
         var coverHost = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Width = compact ? 48 : double.NaN,
-            Height = compact ? 48 : book ? double.NaN : initialCoverHeight,
-            MinHeight = book ? initialCoverHeight : 0,
-            VerticalAlignment = compact ? VerticalAlignment.Center : VerticalAlignment.Top,
+            Height = compact ? 48 : double.NaN,
+            VerticalAlignment = compact ? VerticalAlignment.Center : VerticalAlignment.Stretch,
             Background = c.ContainerHigh,
             CornerRadius = new CornerRadius(10),
             BorderBrush = c.SubtleBorder,
             BorderThickness = new Thickness(0.8),
         };
-        coverHost.SizeChanged += (_, args) =>
-        {
-            if (compact || args.NewSize.Width <= 20) return;
-            var targetH = Math.Round(args.NewSize.Width / aspect);
-            if (book) coverHost.MinHeight = targetH;
-            else if (targetH > 0 && Math.Abs(coverHost.Height - targetH) > 0.5)
-                coverHost.Height = targetH;
-        };
+
+        UIElement coverContainer = compact
+            ? coverHost
+            : new AspectBox
+            {
+                Aspect = aspect,
+                FallbackWidth = innerInitialWidth,
+                MinHeightOnly = book,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Children = { coverHost },
+            };
 
         // Semantic icon placeholder per DESIGN.md (never broken-image icon)
         var placeholderIcon = new FontIcon
@@ -124,68 +155,31 @@ public static class WorkCardBuilder
             BindCover(srcManifest, item.Cover, img, placeholderIcon, item.CoverBlurred, decodeWidth);
         }
 
-        // Top-left badge: rank pill OR language/badge pill (omitted on live cards per DESIGN.md)
-        if (!string.IsNullOrEmpty(rankLabel))
+        bool ranked = !string.IsNullOrEmpty(rankLabel);
+        var status = ranked ? rankLabel : isLive || book || compact ? null :
+            !string.IsNullOrEmpty(item.Language) ? item.Language.ToUpperInvariant() : item.Badge;
+        var badge = new Border
         {
-            coverHost.Children.Add(new Border
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Padding = new Thickness(6, 2, 6, 2), CornerRadius = new CornerRadius(6),
+            Background = ranked ? c.Primary : ScrimPillBrush,
+            Child = new TextBlock
             {
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(7),
-                Padding = new Thickness(7, 2, 7, 2),
-                CornerRadius = new CornerRadius(6),
-                Background = c.Primary,
-                Child = new TextBlock
-                {
-                    Text = rankLabel,
-                    FontFamily = ParkTheme.MonoFont,
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = c.OnPrimary,
-                },
-            });
-        }
-        else if (!isLive && !book && !compact && (!string.IsNullOrEmpty(item.Language) || !string.IsNullOrEmpty(item.Badge)))
+                Text = status ?? "", FontFamily = ranked ? ParkTheme.MonoFont : ParkTheme.SansFont,
+                FontSize = 11, FontWeight = FontWeights.SemiBold, MaxLines = 1,
+                TextTrimming = TextTrimming.CharacterEllipsis, Foreground = ranked ? c.OnPrimary : PillTextBrush,
+            },
+        };
+        var star = new Border
         {
-            var badgeText = !string.IsNullOrEmpty(item.Language) ? item.Language.ToUpperInvariant() : item.Badge;
-            coverHost.Children.Add(new Border
-            {
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(7),
-                Padding = new Thickness(6, 2, 6, 2),
-                CornerRadius = new CornerRadius(6),
-                Background = ScrimPillBrush,
-                Child = new TextBlock
-                {
-                    Text = badgeText,
-                    FontFamily = ParkTheme.SansFont,
-                    FontSize = 10.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = PillTextBrush,
-                },
-            });
-        }
-
-        // Top-right favorite star indicator
-        if (!isLive && isFavorite)
-        {
-            coverHost.Children.Add(new Border
-            {
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(7),
-                Padding = new Thickness(5, 4, 5, 4),
-                CornerRadius = new CornerRadius(6),
-                Background = ScrimPillBrush,
-                Child = new FontIcon
-                {
-                    Glyph = "\uE735",
-                    FontSize = 11,
-                    Foreground = c.Primary,
-                },
-            });
-        }
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+            Padding = new Thickness(5, 4, 5, 4), CornerRadius = new CornerRadius(6),
+            Background = ScrimPillBrush, Visibility = !isLive && isFavorite ? Visibility.Visible : Visibility.Collapsed,
+            Child = new FontIcon { Glyph = "\uE735", FontSize = 11, Foreground = c.Primary },
+        };
+        var badges = BadgeRow(badge, star, reserveSelection);
+        if (!string.IsNullOrEmpty(status) || star.Visibility == Visibility.Visible) coverHost.Children.Add(badges);
+        badge.Visibility = string.IsNullOrEmpty(status) ? Visibility.Collapsed : Visibility.Visible;
 
         // Bottom-right duration pill on cover
         var showDurationOnCover = !isLive && !compact && !book && !string.IsNullOrEmpty(item.Duration);
@@ -231,7 +225,7 @@ public static class WorkCardBuilder
         // Subtle 4% hover highlight scrim (never changes geometry per WINDOWS.md)
         var hoverOverlay = new Border
         {
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(14, 255, 255, 255)),
+            Background = HoverScrimBrush,
             Opacity = 0,
             IsHitTestVisible = false,
             CornerRadius = new CornerRadius(10),
@@ -243,7 +237,7 @@ public static class WorkCardBuilder
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Spacing = 7,
         };
-        if (!compact) rootStack.Children.Add(coverHost);
+        if (!compact) rootStack.Children.Add(coverContainer);
         var copy = rootStack;
         UIElement content = rootStack;
         if (compact)
@@ -262,7 +256,7 @@ public static class WorkCardBuilder
         {
             copy = new StackPanel
             {
-                Margin = new Thickness(16, isFavorite || !string.IsNullOrEmpty(rankLabel) ? 36 : 16, 10, 16),
+                Margin = new Thickness(16, reserveSelection ? 44 : isFavorite || !string.IsNullOrEmpty(rankLabel) ? 36 : 16, 10, 16),
                 Spacing = 8, VerticalAlignment = VerticalAlignment.Top,
             };
             coverHost.Children.Insert(0, copy);
@@ -273,7 +267,7 @@ public static class WorkCardBuilder
         if (!isLive)
         {
             var scale = CoverLayoutHelper.TextScaleFactor();
-            var ink = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 38, 37, 40));
+            var ink = BookInkBrush;
             title = new TextBlock
             {
                 Text = item.Title,
@@ -305,20 +299,28 @@ public static class WorkCardBuilder
             if (!string.IsNullOrEmpty(item.WorkCode)) metaParts.Add(item.WorkCode);
             if ((book || compact) && !string.IsNullOrWhiteSpace(item.Badge)) metaParts.Add(item.Badge);
 
-            if (metaParts.Count > 0 || !extended)
-                rootStack.Children.Add(new TextBlock
+            var details = metaParts.Count > 0 ? string.Join(" · ", metaParts) : extended ? null : " ";
+            if (details != null || status != null)
+            {
+                var meta = new TextBlock
                 {
-                    Text = metaParts.Count > 0 ? string.Join(" · ", metaParts) : " ",
-                    FontFamily = ParkTheme.SansFont,
-                    FontSize = 12,
-                    Foreground = c.OnSurfaceVariant,
-                    MaxLines = extended ? 2 : 1,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    FontFamily = ParkTheme.SansFont, FontSize = 12, Foreground = c.OnSurfaceVariant,
+                    MaxLines = extended ? 2 : 1, TextTrimming = TextTrimming.CharacterEllipsis,
                     TextWrapping = extended ? TextWrapping.Wrap : TextWrapping.NoWrap,
-                });
+                };
+                rootStack.Children.Add(meta);
+                FitBadge(badges, badge, meta, status, details);
+                if (!string.IsNullOrEmpty(status))
+                    badges.SizeChanged += (_, _) => FitBadge(badges, badge, meta, status, details);
+            }
         }
 
-        var button = WorkButton(item, callbacks, content, card: true, coverHost: coverHost, hoverOverlay: hoverOverlay);
+        var button = WorkButton(item, callbacks, content, card: true, coverHost: coverHost, hoverOverlay: hoverOverlay, customizeMenu: customizeMenu);
+        if (!string.IsNullOrEmpty(status))
+        {
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(button, status);
+            ToolTipService.SetToolTip(button, $"{Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button)} · {status}");
+        }
         if (compact) button.MinWidth = 248;
         if (hasFixedWidth) button.Width = width;
         if (title is not null)
@@ -345,7 +347,8 @@ public static class WorkCardBuilder
         bool showSource = true,
         string? shelfStatus = null,
         double? progressRatio = null,
-        Action<Button, TextBlock>? bindTitle = null)
+        Action<Button, TextBlock>? bindTitle = null,
+        Action<MenuFlyout>? customizeMenu = null)
     {
         var c = ParkTheme.Current;
         var srcManifest = AppHost.Instance.Sources.GetSource(item.Source)?.Manifest;
@@ -440,7 +443,7 @@ public static class WorkCardBuilder
 
         if (!string.IsNullOrEmpty(item.Subtitle))
         {
-            info.Children.Add(new TextBlock
+            var subtitle = new TextBlock
             {
                 Text = item.Subtitle,
                 FontFamily = ParkTheme.SansFont,
@@ -449,7 +452,10 @@ public static class WorkCardBuilder
                 MaxLines = 2,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.Wrap,
-            });
+            };
+            if (item.Source is not ("local" or "tavern-session") && item.MediaKind != "bundle")
+                DiscoveryTitles.Shared.BindText(subtitle);
+            info.Children.Add(subtitle);
         }
 
         var meta = new List<string>();
@@ -483,7 +489,7 @@ public static class WorkCardBuilder
         Grid.SetColumn(info, textCol);
         grid.Children.Add(info);
 
-        var button = WorkButton(item, callbacks, grid, card: false);
+        var button = WorkButton(item, callbacks, grid, card: false, customizeMenu: customizeMenu);
         if (item.Source is not ("local" or "tavern-session") && item.MediaKind != "bundle") bindTitle?.Invoke(button, title);
         return button;
     }
@@ -494,26 +500,15 @@ public static class WorkCardBuilder
         UIElement content,
         bool card,
         Grid? coverHost = null,
-        Border? hoverOverlay = null)
+        Border? hoverOverlay = null,
+        Action<MenuFlyout>? customizeMenu = null)
     {
         var colors = ParkTheme.Current;
-        var transparent = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
         var button = new Button
         {
+            Style = ParkTheme.SharedStyle(card ? "ParkCardButtonStyle" : "ParkListRowButtonStyle"),
             Content = content,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Stretch,
-            Padding = new Thickness(card ? 6 : 0),
-            CornerRadius = new CornerRadius(12),
-            BorderThickness = new Thickness(card ? 0 : 1),
-            BorderBrush = colors.OutlineVariant,
-            Background = card ? transparent : colors.Card,
         };
-        button.Resources["ButtonBackgroundPointerOver"] = card ? colors.ContainerHigh : colors.CardPointerOver;
-        button.Resources["ButtonBackgroundPressed"] = card ? colors.ContainerHighest : colors.CardPressed;
-        button.Resources["ButtonBorderBrushPointerOver"] = card ? transparent : colors.Outline;
-        button.Resources["ButtonBorderBrushPressed"] = card ? transparent : colors.Outline;
 
         if (coverHost is not null && hoverOverlay is not null)
         {
@@ -529,9 +524,25 @@ public static class WorkCardBuilder
             };
         }
 
-        button.ContextFlyout = BuildContextMenu(button, item, callbacks);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, item.Title);
-        ToolTipService.SetToolTip(button, item.Title);
+        // Lazily build the 8-item ContextFlyout only when the user invokes the context menu.
+        MenuFlyout? lazyMenu = null;
+        button.ContextRequested += (_, args) =>
+        {
+            if (!button.IsHitTestVisible) return;
+            if (lazyMenu is null)
+            {
+                lazyMenu = BuildContextMenu(button, item, callbacks);
+                customizeMenu?.Invoke(lazyMenu);
+            }
+            args.Handled = true;
+            var options = new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions();
+            if (args.TryGetPosition(button, out var pt)) options.Position = pt;
+            lazyMenu.ShowAt(button, options);
+        };
+        var source = SourceLabel(item.Source, AppHost.Instance.Sources.GetSource(item.Source)?.Manifest);
+        var cardLabel = item.Title + " · " + source;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, cardLabel);
+        ToolTipService.SetToolTip(button, cardLabel);
         button.Click += (_, _) =>
         {
             var control = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
@@ -575,7 +586,7 @@ public static class WorkCardBuilder
     internal static void BindCover(SourceManifest? source, string url, Image target, UIElement? placeholder = null, bool forced = false, int decodePixelWidth = 0) =>
         PrivatePreview.Bind(target, (_, ct) => AppHost.Instance.Images.FetchImageBytesAsync(source, url, ct: ct), forced, placeholder, decodePixelWidth: decodePixelWidth);
 
-    private static MenuFlyout BuildContextMenu(Button anchor, WorkItem item, WorkNavigationCallbacks callbacks)
+    internal static MenuFlyout BuildContextMenu(Button anchor, WorkItem item, WorkNavigationCallbacks callbacks)
     {
         var menu = new MenuFlyout();
 
@@ -611,14 +622,6 @@ public static class WorkCardBuilder
             {
                 var target = !isFavorite;
                 await FavoriteCommand.ToggleAsync(anchor, item, callbacks, target);
-                var nowFav = await AppHost.Instance.Library.IsFavoriteAsync(item.Source, item.Id);
-                if (nowFav == target)
-                {
-                    MainWindow.OwnerOf(anchor)?.ShowToast(
-                        L.Tr(nowFav ? "已在本地收藏" : "已取消本地收藏"),
-                        L.Tr("撤销"),
-                        () => _ = AppHost.Instance.Library.SetFavoriteAsync(item, !nowFav));
-                }
             }
             catch (Exception)
             {
@@ -648,7 +651,7 @@ public static class WorkCardBuilder
         menu.Opening += async (_, _) =>
         {
             var opening = ++revision;
-            site.Visibility = AppHost.Instance.Sources.GetSource(item.Source) is { Enabled: true, Manifest.Capabilities.Interaction: true }
+            site.Visibility = item.InteractionAvailable && AppHost.Instance.Sources.GetSource(item.Source) is { Enabled: true, Manifest.Capabilities.Interaction: true }
                 ? Visibility.Visible : Visibility.Collapsed;
             favItem.IsEnabled = false;
             categories.Visibility = Visibility.Collapsed;
@@ -665,56 +668,7 @@ public static class WorkCardBuilder
         };
         menu.Closed += (_, _) => revision++;
 
-        foreach (bool author in new[] { false, true })
-        {
-            var action = new MenuFlyoutItem { Text = L.Tr(author ? "屏蔽作者" : "屏蔽作品") };
-            action.Click += async (_, _) =>
-            {
-                if (anchor.XamlRoot is not { } root || !action.IsEnabled) return;
-                action.IsEnabled = false;
-                try
-                {
-                    string? selected = null;
-                    if (author)
-                    {
-                        var authors = Park.Core.Filtering.BlockRuleEngine.AuthorsOf(item);
-                        if (authors.Count == 0)
-                        {
-                            var detail = await AppHost.Instance.Sources.FetchDetailAsync(item.Source, item.Id, item);
-                            authors = Park.Core.Filtering.BlockRuleEngine.AuthorsOf(detail.Item, detail);
-                        }
-                        if (authors.Count == 0)
-                        {
-                            MainWindow.OwnerOf(anchor)?.ShowToast(L.Tr("本站未提供作者信息"), severity: InfoBarSeverity.Warning);
-                            return;
-                        }
-                        var picker = new ComboBox { ItemsSource = authors, SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
-                        var prompt = new ContentDialog { XamlRoot = root, Title = action.Text, Content = picker, PrimaryButtonText = L.Tr("确定"), CloseButtonText = L.Tr("取消") };
-                        if (await prompt.ShowAsync() != ContentDialogResult.Primary) return;
-                        selected = (string)picker.SelectedItem;
-                    }
-                    var change = await AppSettings.Instance.BlockIdentityAsync(item, selected);
-                    var owner = MainWindow.OwnerOf(anchor);
-                    var toastMsg = $"{L.Tr(author ? "已屏蔽作者" : "已屏蔽作品")} · {selected ?? item.Title}";
-                    if (change == null) owner?.ShowToast(toastMsg);
-                    else owner?.ShowToast(toastMsg, L.Tr("撤销"), async () =>
-                    {
-                        try
-                        {
-                            if (!await AppSettings.Instance.UndoBlockAsync(change))
-                                owner?.ShowToast(L.Tr("内容已更改，无法撤销"), severity: InfoBarSeverity.Warning);
-                        }
-                        catch { owner?.ShowToast(L.Tr("操作失败，请重试"), severity: InfoBarSeverity.Error); }
-                    });
-                }
-                catch
-                {
-                    MainWindow.OwnerOf(anchor)?.ShowToast(L.Tr("操作失败，请重试"), severity: InfoBarSeverity.Error);
-                }
-                finally { action.IsEnabled = true; }
-            };
-            menu.Items.Add(action);
-        }
+        AddBlockActions(menu, anchor, item);
 
         var copyId = new MenuFlyoutItem
         {
@@ -733,4 +687,75 @@ public static class WorkCardBuilder
 
         return menu;
     }
+
+    internal static Button DetailActions(MenuFlyout menu, WorkDetail detail)
+    {
+        var authors = Park.Core.Filtering.BlockRuleEngine.AuthorsOf(detail.Item, detail);
+        if (menu.Items.Count == 0 && authors.Count == 0)
+        {
+            var button = ParkKit.TonalButton(L.Tr("屏蔽作品"), "\uE7B3");
+            button.Click += BlockHandler(button, detail.Item, false);
+            return button;
+        }
+        var more = ParkKit.DropDownButton(L.Tr("更多"), menu, "\uE712");
+        AddBlockActions(menu, more, detail.Item, authors);
+        return more;
+    }
+
+    private static void AddBlockActions(MenuFlyout menu, Button anchor, WorkItem item, IReadOnlyList<string>? knownAuthors = null)
+    {
+        foreach (bool author in new[] { false, true })
+        {
+            // Cards can still resolve authors on demand. An open detail already has the full list.
+            if (author && knownAuthors is { Count: 0 }) continue;
+            var action = new MenuFlyoutItem { Text = L.Tr(author ? "屏蔽作者" : "屏蔽作品") };
+            action.Click += BlockHandler(anchor, item, author, knownAuthors);
+            menu.Items.Add(action);
+        }
+    }
+
+    private static RoutedEventHandler BlockHandler(Button anchor, WorkItem item, bool author, IReadOnlyList<string>? knownAuthors = null) =>
+        async (sender, _) =>
+        {
+            if (sender is not Control action || anchor.XamlRoot is not { } root || !action.IsEnabled) return;
+            var owner = MainWindow.OwnerOf(anchor);
+            var epoch = owner?.NoticeEpoch;
+            bool Available() => owner == null || (!owner.IsGated && owner.NoticeEpoch == epoch);
+            if (!Available()) return;
+            action.IsEnabled = false;
+            try
+            {
+                string? selected = null;
+                if (author)
+                {
+                    var authors = knownAuthors ?? Park.Core.Filtering.BlockRuleEngine.AuthorsOf(item);
+                    if (authors.Count == 0 && knownAuthors == null)
+                    {
+                        var detail = await AppHost.Instance.Sources.FetchDetailAsync(item.Source, item.Id, item);
+                        if (!Available()) return;
+                        authors = Park.Core.Filtering.BlockRuleEngine.AuthorsOf(detail.Item, detail);
+                    }
+                    if (authors.Count == 0)
+                    {
+                        owner?.ShowToast(L.Tr("本站未提供作者信息"), severity: InfoBarSeverity.Warning);
+                        return;
+                    }
+                    var picker = new ComboBox { ItemsSource = authors, SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+                    var prompt = ParkKit.CreateDialog(root, L.Tr("屏蔽作者"), picker, primary: L.Tr("确定"), close: L.Tr("取消"), defaultButton: ContentDialogButton.Primary);
+                    if (await prompt.ShowAsync() != ContentDialogResult.Primary) return;
+                    selected = (string)picker.SelectedItem;
+                }
+                if (!Available()) return;
+                var change = await AppSettings.Instance.BlockIdentityAsync(item, selected);
+                if (owner == null || !Available()) return;
+                var name = selected ?? item.Title;
+                if (change == null) owner.ShowToast($"{L.Tr(author ? "已屏蔽作者" : "已屏蔽作品")} · {name}");
+                else owner.OfferBlockUndo(new BlockEdit(change, item.Source, name));
+            }
+            catch
+            {
+                if (Available()) owner?.ShowToast(L.Tr("操作失败，请重试"), severity: InfoBarSeverity.Error);
+            }
+            finally { action.IsEnabled = true; }
+        };
 }

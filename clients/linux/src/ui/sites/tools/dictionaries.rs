@@ -207,6 +207,8 @@ fn show(
                     });
                     if let Some([a, b, c]) = v {
                         action.set_tooltip_text(Some(&format!("{a}.{b}.{c}")));
+                    } else {
+                        action.add_css_class("park-danger");
                     }
                     bar.append(&action);
                 }

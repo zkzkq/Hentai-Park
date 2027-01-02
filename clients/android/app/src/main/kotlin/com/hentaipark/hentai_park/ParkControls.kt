@@ -2,8 +2,11 @@ package com.hentaipark.hentai_park
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -12,7 +15,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -25,11 +31,47 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 internal val LocalParkPreferences = staticCompositionLocalOf<ReaderPreferences> { error("Missing Park preferences") }
+
+// Material 3 按钮的默认全圆角不会跟随主题的 small 形状。
+private val actionPadding = PaddingValues(horizontal = 20.dp, vertical = ParkGap.s)
+
+@Composable
+internal fun ParkButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    colors: ButtonColors = ButtonDefaults.buttonColors(),
+    contentPadding: PaddingValues = actionPadding,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Button(
+        onClick = onClick, modifier = modifier, enabled = enabled,
+        shape = MaterialTheme.shapes.small, colors = colors, elevation = null,
+        contentPadding = contentPadding, content = content,
+    )
+}
+
+@Composable
+internal fun ParkSecondaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    colors: ButtonColors = ButtonDefaults.filledTonalButtonColors(
+        containerColor = MaterialTheme.colorScheme.controlFill,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ),
+    contentPadding: PaddingValues = actionPadding,
+    content: @Composable RowScope.() -> Unit,
+) {
+    ParkButton(onClick, modifier, enabled, colors, contentPadding, content)
+}
 
 // 仅用于有明确高度的页面或内容区，分页和缩略图保留局部进度。
 @Composable
@@ -47,10 +89,10 @@ internal fun InlineLoading() {
 }
 
 @Composable
-internal fun RowScope.ParkBarTitle(title: String, modifier: Modifier = Modifier) {
+internal fun RowScope.ParkBarTitle(title: String, modifier: Modifier = Modifier, maxLines: Int = 1) {
     Text(title, modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
         fontWeight = FontWeight.SemiBold,
-        maxLines = 1, overflow = TextOverflow.Ellipsis)
+        maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -80,6 +122,7 @@ internal fun ParkTab(
             },
             style = MaterialTheme.typography.titleSmall,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            textAlign = TextAlign.Center,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (selected) Box(Modifier.align(Alignment.BottomCenter).width(24.dp).height(3.dp)
             .background(colors.primary, RoundedCornerShape(2.dp)))
@@ -87,17 +130,88 @@ internal fun ParkTab(
 }
 
 @Composable
+internal fun ParkSegments(
+    labels: List<String>, selected: Int, enabled: Boolean, choose: (Int) -> Unit,
+) {
+    if (labels.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.labelLarge
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(Modifier.widthIn(max = 560.dp).fillMaxWidth().selectableGroup()) {
+        // 等宽分段放不下译文时，按完整标签换行，保留单选语义。
+        val cell = maxWidth / labels.size
+        val labelWidth = with(LocalDensity.current) { (cell - 16.dp).roundToPx() }
+        val fits = cell >= 48.dp && labels.all { measurer.measure(it, style, maxLines = 1).size.width <= labelWidth }
+        if (fits) {
+            Row(Modifier.fillMaxWidth().background(colors.controlFill, MaterialTheme.shapes.small)) {
+                labels.forEachIndexed { index, label ->
+                    val active = selected == index
+                    Box(
+                        Modifier.weight(1f).heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
+                            .selectable(active, enabled, Role.RadioButton) { choose(index) }
+                            .padding(ParkGap.xs).alpha(if (enabled) 1f else 0.38f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (active) Box(Modifier.matchParentSize().background(colors.surface, MaterialTheme.shapes.extraSmall))
+                        Text(label, Modifier.padding(ParkGap.xs), style = style,
+                            color = if (active) colors.primary else colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center)
+                    }
+                }
+            }
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+                labels.forEachIndexed { index, label ->
+                    ParkFilterChip(selected == index, { choose(index) }, { Text(label) }, enabled, multi = false)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun ParkTool(label: String, icon: Int? = null, enabled: Boolean = true, onClick: () -> Unit) {
+    ToolButton(label, icon, enabled, MaterialTheme.colorScheme.onSurfaceVariant, onClick)
+}
+
+@Composable
+private fun ToolButton(label: String, icon: Int?, enabled: Boolean, tint: Color, onClick: () -> Unit) {
     TextButton(
         onClick = onClick, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp),
+        shape = MaterialTheme.shapes.extraSmall,
         contentPadding = PaddingValues(horizontal = 6.dp),
-        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+        colors = ButtonDefaults.textButtonColors(contentColor = tint),
     ) {
         if (icon != null) {
             Icon(painterResource(icon), null, Modifier.size(17.dp))
             Spacer(Modifier.width(ParkGap.xs))
         }
         Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+// FlowRow 应把条件和清除键当作一项。先给清除键留足触控宽度，长标签在组内折行。
+@Composable
+internal fun ParkClearableTool(
+    label: String, icon: Int, active: Boolean, clearLabel: String, enabled: Boolean = true,
+    onClear: () -> Unit, onClick: () -> Unit,
+) {
+    if (!active) {
+        ParkTool(label, icon, enabled, onClick)
+        return
+    }
+    val colors = MaterialTheme.colorScheme
+    Box {
+        Box(Modifier.matchParentSize().padding(vertical = ParkGap.xs)
+            .background(colors.secondaryContainer, MaterialTheme.shapes.small))
+        Row(Modifier.padding(start = ParkGap.xs), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f, fill = false)) { ToolButton(label, icon, enabled, colors.onSecondaryContainer, onClick) }
+            VerticalDivider(Modifier.height(18.dp), color = colors.onSecondaryContainer.copy(alpha = 0.25f))
+            IconButton(onClick = onClear, enabled = enabled, modifier = Modifier.size(48.dp),
+                colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSecondaryContainer)) {
+                Icon(painterResource(R.drawable.close_action), clearLabel, Modifier.size(18.dp))
+            }
+        }
     }
 }
 
@@ -133,7 +247,7 @@ internal fun ParkSearchSurface(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        modifier = modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(24.dp),
+        modifier = modifier.heightIn(min = 48.dp), shape = MaterialTheme.shapes.small,
         color = colors.surfaceContainerHigh,
         border = BorderStroke(if (focused) 1.dp else 0.8.dp, if (focused) colors.primary else colors.outlineVariant),
     ) {
@@ -186,4 +300,198 @@ internal fun ParkSearchInput(
             Icon(painterResource(R.drawable.search_action), prefs.tr("搜索"), Modifier.size(22.dp), tint = colors.primary)
         }
     }
+}
+
+@Composable
+internal fun ParkDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        shape = MaterialTheme.shapes.medium,
+        containerColor = MaterialTheme.colorScheme.panelFill,
+        content = content,
+    )
+}
+
+@Composable
+internal fun ParkMenuSection(
+    title: String? = null,
+    showDivider: Boolean = false,
+) {
+    val colors = MaterialTheme.colorScheme
+    if (showDivider) {
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = ParkGap.xs),
+            color = colors.outlineVariant,
+        )
+    }
+    if (!title.isNullOrBlank()) {
+        Text(
+            text = title,
+            modifier = Modifier
+                .padding(horizontal = ParkGap.m, vertical = ParkGap.xs)
+                .semantics { heading() },
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+internal fun ParkMenuItem(
+    label: String,
+    icon: Int? = null,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val textColor = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+        destructive -> colors.error
+        else -> colors.onSurface
+    }
+    val iconColor = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+        destructive -> colors.error
+        else -> colors.onSurfaceVariant
+    }
+    DropdownMenuItem(
+        text = { Text(label, color = textColor) },
+        leadingIcon = icon?.let { res ->
+            { Icon(painterResource(res), null, Modifier.size(20.dp), tint = iconColor) }
+        },
+        trailingIcon = trailing,
+        enabled = enabled,
+        onClick = onClick,
+    )
+}
+
+@Composable
+internal fun ParkChoiceMenuItem(
+    label: String,
+    selected: Boolean,
+    icon: Int? = null,
+    enabled: Boolean = true,
+    maxLines: Int = 2,
+    content: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val fg = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+        selected -> colors.onSecondaryContainer
+        else -> colors.onSurface
+    }
+    DropdownMenuItem(
+        modifier = Modifier
+            .padding(horizontal = ParkGap.xs, vertical = 1.dp)
+            .clip(RoundedCornerShape(ParkRadii.small))
+            .background(if (selected) colors.secondaryContainer else Color.Transparent)
+            .semantics { this.selected = selected },
+        leadingIcon = icon?.let { res ->
+            {
+                Icon(
+                    painterResource(res),
+                    null,
+                    Modifier.size(20.dp),
+                    tint = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                )
+            }
+        },
+        text = {
+            if (content != null) {
+                ProvideTextStyle(
+                    MaterialTheme.typography.bodyLarge.copy(
+                        color = fg,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    content,
+                )
+            } else {
+                Text(
+                    text = label,
+                    color = fg,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = maxLines,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        enabled = enabled,
+        onClick = onClick,
+    )
+}
+
+@Composable
+internal fun ParkSheetSection(
+    title: String? = null,
+    showDivider: Boolean = false,
+) {
+    val colors = MaterialTheme.colorScheme
+    if (showDivider) {
+        HorizontalDivider(
+            modifier = Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+            color = colors.outlineVariant,
+        )
+    }
+    if (!title.isNullOrBlank()) {
+        Text(
+            text = title,
+            modifier = Modifier
+                .padding(start = ParkGap.page, end = ParkGap.page, top = ParkGap.s, bottom = ParkGap.xs)
+                .semantics { heading() },
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+internal fun ParkSheetAction(
+    label: String,
+    icon: Int? = null,
+    description: String? = null,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val fg = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+        destructive -> colors.error
+        else -> colors.onSurface
+    }
+    val iconTint = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+        destructive -> colors.error
+        else -> colors.onSurfaceVariant
+    }
+    ListItem(
+        colors = ListItemDefaults.colors(
+            containerColor = Color.Transparent,
+            headlineColor = fg,
+            supportingColor = colors.onSurfaceVariant,
+            leadingIconColor = iconTint,
+        ),
+        leadingContent = icon?.let { res ->
+            { Icon(painterResource(res), null, Modifier.size(20.dp), tint = iconTint) }
+        },
+        headlineContent = { Text(label, color = fg) },
+        supportingContent = description?.let { { Text(it) } },
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+    )
 }

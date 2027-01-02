@@ -11,6 +11,7 @@ pub fn open_host_video(
     proxy: Box<dyn crate::SystemProxyResolver>,
     system_roots: Vec<Vec<u8>>,
     site_dns_fallback: bool,
+    browser: Box<dyn SourceBrowser>,
     request: Arc<Request>,
 ) -> Result<Arc<PlaybackSession>> {
     let lines = host_lines(
@@ -21,6 +22,7 @@ pub fn open_host_video(
         proxy,
         system_roots,
         site_dns_fallback,
+        browser,
         None,
         false,
         &request,
@@ -42,6 +44,48 @@ pub(super) fn preferred_line(lines: &[VideoSource]) -> Option<usize> {
     })
 }
 
+/// Keep the original grant indices for playback, recording and download. Only
+/// HLS entries with the same label and resolution are interchangeable mirrors.
+#[cfg(target_os = "windows")]
+#[derive(Record)]
+pub struct HostVideoLine {
+    pub label: String,
+    pub quality: u32,
+    pub preferred: bool,
+    pub indices: Vec<u32>,
+}
+
+#[cfg(target_os = "windows")]
+#[uniffi::export]
+impl VideoLines {
+    pub fn host_options(&self) -> Vec<HostVideoLine> {
+        let preferred = preferred_line(&self.grant);
+        let mut mirrors = std::collections::HashMap::new();
+        let mut choices: Vec<HostVideoLine> = Vec::new();
+        for (index, line) in self.grant.iter().enumerate() {
+            let slot = if line.hls {
+                *mirrors
+                    .entry((&line.label, line.quality))
+                    .or_insert(choices.len())
+            } else {
+                choices.len()
+            };
+            if slot == choices.len() {
+                choices.push(HostVideoLine {
+                    label: line.label.clone(),
+                    quality: line.quality,
+                    preferred: false,
+                    indices: Vec::new(),
+                });
+            }
+            let choice = &mut choices[slot];
+            choice.preferred |= preferred == Some(index);
+            choice.indices.push(index as u32);
+        }
+        choices
+    }
+}
+
 /// 对应 Windows 插件本次 videos(work, episode) 调用；不将带授权的线路地址交给界面。
 #[cfg(target_os = "windows")]
 #[uniffi::export]
@@ -53,6 +97,7 @@ pub fn host_episode_lines(
     proxy: Box<dyn crate::SystemProxyResolver>,
     system_roots: Vec<Vec<u8>>,
     site_dns_fallback: bool,
+    browser: Box<dyn SourceBrowser>,
     request: Arc<Request>,
 ) -> Result<Arc<VideoLines>> {
     if key.work_id.is_empty() || key.chapter_id.is_empty() {
@@ -66,6 +111,7 @@ pub fn host_episode_lines(
         proxy,
         system_roots,
         site_dns_fallback,
+        browser,
         Some((key.work_id, key.chapter_id)),
         false,
         &request,
@@ -80,6 +126,7 @@ pub(super) fn host_lines(
     proxy: Box<dyn crate::SystemProxyResolver>,
     system_roots: Vec<Vec<u8>>,
     site_dns_fallback: bool,
+    browser: Box<dyn SourceBrowser>,
     episode: Option<(String, String)>,
     require_live: bool,
     request: &Request,
@@ -101,7 +148,13 @@ pub(super) fn host_lines(
         return Err(SourceFailure::Unsupported);
     }
     let sessions = Arc::new(Sessions::new(std::path::Path::new(&cache_directory)));
-    let host = RouteHost::open(cache_directory, sessions, proxy, system_roots)?;
+    let media = (manifest["media"]["mode"] == "browser").then(|| {
+        Arc::new(BrowserMediaBridge {
+            browser: Arc::new(BrowserTransportBridge(Arc::from(browser))),
+            sessions: sessions.clone(),
+        }) as Arc<dyn park_media::BrowserFetcher>
+    });
+    let host = RouteHost::open_with_browser(cache_directory, sessions, proxy, system_roots, media)?;
     host.transport.set_site_dns_fallback(site_dns_fallback);
     host.lines(source, &manifest, &entries, live, episode, request, None)
 }

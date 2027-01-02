@@ -44,7 +44,7 @@ class ExportFileProvider : ContentProvider() {
 
         fun grant(context: Context, file: File): Uri {
             val name=file.canonicalFile
-            val backup=name.parentFile==backupDirectory(context).canonicalFile && name.extension=="parkbak"
+            val backup=name.extension=="parkbak" && runCatching { checkedBackup(context, file) }.isSuccess
             val sharedPage=name.parentFile?.parentFile==File(context.cacheDir,"shared-pages").canonicalFile &&
                 name.extension in setOf("png","jpg","webp","gif","avif")
             val exported=name.parentFile?.name=="exports" && name==file.absoluteFile && !name.name.startsWith(".")

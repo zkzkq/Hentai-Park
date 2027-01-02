@@ -49,6 +49,8 @@ private fun systemLanguage(locales: android.os.LocaleList): String =
     (0 until locales.size()).asSequence().map { locales[it] }
         .firstOrNull { it.language in supportedLanguages }?.toLanguageTag() ?: "en"
 
+internal class BlockRulesChanged : Exception()
+
 internal class ReaderPreferences(activity: Activity, internal val store: ProgressStore) {
     val displayOrder = SiteDisplayOrder()
     private val file = File(activity.filesDir, "park/settings.json")
@@ -139,7 +141,7 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
     }
     var confirmed by mutableStateOf(data.optBoolean("adultConfirmed"))
         private set
-    var mode by mutableIntStateOf(data.optInt("themeMode", 2))
+    var mode by mutableIntStateOf(data.optInt("themeMode", 0))
         private set
     suspend fun theme(value: Int) { save("themeMode", value); mode = value }
     var accentSeed by mutableLongStateOf(data.optLong("seedColor", 0xFFC96442))
@@ -210,6 +212,13 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         save("preloadPages", value)
         preloadPages = value
     }
+    var verticalPlaybackMode by mutableStateOf(data.optString("verticalPlaybackMode")
+        .takeIf { it == "standard" || it == "immersive" } ?: "ask")
+        private set
+    suspend fun changeVerticalPlaybackMode(mode: String) {
+        save("verticalPlaybackMode", JSONObject.quote(mode))
+        verticalPlaybackMode = mode
+    }
     var shortPreload by mutableIntStateOf(data.optInt("shortVideoPreloadCount",2).coerceIn(0,20))
         private set
     var albumColumns by mutableIntStateOf(data.optInt("albumColumns",3).coerceIn(1,6))
@@ -262,6 +271,19 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         private set
     var downloadsGrid by mutableStateOf(data.optString("downloadDisplay", "list") == "grid")
         private set
+    var showContinueShelf by mutableStateOf(data.optBoolean("showContinueShelf", true))
+        private set
+    var showHistoryTab by mutableStateOf(data.optBoolean("showHistoryTab", false))
+        private set
+    suspend fun changeContinueShelf(value: Boolean) {
+        save("showContinueShelf", value)
+        showContinueShelf = value
+    }
+    suspend fun changeHistoryTab(value: Boolean) {
+        save("showHistoryTab", value)
+        showHistoryTab = value
+    }
+
     var historyGrid by mutableStateOf(data.optString("historyDisplay", "list") == "grid")
         private set
     suspend fun setHistoryGridDisplay(value: Boolean) {
@@ -271,6 +293,12 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
     suspend fun setLibraryGrid(downloads: Boolean, value: Boolean) {
         save(if (downloads) "downloadDisplay" else "libraryDisplay", JSONObject.quote(if (value) "grid" else "list"))
         if (downloads) downloadsGrid = value else favoritesGrid = value
+    }
+    var hiddenDomains by mutableStateOf(data.optJSONArray("hiddenDomains").strings().toSet())
+        private set
+    suspend fun saveHiddenDomains(domains: Set<String>) {
+        save("hiddenDomains", org.json.JSONArray(domains.toList()))
+        hiddenDomains = domains
     }
     var domainOrder by mutableStateOf(data.optJSONArray("domainOrder").strings())
         private set
@@ -335,7 +363,7 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         save("homePreferLatest", value.toString())
         homePreferLatest = value
     }
-    val homeDomains by derivedStateOf { uniffi.park_ffi.discoveryDomains(domainOrder, homeDimension, homeMedia) }
+    val homeDomains by derivedStateOf { uniffi.park_ffi.discoveryDomains(domainOrder, homeDimension, homeMedia).filterNot { it in hiddenDomains } }
     suspend fun setHomeScope(dimension: String, media: String) {
         withContext(Dispatchers.IO) { store.saveDiscoveryScope(dimension, media) }
         homeDimension = dimension
@@ -353,13 +381,42 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
             listOf("blockedAuthors","blockedWorks").any { (rules.optJSONObject(it)?.length() ?: 0)>0 } ||
             rules.optJSONObject("blockPresets")?.let { p -> p.keys().asSequence().any { p.optJSONObject(it)?.optBoolean("on")==true } }==true
     }
-    suspend fun changeBlockRules(patch: JSONObject) {
-        withContext(Dispatchers.IO) {store.saveBlockRules(patch.toString())}
-        filterJson=JSONObject(filterJson).apply { for(key in patch.keys()) put(key,patch.get(key)) }.toString()
+    private val blockEdits = kotlinx.coroutines.sync.Mutex()
+
+    // Compare and edit the latest snapshot while holding the same lock as the write.
+    // Once the store has accepted a change, cancellation must not leave a stale filter.
+    suspend fun editBlockRules(edit: (JSONObject) -> JSONObject?): Boolean {
+        blockEdits.lock()
+        try {
+            val rules = JSONObject(filterJson)
+            val patch = edit(rules) ?: return false
+            withContext(kotlinx.coroutines.NonCancellable) {
+                withContext(Dispatchers.IO) { store.saveBlockRules(patch.toString()) }
+                for (key in patch.keys()) rules.put(key, patch.get(key))
+                filterJson = rules.toString()
+            }
+            return true
+        } finally { blockEdits.unlock() }
     }
+
+    suspend fun changeBlockRules(patch: JSONObject, expected: String = filterJson) {
+        val snapshot = JSONObject(expected)
+        editBlockRules { rules ->
+            if (patch.keys().asSequence().any { rules.opt(it)?.toString() != snapshot.opt(it)?.toString() }) {
+                throw BlockRulesChanged()
+            }
+            patch
+        }
+    }
+
     suspend fun addBlockedTag(tag: String) {
-        val tags = withContext(Dispatchers.IO) { store.addBlockedTag(tag) }
-        filterJson = JSONObject(filterJson).put("blockedTags", org.json.JSONArray(tags)).toString()
+        blockEdits.lock()
+        try {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val tags = withContext(Dispatchers.IO) { store.addBlockedTag(tag) }
+                filterJson = JSONObject(filterJson).put("blockedTags", org.json.JSONArray(tags)).toString()
+            }
+        } finally { blockEdits.unlock() }
     }
     var aggregateExcluded by mutableStateOf(data.optJSONArray("aggregateExcluded").strings().toSet())
         private set
@@ -882,7 +939,7 @@ class MainActivity : ComponentActivity() {
                 val notify = try { RuntimeJournal.takeStartupNotice() }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { false }
-                if (notify) android.widget.Toast.makeText(this@MainActivity, prefs.tr("已开启 debug 模式"), android.widget.Toast.LENGTH_SHORT).show()
+                if (notify) android.widget.Toast.makeText(this@MainActivity, prefs.tr("已开启详细调试日志"), android.widget.Toast.LENGTH_SHORT).show()
             }
             LaunchedEffect(prefs.refreshRate) { applyRefreshRate(prefs.refreshRate) }
             LaunchedEffect(prefs.protectWindow) {
@@ -917,11 +974,12 @@ class MainActivity : ComponentActivity() {
             val scheme = remember(dark, prefs.accentSeed) { parkColors(this@MainActivity, dark, prefs.accentSeed) }
             LaunchedEffect(dark, readerSystemBars, novelSystemBarLight, novelSystemBarColor, scheme.surface) {
                 val lightBackground = novelSystemBarLight ?: (!dark && !readerSystemBars)
+                val background = novelSystemBarColor ?: if (readerSystemBars) Color.Black else scheme.surface
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = lightBackground
                 controller.isAppearanceLightNavigationBars = lightBackground
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(background.toArgb()))
                 if (android.os.Build.VERSION.SDK_INT < 35) {
-                    val background = novelSystemBarColor ?: if (readerSystemBars) Color.Black else scheme.surface
                     @Suppress("DEPRECATION")
                     window.statusBarColor = background.toArgb()
                     @Suppress("DEPRECATION")
@@ -968,7 +1026,7 @@ class MainActivity : ComponentActivity() {
                                         TranslationPage(store) {
                                             key(notificationEntry) {
                                                 CoverMotionHost(resumed && !locked && !prefs.blurCovers) {
-                                                    WorkUndoHost(store, prefs) {
+                                                    WorkUndoHost(store, prefs, locked) {
                                                         OfflineLibrary(store, prefs) { library=null;attempt++ }
                                                     }
                                                 }
@@ -994,7 +1052,7 @@ class MainActivity : ComponentActivity() {
                                                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
                                                 Text(prefs.tr("HentaiPark 已锁定"), style = MaterialTheme.typography.headlineSmall,
                                                     fontFamily = androidx.compose.ui.text.font.FontFamily.Serif)
-                                                Button(onClick = { promptUnlock(prefs) }) { Text(prefs.tr("解锁")) }
+                                                ParkButton(onClick = { promptUnlock(prefs) }) { Text(prefs.tr("解锁")) }
                                             }
                                         }
                                     }

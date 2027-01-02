@@ -84,16 +84,18 @@ extension ProgressSession {
     struct Scope: Decodable, Sendable {
       let aggregateExcluded: [String]?
       let domainOrder: [String]?
+      let hiddenDomains: [String]?
       let homeDimension: String?
       let homeMedia: String?
     }
     let settings = try await preferences(Scope.self)
     let domains = discoveryDomains(order: settings.domainOrder ?? [],
                                    dimension: settings.homeDimension ?? "all", media: settings.homeMedia ?? "all")
-    let referenceCategories = category.map { [$0] } ?? domains
+    let hidden = Set(settings.hiddenDomains ?? [])
+    let referenceCategories = (category.map { [$0] } ?? domains).filter { !hidden.contains($0) }
     var referenceDomains = [String: String]()
     let available = try await installedSites(library).filter { site in
-      guard site.searchEnabled else { return false }
+      guard site.searchEnabled, !hidden.contains(site.category ?? "other") else { return false }
       if metadataOnly {
         guard site.search == true || site.metadataSearch,
               let domain = referenceCategories.first(where: { site.offersReference(in: $0) }) else { return false }
@@ -181,6 +183,22 @@ public actor AggregateSearch {
     pending.append(site)
     send()
     schedule()
+  }
+
+  /// Reuse the search's keyword lanes, including any page already queued by the result list.
+  public func playbackPage(site: String, page: Int) async throws -> SiteSearchSection {
+    try Task.checkCancellation()
+    guard !closed, let current = rows[site] else { throw CancellationError() }
+    if current.page < page { more(site: site) }
+    while !closed, rows[site]?.busy == true {
+      try Task.checkCancellation()
+      guard let task = running[site] ?? running.values.first else { throw SiteReadError.malformed }
+      await task.value
+    }
+    try Task.checkCancellation()
+    guard !closed, let result = rows[site] else { throw CancellationError() }
+    if let error = result.error, result.page < page { throw error }
+    return result
   }
 
   public func close() {

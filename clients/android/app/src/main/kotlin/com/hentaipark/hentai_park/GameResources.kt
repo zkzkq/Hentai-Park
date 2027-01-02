@@ -252,7 +252,7 @@ internal fun GameResources(
                         val buttonText = listOf(actionLabel, localizedLabel, channelSize)
                             .filter(String::isNotBlank)
                             .joinToString(" · ")
-                        OutlinedButton(
+                        ParkSecondaryButton(
                             enabled = !expired && busyEdition == null,
                             onClick = { choose(ResourceChoice(editionId, channel)) },
                             modifier = Modifier.fillMaxWidth(),
@@ -286,16 +286,17 @@ internal fun GameResources(
                     Row(
                         Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .toggleable(rememberSite, role = Role.Checkbox) { rememberSite = it },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(rememberSite, null)
-                        Text(prefs.tr("这个站点不再询问"))
+                        Text(prefs.tr("以后在此站点解锁时直接回复"), Modifier.weight(1f))
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = { resolve(choice, reply, rememberSite) }) { Text(prefs.tr("回复并获取链接")) }
+                ParkButton(onClick = { resolve(choice, reply, rememberSite) }) { Text(prefs.tr("回复并获取链接")) }
             },
             dismissButton = {
                 TextButton(onClick = { consent = null }) { Text(prefs.tr("取消")) }
@@ -450,7 +451,7 @@ private fun GameLinkDialog(
                 )
                 if (data.optBoolean("confirmRequired")) {
                     Text(prefs.tr("请在站点页面中完成确认后继续"))
-                    FilledTonalButton(enabled = !confirming, onClick = { confirming = true }) {
+                    ParkSecondaryButton(enabled = !confirming, onClick = { confirming = true }) {
                         Text(prefs.tr("去确认"))
                     }
                 }
@@ -520,7 +521,7 @@ private fun GameLinkDialog(
         },
         confirmButton = {
             if (fields.isNotEmpty()) {
-                Button(onClick = {
+                ParkButton(onClick = {
                     copy(-1, buildString {
                         append(title)
                         for ((label, value, kind) in fields) {

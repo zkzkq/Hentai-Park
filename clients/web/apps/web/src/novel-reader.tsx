@@ -1,3 +1,4 @@
+import { timelineStyle, useSeekPreview } from './seek-preview.js';
 import { acceptsReaderKey } from './reader-input.js';
 import { ownMediaControls } from './media-session.js';
 import { uuid } from './uuid.js';
@@ -5,13 +6,16 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom';
 import { confirmAction, showToast } from '@hentai-park/design-system';
 import { request } from './api.js';
-import { t } from './i18n.js';
+import { t, useLanguage } from './i18n.js';
+import { translateContent } from './content-translation.js';
+import { readingPageLabel } from './reading-progress.js';
 import { SelectedTextTranslation, TranslateText } from './language-tools.js';
 import { novelSpeechPosition, novelSpeechSegment, safeTextOffset as safeOffset, validNovelSpeechRate } from './novel-speech.js';
 import { usePreferences, useWakeLock } from './preferences.js';
 import { ReaderOrientation } from './reader-orientation.js';
 import { ReaderTools } from './reader-tools.js';
 import { NovelNoteEditor } from './novel-note-editor.js';
+import { useThemeMode } from './native.js';
 import { useReadingChrome } from './reading-chrome.js';
 
 interface NovelReaderProps {
@@ -25,6 +29,7 @@ interface NovelReaderProps {
     content?: string;
     textLength?: number;
     language?: string;
+    offlineContent?: unknown;
   };
   initialOffset: number;
   onOffsetChange: (offset: number) => void;
@@ -51,19 +56,64 @@ function detectUtteranceLang(sample: string, declared?: string): string {
   return 'en-US';
 }
 
+// Progress and notes always use source UTF-16 positions. A translation can be longer or shorter.
+function mappedOffset(offset: number, from: number, to: number) {
+  if (from === 0) return 0;
+  return Math.floor(Math.min(from, Math.max(0, offset)) * to / from);
+}
+
+function useChapterTranslation(paragraphs: string[], title: string | undefined, language: string,
+  active: boolean, anchor: number) {
+  const source = useMemo(() => ({ paragraphs, title, language }), [paragraphs, title, language]);
+  const [result, setResult] = useState<{source: typeof source; values: Map<number, {text: string; done: boolean}>}>();
+  const values = result?.source === source ? result.values : undefined;
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const translate = async (index: number, text?: string) => {
+      if (!text?.trim() || values?.get(index)?.done || signal.aborted) return;
+      try {
+        await translateContent(text, language, signal, (prefix, consumed) => {
+          const value = {text: prefix + text.slice(consumed), done: consumed === text.length};
+          if (!signal.aborted) setResult(last => ({
+            source, values: new Map(last?.source === source ? last.values : []).set(index, value),
+          }));
+        });
+      } catch { /* Keep the original on screen. The service retains completed chunks. */ }
+    };
+    void translate(-1, title);
+    void (async () => {
+      // Start at the reading position. Bound prefetch even for chapters with many short lines.
+      let remaining = 2400;
+      for (let i = anchor; i < paragraphs.length && i < anchor + 24 && remaining > 0 && !signal.aborted; i++) {
+        await translate(i, paragraphs[i]);
+        remaining -= paragraphs[i].length + 2;
+      }
+    })();
+    return () => controller.abort();
+  }, [source, active, anchor]);
+
+  const displayed = useMemo(() => active && values
+    ? paragraphs.map((text, i) => values.get(i)?.text ?? text) : paragraphs, [active, values, paragraphs]);
+  return {displayed, chapterTitle: active ? values?.get(-1)?.text ?? title : title};
+}
+
 function renderHighlightedParagraph(
   text: string,
   paraStart: number,
+  original: string,
   notes: Note[],
   onClickNote: (note: Note) => void,
 ): ReactNode {
-  const paraEnd = paraStart + text.length;
+  const paraEnd = paraStart + original.length;
+  const displayOffset = (offset: number) => safeOffset(text, mappedOffset(offset, original.length, text.length));
   const spans = notes
     .filter((n) => !n.bookmark && (n.endOffset ?? n.offset) > paraStart && n.offset < paraEnd)
     .map((n) => ({
       note: n,
-      start: Math.max(0, n.offset - paraStart),
-      end: Math.min(text.length, (n.endOffset ?? n.offset + n.quote.length) - paraStart),
+      start: displayOffset(n.offset - paraStart),
+      end: displayOffset((n.endOffset ?? n.offset + n.quote.length) - paraStart),
     }))
     .filter((s) => s.end > s.start)
     .sort((a, b) => a.start - b.start);
@@ -132,7 +182,13 @@ function chapterEdges() {
   };
 }
 
-export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, navigate }: NovelReaderProps) {
+export function NovelReader(props: NovelReaderProps) {
+  const { source, workId, chapterId } = props.reader;
+  // Pending saves and speech callbacks must keep the chapter that created them.
+  return <ChapterReader key={JSON.stringify([source, workId, chapterId])} {...props} />;
+}
+
+function ChapterReader({ reader, initialOffset, onOffsetChange, adjacent, navigate }: NovelReaderProps) {
   const chrome = useReadingChrome();
   const panelFocus = useRef<HTMLElement | null>(null);
   const panelSelection = useRef<{ offset: number; endOffset: number; quote: string } | undefined>(undefined);
@@ -145,6 +201,8 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
   const [edges, setEdges] = useState({ start: false, end: false });
   const [auto, setAuto] = useState(false);
   const [bilingualAll, setBilingualAll] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const language = useLanguage();
   const [activeSelection, setActiveSelection] = useState<{ offset: number; endOffset: number; quote: string }>();
 
   useWakeLock(p.novelKeepScreenOn === true);
@@ -161,6 +219,20 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
     [reader.paragraphs, reader.content],
   );
   const body = useMemo(() => paragraphs.join('\n\n'), [paragraphs]);
+  const [query, setQuery] = useState('');
+  const matches = useMemo(() => {
+    const term = query.trim();
+    const hits: number[] = [];
+    if (term) {
+      const literal = new RegExp(term.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&'), 'giu');
+      for (const match of body.matchAll(literal)) {
+        hits.push(match.index);
+        if (hits.length >= 100) break;
+      }
+    }
+    return hits;
+  }, [body,query]);
+  const automatic = !reader.offlineContent && p.contentTranslationEnabled === true && p.autoTranslateContent === true;
   const isRtlContent = useMemo(() => /[\u0600-\u06ff\u0590-\u05ff]/.test(body.slice(0, 600)), [body]);
   const [entryEdge] = useState(() => navigate ? history.state?.novelEdge : undefined);
   const entryOffset = entryEdge === 'end' ? body.length : entryEdge === 'start' ? 0 : initialOffset;
@@ -174,16 +246,32 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
     });
   }, [paragraphs]);
 
+  const anchor = Math.max(0, offsets.findLastIndex(offset => offset <= position.offset));
+  const { displayed, chapterTitle } = useChapterTranslation(
+    paragraphs, reader.title, language, automatic && !showOriginal && !bilingualAll, anchor,
+  );
+  const sourceOffset = useCallback((el: HTMLElement, local: number) => {
+    const i = Number(el.dataset.paragraph);
+    const source = paragraphs[i] ?? '';
+    return (offsets[i] ?? 0) + safeOffset(source, mappedOffset(local, el.textContent?.length ?? 0, source.length));
+  }, [paragraphs, offsets]);
+
   const root = useRef<HTMLElement | null>(null);
   const save = useRef(onOffsetChange);
-  const current = useRef(safeOffset(body, initialOffset));
+  const current = useRef(safeOffset(body, entryOffset));
   const restoring = useRef(true);
   const alive = useRef(true);
   save.current = onOffsetChange;
 
   const [noticeTarget, setNoticeTarget] = useState<'controls' | 'notes'>('controls');
-  const [size, setSize] = useState(22);
+  const [savedSize, setSize] = useState(22);
+  const fontSeek = useSeekPreview(reader.chapterId, value => {
+    setSize(value);
+    void prefs.save({ novelFontSize: value });
+  });
+  const size = fontSeek.preview ?? savedSize;
   const [theme, setTheme] = useState('paper');
+  const appTheme = useThemeMode();
   const [notes, setNotes] = useState<Note[]>([]);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -234,16 +322,33 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
     };
   }, [refresh]);
 
+  // Remember the line's screen position as well as its original UTF-16 offset.
+  const lineTop = useRef(80);
+  const boundsAt = useCallback(
+    (value: number) => {
+      let index = offsets.findLastIndex((at) => at <= value);
+      if (index < 0) index = 0;
+      const paragraph = root.current?.querySelector<HTMLElement>('[data-paragraph="' + index + '"]');
+      if (!paragraph) return;
+      const length = paragraph.textContent?.length ?? 0;
+      const local = mappedOffset(value - offsets[index]!, paragraphs[index]?.length ?? 0, length);
+      return textBounds(paragraph, Math.min(local, Math.max(0, length - 1)));
+    },
+    [offsets, paragraphs],
+  );
+
   const locate = useCallback(
     (offset: number) => {
       manualScroll.current = false;
       const value = safeOffset(body, offset);
       current.current = value;
-      let index = offsets.findLastIndex((at) => at <= value);
-      if (index < 0) index = 0;
-      const paragraph = root.current?.querySelector<HTMLElement>('[data-paragraph="' + index + '"]');
-      if (!paragraph) return;
-      const box = textBounds(paragraph, Math.max(0, Math.min(value - offsets[index]!, (paragraph.textContent?.length ?? 1) - 1)));
+      lineTop.current = 80;
+      if (!paged && value === 0) {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        return;
+      }
+      const box = boundsAt(value);
+      if (!box) return;
       if (paged && viewport.current) {
         const view = viewport.current;
         const stride = view.clientWidth + 32;
@@ -259,12 +364,11 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
         window.scrollBy({ top: box.top - 80, behavior: 'instant' });
       }
     },
-    [body, offsets, paged],
+    [body, boundsAt, paged],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     restoring.current = true;
-    current.current = safeOffset(body, entryOffset);
     const frame = requestAnimationFrame(() => {
       locate(current.current);
       if (entryEdge && history.state?.novelEdge === entryEdge) {
@@ -276,7 +380,29 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
       restoring.current = false;
     });
     return () => cancelAnimationFrame(frame);
-  }, [reader.source, reader.workId, reader.chapterId, body, locate]);
+  }, [locate, entryEdge]);
+
+  // Translation can rewrap the current paragraph without resizing the viewport.
+  // Correct the geometry without treating the adjustment as user progress.
+  useLayoutEffect(() => {
+    const article = root.current;
+    if (paged || !article) return;
+    const align = () => {
+      if (restoring.current || !current.current || article.closest('[inert],[hidden]') ||
+          !article.getClientRects().length) return;
+      const box = boundsAt(current.current);
+      if (!box || !box.height) return;
+      const delta = box.top - lineTop.current;
+      if (Math.abs(delta) < 1) return;
+      manualScroll.current = false;
+      window.scrollBy({ top: delta, behavior: 'instant' });
+    };
+    align();
+    const observer = new ResizeObserver(align);
+    observer.observe(article);
+    return () => observer.disconnect();
+  }, [paged, boundsAt, displayed, chapterTitle, bilingualAll, size, p.novelLineHeight,
+    p.novelLetterSpacing, p.novelMargin, p.novelParagraphGap, p.novelFont, p.novelBold, p.novelIndent, p.novelJustify]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -294,8 +420,9 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
         else right = mid;
       }
       const pNode = candidates[Math.min(left, candidates.length - 1)]!;
-      const index = Number(pNode.dataset.paragraph);
-      const next = safeOffset(body, (offsets[index] ?? 0) + firstVisibleOffset(pNode, box => box.bottom <= 100));
+      const local = firstVisibleOffset(pNode, box => box.bottom <= 100);
+      const next = sourceOffset(pNode, local);
+      lineTop.current = textBounds(pNode, local).top;
       if (next !== current.current) {
         current.current = next;
         setPosition((old) => ({ ...old, offset: next }));
@@ -357,7 +484,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('pagehide', flush);
     };
-  }, [body, offsets, paged]);
+  }, [body, sourceOffset, paged]);
 
   useLayoutEffect(() => {
     const view = viewport.current;
@@ -440,7 +567,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
       const before = (box: DOMRect) => rtl ? box.left >= frame.right - 1 : box.right <= frame.left + 1;
       for (const paragraph of root.current?.querySelectorAll<HTMLElement>('[data-paragraph]') ?? []) {
         if (!before(paragraph.getBoundingClientRect())) {
-          value = safeOffset(body, (offsets[Number(paragraph.dataset.paragraph)] ?? 0) + firstVisibleOffset(paragraph, before));
+          value = sourceOffset(paragraph, firstVisibleOffset(paragraph, before));
           break;
         }
       }
@@ -466,7 +593,8 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
       view.removeEventListener('scroll', schedule);
       if (timer) clearTimeout(timer);
     };
-  }, [paged, body, offsets, locate, size, p.novelLineHeight, p.novelLetterSpacing, p.novelMargin, p.novelParagraphGap, p.novelFont, p.novelBold]);
+  }, [paged, body, displayed, chapterTitle, bilingualAll, sourceOffset, locate, size, p.novelLineHeight,
+    p.novelLetterSpacing, p.novelMargin, p.novelParagraphGap, p.novelFont, p.novelBold, p.novelIndent, p.novelJustify]);
 
   useEffect(() => {
     if (!auto || paged) {
@@ -530,15 +658,17 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
       const prefix = document.createRange();
       prefix.selectNodeContents(pNode);
       prefix.setEnd(node, offset);
-      return (offsets[Number(pNode.dataset.paragraph)] ?? 0) + prefix.toString().length;
+      return sourceOffset(pNode, prefix.toString().length);
     };
     const a = point(range.startContainer, range.startOffset);
     const b = point(range.endContainer, range.endOffset);
     if (a === undefined || b === undefined || a === b) return undefined;
     const start = safeOffset(body, Math.min(a, b));
     const end = safeOffset(body, Math.max(a, b));
-    return end > start ? { offset: start, endOffset: end, quote: body.slice(start, end) } : undefined;
-  }, [body, offsets]);
+    if (end <= start) return undefined;
+    const quote = body.slice(start, end);
+    return { offset: start, endOffset: end, quote: displayed === paragraphs ? quote : selection.toString() };
+  }, [body, sourceOffset, displayed, paragraphs]);
 
   useEffect(() => {
     const onSelChange = () => {
@@ -682,10 +812,14 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
         flushSpeech();
         return;
       }
-      const utterance = new SpeechSynthesisUtterance(segment.text);
-      utterance.lang = detectUtteranceLang(segment.text, reader.language);
+      const original = paragraphs[segment.index], spoken = displayed[segment.index];
+      const base = offsets[segment.index];
+      const start = safeOffset(spoken, mappedOffset(segment.start - base, original.length, spoken.length));
+      const utterance = new SpeechSynthesisUtterance(spoken.slice(start));
+      utterance.lang = spoken !== original ? language : detectUtteranceLang(segment.text, reader.language);
       utterance.rate = speechRate;
-      utterance.onboundary = (event) => updatePos(novelSpeechPosition(segment.start, segment.text, event.charIndex));
+      utterance.onboundary = (event) => updatePos(base + mappedOffset(
+        novelSpeechPosition(start, utterance.text, event.charIndex), spoken.length, original.length));
       utterance.onend = () => {
         if (generation !== speechGeneration.current) return;
         updatePos(segment.end);
@@ -727,7 +861,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
   };
 
   const colors =
-    theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
+    theme === 'dark' || (theme === 'system' && appTheme === 'dark')
       ? { background: '#10151f', color: '#f3f6fb' }
       : theme === 'paper'
         ? { background: '#f3e9d4', color: '#342c20' }
@@ -749,6 +883,15 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
     <>
       {prefs.error ? <p role="status">{prefs.error}</p> : null}
       <ReaderTools title={t('小说阅读设置')}>
+        <label>{t('本章搜索')}<input type="search" value={query} maxLength={256} placeholder={t('搜索正文')}
+          onChange={event=>setQuery(event.currentTarget.value)} /></label>
+        {query.trim() && <div className="action-row">
+          {matches.map(offset => <button key={offset} className="chip" onClick={()=>{
+            if (chrome.mobile && chrome.open) chrome.toggle();
+            locate(offset);
+            save.current(offset);
+          }}>{body.slice(Math.max(0,offset-8),offset+query.trim().length+12)}</button>)}
+        </div>}
         <div className="reader-controls novel-settings-controls" style={{ color: 'inherit' }}>
           <label className="reader-control-group">
             {t('字号 ')}
@@ -758,11 +901,9 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
               min="12"
               max="42"
               value={size}
-              onChange={(e) => {
-                setSize(Number(e.target.value));
-                void prefs.save({ novelFontSize: Number(e.target.value) });
-                requestAnimationFrame(() => locate(current.current));
-              }}
+              aria-valuetext={size + ' px'}
+              style={timelineStyle(size - 12, 30)}
+              {...fontSeek.handlers}
             />
             <span>{size}px</span>
           </label>
@@ -782,12 +923,17 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
               <option value="system">{t('跟随系统')}</option>
             </select>
           </label>
+          {automatic && !bilingualAll ? (
+            <button type="button" className="chip" onClick={() => { stopSpeech(); setShowOriginal((value) => !value); }}>
+              {showOriginal ? t('显示译文') : t('显示原文')}
+            </button>
+          ) : null}
           {p.contentTranslationEnabled ? (
             <button
               type="button"
               className={`chip ${bilingualAll ? 'active' : ''}`}
               aria-pressed={bilingualAll}
-              onClick={() => setBilingualAll((v) => !v)}
+              onClick={() => { stopSpeech(); setBilingualAll((v) => !v); }}
             >
               {t('全章双语对照')}
             </button>
@@ -806,6 +952,8 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
                   max="2"
                   step="0.1"
                   value={speechRate}
+                  style={timelineStyle(speechRate - 0.5, 1.5)}
+                  aria-valuetext={speechRate.toFixed(1) + '×'}
                   disabled={!settingsReady || rateBusy}
                   onChange={(event) => {
                     stopSpeech();
@@ -853,57 +1001,53 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
   const first = paged ? position.page === 0 : edges.start;
   const last = paged ? position.page >= position.pages - 1 : edges.end;
   const workHref = '/work/' + [reader.source, reader.workId].map(encodeURIComponent).join('/');
+  const limit = paged ? Math.max(1, position.pages - 1) : 100;
+  const seek = useSeekPreview(JSON.stringify([reader.chapterId, paged, limit]), val => {
+    if (paged && viewport.current) {
+      const stride = viewport.current.clientWidth + 32;
+      manualScroll.current = true;
+      const sign = getComputedStyle(viewport.current).direction === 'rtl' ? -1 : 1;
+      viewport.current.scrollTo({ left: sign * val * stride, behavior: 'instant' });
+    } else {
+      const nextOffset = Math.round((val / 100) * body.length);
+      locate(nextOffset);
+      save.current(nextOffset);
+      setPosition(old => ({ ...old, offset: nextOffset }));
+    }
+  });
+  const target = seek.preview ?? (paged ? position.page : percent);
   const pageTools = (
     <div ref={paginationNav} className="reader-floating-bar">
       <div className="reader-seek-row">
         <button className="chip" disabled={first && !adjacent?.previous} onClick={() => turn(-1)}>
-          {first && adjacent?.previous ? t('上一章') : t('上一页')}
+          {first && adjacent?.previous ? <><bdi aria-hidden="true">|◀</bdi>{t('上一章')}</> : t('上一页')}
         </button>
         <input
           type="range"
           aria-label={t('阅读进度跳转')}
+          aria-valuetext={paged ? readingPageLabel(target, position.pages) : target + '%'}
           min={0}
-          max={paged ? Math.max(1, position.pages - 1) : 100}
-          value={paged ? position.page : percent}
-          onChange={(e) => {
-            const val = Number(e.target.value);
-            if (paged && viewport.current) {
-              const stride = viewport.current.clientWidth + 32;
-              manualScroll.current = true;
-              const sign = getComputedStyle(viewport.current).direction === 'rtl' ? -1 : 1;
-              viewport.current.scrollTo({ left: sign * val * stride, behavior: 'instant' });
-            } else {
-              const nextOffset = Math.round((val / 100) * body.length);
-              locate(nextOffset);
-              save.current(nextOffset);
-              setPosition((old) => ({ ...old, offset: nextOffset }));
-            }
-          }}
+          max={limit}
+          disabled={paged && position.pages <= 1}
+          value={target}
+          style={timelineStyle(target, limit)}
+          {...seek.handlers}
         />
-        <span dir="ltr">{paged ? `${position.page + 1} / ${position.pages}` : `${percent}%`}</span>
+        <span dir="ltr">{paged ? (target + 1) + ' / ' + position.pages : target + '%'}</span>
         {last && !adjacent?.next ? (
           <a className="chip navigation-link" href={workHref}>{t('作品详情')}</a>
         ) : (
-          <button className="chip" onClick={() => turn(1)}>{last ? t('下一章') : t('下一页')}</button>
+          <button className="chip" onClick={() => turn(1)}>{last ? <>{t('下一章')}<bdi aria-hidden="true">▶|</bdi></> : t('下一页')}</button>
         )}
       </div>
       {!chrome.mobile && <SelectedTextTranslation />}
     </div>
   );
 
-  const translatedParagraph = Math.max(0, offsets.findLastIndex((offset) => offset <= position.offset));
   const noteTools = (
     <>
-      {p.autoTranslateContent && !bilingualAll ? (
-        <section className="novel-translation" aria-label={t('当前段落译文')}>
-          <h2>{t('当前段落译文')}</h2>
-          <p>{t('译文随阅读位置更新，原文位置保持不变。')}</p>
-          {p.contentTranslationEnabled ? (
-            <TranslateText text={paragraphs[translatedParagraph] ?? ''} automatic />
-          ) : (
-            <a href="/settings?section=search">{t('在设置中开启内容翻译')}</a>
-          )}
-        </section>
+      {p.autoTranslateContent && !p.contentTranslationEnabled ? (
+        <a href="/settings?section=search">{t('在设置中开启内容翻译')}</a>
       ) : null}
       <details className="settings-panel novel-notes" style={{ marginTop: 32, color: 'var(--browse-text)', background: 'var(--browse-surface)' }}>
         <summary>
@@ -951,6 +1095,125 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
     </>
   );
 
+  const [searchOpen, setSearchOpen] = useState(false);
+  const adjustFontSize = (delta: number) => {
+    const next = Math.max(12, Math.min(42, size + delta));
+    if (next === size) return;
+    setSize(next);
+    void prefs.save({ novelFontSize: next });
+  };
+  const desktopToolbar = (
+    <div className="novel-desktop-toolbar-wrap">
+      <div className="novel-desktop-toolbar" role="toolbar" aria-label={t('小说阅读设置')}>
+        <a className="chip" href={workHref}>{t('目录')}</a>
+        <button
+          type="button"
+          className={`chip ${searchOpen ? 'active' : ''}`}
+          aria-pressed={searchOpen}
+          onClick={() => setSearchOpen((value) => !value)}
+        >
+          {t('本章搜索')}
+        </button>
+        <div className="novel-font-stepper" role="group" aria-label={t('字号')}>
+          <button
+            type="button"
+            className="chip"
+            aria-label={t('字号') + ' -'}
+            disabled={size <= 12}
+            onClick={() => adjustFontSize(-2)}
+          >
+            A−
+          </button>
+          <span className="novel-font-value" aria-live="polite">{size}px</span>
+          <button
+            type="button"
+            className="chip"
+            aria-label={t('字号') + ' +'}
+            disabled={size >= 42}
+            onClick={() => adjustFontSize(2)}
+          >
+            A+
+          </button>
+        </div>
+        <select
+          className="novel-theme-select"
+          aria-label={t('阅读主题')}
+          value={theme}
+          onChange={(e) => {
+            setTheme(e.target.value);
+            void prefs.save({ novelTheme: e.target.value });
+          }}
+        >
+          <option value="white">{t('纸白')}</option>
+          <option value="paper">{t('暖纸')}</option>
+          <option value="dark">{t('夜间')}</option>
+          <option value="green">{t('护眼绿')}</option>
+          <option value="system">{t('跟随系统')}</option>
+        </select>
+        {automatic && !bilingualAll ? (
+          <button type="button" className="chip" onClick={() => { stopSpeech(); setShowOriginal((value) => !value); }}>
+            {showOriginal ? t('显示译文') : t('显示原文')}
+          </button>
+        ) : null}
+        {p.contentTranslationEnabled ? (
+          <button
+            type="button"
+            className={`chip ${bilingualAll ? 'active' : ''}`}
+            aria-pressed={bilingualAll}
+            onClick={() => { stopSpeech(); setBilingualAll((v) => !v); }}
+          >
+            {t('全章双语对照')}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={`chip ${speaking ? 'active' : ''}`}
+          aria-pressed={speaking}
+          onClick={speak}
+        >
+          {speaking ? t('停止朗读') : t('朗读')}
+        </button>
+        <button type="button" className="chip" disabled={busy} onClick={() => void add(true)}>
+          {t('添加书签')}
+        </button>
+        {settingTools}
+      </div>
+      {searchOpen ? (
+        <div className="novel-desktop-search" role="search">
+          <input
+            type="search"
+            autoFocus
+            aria-label={t('本章搜索')}
+            value={query}
+            maxLength={256}
+            placeholder={t('搜索正文')}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setSearchOpen(false);
+            }}
+          />
+          {query.trim() ? (
+            <div className="action-row">
+              {matches.length ? matches.map((offset) => (
+                <button
+                  key={offset}
+                  type="button"
+                  className="chip"
+                  onClick={() => {
+                    locate(offset);
+                    save.current(offset);
+                  }}
+                >
+                  {body.slice(Math.max(0, offset - 8), offset + query.trim().length + 12)}
+                </button>
+              )) : <span role="status" className="muted">{t('没有结果')}</span>}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+
   return (
     <section
       className={'novel-reader' + (chrome.mobile ? ' novel-reader-mobile' : '')}
@@ -967,7 +1230,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
     >
       {chrome.mobile ? null : (
         <>
-          {settingTools}
+          {desktopToolbar}
           {p.novelShowStatus && !paged ? (
             <p className="novel-reading-status" role="status">
               {percent + '%'}
@@ -1016,7 +1279,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
             overflowWrap: 'anywhere',
           }}
         >
-          <h1 style={{ fontSize: chrome.mobile ? 24 : '1.5em', lineHeight: 1.4 }}>{reader.title}</h1>
+          <h1 style={{ fontSize: chrome.mobile ? 24 : '1.5em', lineHeight: 1.4 }}>{chapterTitle}</h1>
           {paragraphs.map((paragraph, index) => (
             <div key={index}>
               <p
@@ -1027,7 +1290,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
                   textIndent: p.novelIndent ? '2em' : 0,
                 }}
               >
-                {renderHighlightedParagraph(paragraph, offsets[index] ?? 0, notes, (note) => {
+                {renderHighlightedParagraph(displayed[index], offsets[index] ?? 0, paragraph, notes, (note) => {
                   showToast(note.note ? `${t('标注')}：${note.note}` : t('已高亮标注'));
                 })}
               </p>
@@ -1064,10 +1327,10 @@ export function NovelReader({ reader, initialOffset, onOffsetChange, adjacent, n
 
       {chrome.mobile ? (
         <>
-          <div className="novel-mobile-status" style={{ background: colors.background, color: colors.color }} aria-label={t('阅读进度')}>
-            <span>{reader.title}</span>
+          <div hidden={chrome.open} className="novel-mobile-status" role="group" style={{ background: colors.background, color: colors.color }} aria-label={t('阅读进度')}>
+            <span>{chapterTitle}</span>
             {p.novelShowStatus ? (
-              <span>{paged ? position.page + 1 + ' / ' + position.pages : percent + '%'}</span>
+              <span dir="ltr">{paged ? position.page + 1 + ' / ' + position.pages : percent + '%'}</span>
             ) : null}
           </div>
           <div

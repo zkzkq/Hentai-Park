@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Park.App.Controls;
 using Park.App.Services;
+using Park.App.Theme;
 using Park.Core;
 using Park.Core.Configuration;
 using Park.Core.Localization;
@@ -13,11 +15,16 @@ internal sealed class DictionarySettings : ContentControl
 {
     private sealed record Pack(string Source, string Locale, string? Version = null);
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
-    private readonly ComboBox sites = new() { Header = L.Tr("站点"), DisplayMemberPath = "Value", SelectedValuePath = "Key" };
-    private readonly ComboBox languages = new() { Header = L.Tr("语言"), DisplayMemberPath = "Name", SelectedValuePath = "Id" };
-    private readonly Button install = new(), update = new(), remove = new(), all = new();
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
-    private readonly StackPanel panel = new() { Spacing = 8 };
+    private readonly ComboBox sites = new() { Header = L.Tr("站点"), DisplayMemberPath = "Value", SelectedValuePath = "Key", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox languages = new() { Header = L.Tr("语言"), DisplayMemberPath = "Name", SelectedValuePath = "Id", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly Button install = ParkKit.TonalButton(L.Tr("安装内置词包"), "\uE896");
+    private readonly Button update = ParkKit.TonalButton(L.Tr("从官方仓库下载更新"), "\uE895");
+    private readonly Button remove = ParkKit.DangerButton(L.Tr("移除词库"), glyph: "\uE74D");
+    private readonly Button all = ParkKit.TonalButton(L.Tr("下载全部站点的 {language} 词包"), "\uE896");
+    private readonly FlowWrapPanel batchActions = new() { HorizontalSpacing = 8, VerticalSpacing = 8 };
+    private readonly FlowWrapPanel actions = new() { HorizontalSpacing = 8, VerticalSpacing = 8 };
+    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12.5, Foreground = ParkTheme.Current.OnSurfaceVariant, Visibility = Visibility.Collapsed };
+    private readonly StackPanel panel = new() { Spacing = 10 };
     private IReadOnlyDictionary<(string Site,string Lang),string> bundled => BundledFiles.Value;
     private string? preferredLocale;
     private string? preferredSite;
@@ -47,33 +54,76 @@ internal sealed class DictionarySettings : ContentControl
     internal static bool Offered(string site,string locale) =>
         BundledFiles.Value.ContainsKey((site,locale)) || lastIndex.ContainsKey((site,locale));
 
+    internal static event Action<string, string>? PackChanged;
+
+    private static async Task Install((string Site, string Lang) key, byte[] bytes, CancellationToken ct)
+    {
+        await AppHost.Instance.Database.InstallDictionaryAsync(key.Site, key.Lang, bytes, ct);
+        PackChanged?.Invoke(key.Site, key.Lang);
+    }
+
     internal static async Task InstallOffered(string site,string locale,CancellationToken ct)
     {
         var key = (site,locale);
         if (BundledFiles.Value.TryGetValue(key, out var path))
         {
-            await AppHost.Instance.Database.InstallDictionaryAsync(site,locale,await File.ReadAllBytesAsync(path,ct),ct);
+            await Install(key, await File.ReadAllBytesAsync(path,ct), ct);
             return;
         }
         using var index = await FetchIndex(ct);
         await InstallRemote(index,key,ct);
     }
 
-    public DictionarySettings(string? initialSite = null,string? initialLocale = null)
+    internal static ToggleSwitch ReminderToggle(bool showHeader = true)
+    {
+        var settings = AppSettings.Instance;
+        var toggle = new ToggleSwitch
+        {
+            Header = showHeader ? L.Tr("提醒下载标签词库") : null,
+            IsOn = settings.TagDownloadReminders,
+            OnContent = string.Empty,
+            OffContent = string.Empty,
+            MinWidth = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        void Changed(SettingsDomain domain, string key)
+        {
+            if (key == "tagDownloadReminders")
+                toggle.DispatcherQueue.TryEnqueue(() => toggle.IsOn = settings.TagDownloadReminders);
+        }
+        toggle.Loaded += (_, _) =>
+        {
+            settings.Changed += Changed;
+            toggle.IsOn = settings.TagDownloadReminders;
+        };
+        toggle.Unloaded += (_, _) => settings.Changed -= Changed;
+        toggle.Toggled += (_, _) =>
+        {
+            // A write of true also clears the ignored sites. Only write on a user change.
+            if (toggle.IsOn != settings.TagDownloadReminders) settings.TagDownloadReminders = toggle.IsOn;
+        };
+        return toggle;
+    }
+
+    public DictionarySettings(string? initialSite = null,string? initialLocale = null, bool showReminder = true)
     {
         preferredLocale = initialLocale;
         preferredSite = initialSite;
         remote = new(lastIndex);
         Content = panel;
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        var reminders = new ToggleSwitch { Header = L.Tr("提醒下载标签词库"), IsOn = AppSettings.Instance.TagDownloadReminders };
-        reminders.Toggled += (_, _) => AppSettings.Instance.TagDownloadReminders = reminders.IsOn;
-        panel.Children.Add(reminders);
-        panel.Children.Add(sites); panel.Children.Add(languages);
+        if (showReminder) panel.Children.Add(ReminderToggle());
+        panel.Children.Add(ParkKit.Fields(sites, languages));
+        panel.Children.Add(actions);
+        panel.Children.Add(ParkKit.Divider());
+        panel.Children.Add(ParkKit.SectionHeading(L.Tr("批量操作")));
+        panel.Children.Add(batchActions);
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            status.Visibility = string.IsNullOrEmpty(status.Text) ? Visibility.Collapsed : Visibility.Visible);
         Add(install,"安装内置词包",async ct => {
             var key = Selection;
             var bytes = await File.ReadAllBytesAsync(bundled[key],ct);
-            await AppHost.Instance.Database.InstallDictionaryAsync(key.Site,key.Lang,bytes,ct);
+            await Install(key, bytes, ct);
             return L.Tr("翻译包已安装");
         });
         Add(update,"从官方仓库下载更新",async ct => {
@@ -84,16 +134,17 @@ internal sealed class DictionarySettings : ContentControl
         });
         Add(remove,"移除词库",async ct => {
             var key = Selection;
-            var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = L.Tr("移除词库"),
-                Content = L.Tr("移除 {site} 的 {language} 词库？").Replace("{site}",names.GetValueOrDefault(key.Site,key.Site))
-                    .Replace("{language}",LanguageName(key.Lang)), CloseButtonText = L.Tr("取消"), PrimaryButtonText = L.Tr("移除词库"),
-                DefaultButton = ContentDialogButton.Close };
+            var dialog = ParkKit.CreateDialog(XamlRoot, L.Tr("移除词库"),
+                new TextBlock { Text = L.Tr("移除 {site} 的 {language} 词库？").Replace("{site}",names.GetValueOrDefault(key.Site,key.Site))
+                    .Replace("{language}",LanguageName(key.Lang)), TextWrapping = TextWrapping.Wrap },
+                primary: L.Tr("移除词库"), close: L.Tr("取消"), defaultButton: ContentDialogButton.Close);
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) return "";
             await AppHost.Instance.Database.RemoveDictionaryAsync(key.Site,key.Lang,ct);
+            PackChanged?.Invoke(key.Site, key.Lang);
             return L.Tr("词库已移除");
         });
         Add(all,"下载全部站点的 {language} 词包",InstallAll);
-        Add(new Button(),"检查官方可用词包",async ct => { using var index = await Index(ct); return L.Tr("已更新可用词包列表"); });
+        Add(ParkKit.TonalButton(L.Tr("检查官方可用词包"), "\uE72C"),"检查官方可用词包",async ct => { using var index = await Index(ct); return L.Tr("已更新可用词包列表"); });
         panel.Children.Add(status);
         sites.SelectionChanged += (_,_) => { if (!changing) SelectLanguage(); };
         languages.SelectionChanged += (_,_) => { if (!changing) ShowSelection(); };
@@ -111,14 +162,14 @@ internal sealed class DictionarySettings : ContentControl
         Unloaded += (_,_) => { lifetime?.Cancel(); lifetime?.Dispose(); lifetime = null; };
     }
 
-    private static string LanguageName(string id) => PublicContract.Languages.FirstOrDefault(l => l.Id == id)?.Name ?? id;
+    internal static string LanguageName(string id) => PublicContract.Languages.FirstOrDefault(l => l.Id == id)?.Name ?? id;
     private IEnumerable<(string Site,string Lang)> Choices => bundled.Keys.Union(remote.Keys).Union(installed);
 
     private void Add(Button button,string title,Func<CancellationToken,Task<string>> action)
     {
-        button.Content = L.Tr(title);
+        ParkKit.SetTonalButtonLabel(button, L.Tr(title));
         button.Click += async (_,_) => { if (lifetime is {} owner) await Work(() => action(owner.Token),owner.Token); };
-        panel.Children.Add(button);
+        (button == install || button == update || button == remove ? actions : batchActions).Children.Add(button);
     }
     private async Task Work(Func<Task<string>> action,CancellationToken ct)
     {
@@ -159,14 +210,14 @@ internal sealed class DictionarySettings : ContentControl
         var hasLocal = installed.Contains(key);
         install.Visibility = bundled.ContainsKey(key) ? Visibility.Visible : Visibility.Collapsed;
         install.IsEnabled = !hasLocal;
-        install.Content = L.Tr(hasLocal ? "翻译包已安装" : "安装内置词包");
+        ParkKit.SetTonalButtonLabel(install, L.Tr(hasLocal ? "翻译包已安装" : "安装内置词包"));
         var offered = remote.TryGetValue(key, out var available);
         update.Visibility = offered ? Visibility.Visible : Visibility.Collapsed;
         update.IsEnabled = offered && !hasLocal;
-        update.Content = L.Tr("从官方仓库下载更新");
+        ParkKit.SetTonalButtonLabel(update, L.Tr("从官方仓库下载更新"));
         remove.Visibility = hasLocal ? Visibility.Visible : Visibility.Collapsed;
         all.IsEnabled = !string.IsNullOrEmpty(key.Lang);
-        all.Content = L.Tr("下载全部站点的 {language} 词包").Replace("{language}",LanguageName(key.Lang));
+        ParkKit.SetTonalButtonLabel(all, L.Tr("下载全部站点的 {language} 词包").Replace("{language}",LanguageName(key.Lang)));
         if (!offered || !hasLocal || lifetime is not {} owner) return;
         var ct = owner.Token;
         try {
@@ -180,7 +231,7 @@ internal sealed class DictionarySettings : ContentControl
                 current = System.Globalization.CultureInfo.InvariantCulture.CompareInfo.Compare(version,available,
                     System.Globalization.CompareOptions.NumericOrdering) >= 0;
             }
-            update.Content = L.Tr(current ? "翻译包已安装" : "从官方仓库下载更新");
+            ParkKit.SetTonalButtonLabel(update, L.Tr(current ? "翻译包已安装" : "从官方仓库下载更新"));
             update.IsEnabled = !current;
         } catch (PreferenceException) {
             if (revision == selectionRevision && !ct.IsCancellationRequested) update.IsEnabled = true;
@@ -211,7 +262,7 @@ internal sealed class DictionarySettings : ContentControl
         var url = new Uri(index.AssetUrl(key.Site,key.Lang));
         var bytes = await AppHost.Instance.Http.DownloadBytesValidatedAsync(url,null,8*1024*1024,ct,followRedirects:false);
         index.Verify(key.Site,key.Lang,bytes);
-        await AppHost.Instance.Database.InstallDictionaryAsync(key.Site,key.Lang,bytes,ct);
+        await Install(key, bytes, ct);
     }
     private async Task<string> InstallAll(CancellationToken ct)
     {
@@ -229,7 +280,7 @@ internal sealed class DictionarySettings : ContentControl
                 status.Text = $"{++processed} / {targets.Count}";
                 try {
                     if (index != null && remote.ContainsKey(key)) await InstallRemote(index,key,ct);
-                    else await AppHost.Instance.Database.InstallDictionaryAsync(key.Site,lang,await File.ReadAllBytesAsync(bundled[key],ct),ct);
+                    else await Install(key, await File.ReadAllBytesAsync(bundled[key],ct), ct);
                     completed++;
                     results.Add(names.GetValueOrDefault(key.Site,key.Site) + " · " + L.Tr("翻译包已安装"));
                 } catch when (!ct.IsCancellationRequested) { failures.Add(names.GetValueOrDefault(key.Site,key.Site)); }

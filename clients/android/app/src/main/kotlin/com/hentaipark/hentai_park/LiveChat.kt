@@ -42,17 +42,20 @@ internal fun ChatArea(prefs: ReaderPreferences) {
     var menu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     Box {
-        TextButton(onClick = { menu = true }) { Text(prefs.tr(danmakuAreaNames[prefs.danmakuArea] ?: "上半屏")) }
-        DropdownMenu(menu, { menu = false }) {
+        ParkMenuChip(prefs.tr(danmakuAreaNames[prefs.danmakuArea] ?: "上半屏"), active = false, onClick = { menu = true })
+        ParkDropdownMenu(menu, { menu = false }) {
             danmakuAreaNames.forEach { (key, label) ->
-                DropdownMenuItem(text = { Text(prefs.tr(label)) }, onClick = {
+                ParkChoiceMenuItem(
+                    label = prefs.tr(label),
+                    selected = key == prefs.danmakuArea,
+                ) {
                     menu = false
                     scope.launch {
                         try { prefs.saveDanmakuArea(key) }
                         catch (e: CancellationException) { throw e }
                         catch (_: Exception) {}
                     }
-                })
+                }
             }
         }
     }
@@ -202,28 +205,42 @@ internal fun LiveChat(
         }
 
         val alignment = if (area == "bottomHalf") Alignment.BottomStart else Alignment.TopStart
-        val text = flights.joinToString("\n") { it.row.text }
         if (reduce) {
+            val rowHeightDp = with(density) { rowHeight.toDp() }
+            val byLane = flights.associateBy { it.lane }
+            val text = (0 until lanes).mapNotNull { byLane[it]?.row?.text }.joinToString("\n")
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = areaHeight)
+                    .height(areaHeight)
                     .align(alignment)
                     .padding(horizontal = ParkGap.m)
+                    .clipToBounds()
                     .semantics { contentDescription = text },
-                verticalArrangement = Arrangement.spacedBy(ParkGap.xs),
+                verticalArrangement = if (area == "bottomHalf") Arrangement.Bottom else Arrangement.Top,
             ) {
-                flights.take(lanes).forEach { f ->
-                    Text(
-                        text = f.row.text,
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                repeat(lanes) { lane ->
+                    val f = byLane[lane]
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(rowHeightDp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (f != null) {
+                            Text(
+                                text = f.row.text,
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         } else {
+            val text = flights.joinToString("\n") { it.row.text }
             Canvas(
                 Modifier
                     .fillMaxWidth()

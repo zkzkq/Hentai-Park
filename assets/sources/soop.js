@@ -99,10 +99,11 @@ Park.register({
       "直播内容不符合本站点范围": "هذا البث خارج نطاق محتوى المصدر"
     }
   },
-  key: 'soop', name: 'SOOP', version: '0.0.7', minAppVersion: '0.9.2', type: 'video', category: 'live', language: 'ko',
+  key: 'soop', name: 'SOOP', version: '0.0.8', minAppVersion: '0.9.2', type: 'video', category: 'live', language: 'ko',
   color: '#0569FF', description: '韩国性感舞蹈与比基尼直播，按原站标签筛选',
   homepage: 'https://www.sooplive.co.kr/', domains: ['sooplive.co.kr', 'sooplive.com'],
-  network: {mode: 'auto', origin: 'https://play.sooplive.co.kr', vpnHint: true},
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://play.sooplive.co.kr'}], mode: 'auto', origin: 'https://play.sooplive.co.kr', vpnHint: true},
   chat: {domains: ['*.sooplive.com:8041']},
   imageHeaders: {Referer: 'https://play.sooplive.co.kr/'},
   media: {mode: 'native', scope: 'session', origin: 'https://play.sooplive.co.kr'},

@@ -60,11 +60,15 @@ internal fun SiteInteractionDialog(source:String,id:String,prefs:ReaderPreferenc
                     if(type=="rating"){
                         val name=prefs.tr("原站评分")
                         Box{
-                            OutlinedButton(onClick={ratingMenu=true}){Text(if(row.isNull("value"))name else name+" · "+row.get("value"))}
-                            DropdownMenu(ratingMenu,{ratingMenu=false}){
-                                (1..10).forEach{n->
-                                    val stars=n/2.0
-                                    DropdownMenuItem(text={Text(stars.toString())},onClick={ratingMenu=false;propose(SitePreference.Rating(stars),"$name · $stars")})
+                            ParkSecondaryButton(onClick={ratingMenu=true}){Text(if(row.isNull("value"))name else name+" · "+row.get("value"))}
+                            ParkDropdownMenu(ratingMenu, { ratingMenu = false }) {
+                                val currentRating = if (row.isNull("value")) null else row.optDouble("value")
+                                (1..10).forEach { n ->
+                                    val stars = n / 2.0
+                                    ParkChoiceMenuItem(
+                                        label = stars.toString(),
+                                        selected = currentRating == stars,
+                                    ) { ratingMenu = false; propose(SitePreference.Rating(stars), "$name · $stars") }
                                 }
                             }
                         }

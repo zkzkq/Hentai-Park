@@ -8,6 +8,8 @@
 
 Reading, playback, comments, subscriptions and downloads vary by site. Check what the app offers for each site. Site updates may require an app upgrade.
 
+Incompatible updates appear separately and are excluded from Update all. If the app is too old, you can see the minimum version and check for software updates. Installed plugins that become incompatible are paused with settings and sign-in data preserved.
+
 Update checks ask before removing withdrawn official plugins, their settings, login sessions and stored files. Downloaded content is retained, and personal plugins are unaffected.
 
 Enable **Remember filters** and apply your selection to reuse it the next time you open the same site search or feed. Dates include both endpoints and exclude works without a recognizable date. itch.io search can filter by author and genre. KUN Galgame search can filter by resource platform and language. E-Hentai lets you filter by a minimum rating of 0–5 stars.
@@ -23,6 +25,10 @@ On Apple devices, sign in and open Site favorites in the library to browse saved
 In site settings, you can set the User-Agent and headers for HTTPS requests the plugin sends to that site. Enter headers as a JSON object, for example `{"Accept-Language":"en"}`. To import cookies, enter `name=value; theme=dark`. Saving merges them into the homepage host’s (or the declared site origin’s, for an external landing page) cookies, updating entries with the same name and root path (`/`). Backups containing site accounts or cookies require encryption.
 
 When you sign in to PicACG (哔咔漫画) manually, the app keeps a session token and discards your password. Sign in again when the token expires. Only the optional managed account stores encrypted credentials for automatic sign-in.
+
+## Domain priority and site diagnostics
+
+In site settings, save the domains in priority order or reset to the plugin defaults. Run diagnostics for one site or a batch of enabled sites. One action measures response times and checks every supported page type on all declared domains. You can cancel the run or retry failed sites. Full checks use more data. Web uses the server network. Resolving a URL does not verify playback. Checks never reorder domains, disable sites or upload images automatically.
 
 ## Supported sites
 
@@ -45,6 +51,10 @@ When you sign in to PicACG (哔咔漫画) manually, the app keeps a session toke
 | Tavern | Chub AI · Character Tavern · RisuRealm |
 | Game resources | KUN Galgame · GalgameX · 次元茶馆 · Shuishi Games |
 | Online games | itch.io · Gamcore |
+
+Open Pixiv under Creator communities and choose Novels, or select Novels in the Work type search filter. On Web, macOS, Linux and Windows, paste a link to an individual novel into the Pixiv search box to open its details. Save and resume each story separately. Return to its details to open the previous or next story when available. The reader shows plain text. Open the original for illustrations. The same Pixiv login and access rules apply.
+
+On Web, macOS, Linux and Windows, select Author within Pixiv to search for creators. Searching by nickname requires signing in to Pixiv. You can look up a numeric UID or paste a public profile link without signing in. Select an author on a work’s details page to open the matching tab and browse pages of illustrations, manga or novels. On existing installations, review the Pixiv update under Sites.
 
 Rule34Video opens on the ratings chart. You can also browse the latest or most popular videos, or explore by category.
 

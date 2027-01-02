@@ -1,8 +1,9 @@
-// 仅为清单声明的公开页面和图片执行同源 GET 或 HEAD。在独立的无痕环境中读取限长响应。
+// 公开页面和图片只接受同源 GET 或 HEAD。声明的确认表单仅在独立无痕页面内提交。
 // 明确请求 HTML 时允许加载无脚本主文档，其余请求由本地空白文档使用 fetch 读取。
 // 先检查站点授权，再由 UI 线程创建并释放 WebView2，结果回到原有验证和图片处理流程。
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
+using Park.Core.Configuration;
 // 使用插件的域名与网络声明，仅向调用方返回受控的站点错误。
 using Park.Core.Models;
 // 沿用图片体积上限与图片域声明校验。
@@ -42,9 +43,7 @@ internal static class BrowserRead
         target.Scheme == "https" && target.IsDefaultPort && target.HostNameType == UriHostNameType.Dns &&
         target.UserInfo.Length == 0 && target.Fragment.Length == 0 &&
         PublicAddressValidator.HostInDomains(target.IdnHost, source.Domains) &&
-        (source.RawManifest["network"]?["origin"]?.ToString() is { Length: > 0 } declared
-            ? declared == target.GetLeftPart(UriPartial.Authority)
-            : source.NetworkMode == "auto") &&
+        AllowsPageOrigin(source, target, request) &&
         request.TryGetProperty("origin", out var origin) && origin.GetString() == target.GetLeftPart(UriPartial.Authority) &&
         request.TryGetProperty("mode", out var mode) && mode.GetString() == transport &&
         (!request.TryGetProperty("method", out var method) ||
@@ -57,6 +56,23 @@ internal static class BrowserRead
             headers.ValueKind == JsonValueKind.Object && !headers.EnumerateObject().Any()) &&
         (!request.TryGetProperty("followRedirects", out var redirects) || redirects.ValueKind == JsonValueKind.True) &&
         (!request.TryGetProperty("responseType", out var type) || type.GetString() == "text");
+
+    private static bool AllowsPageOrigin(SourceManifest source, Uri target, JsonElement request)
+    {
+        if (source.RawManifest["network"]?["origin"]?.ToString() is not { Length: > 0 } declared)
+            return source.NetworkMode == "auto";
+        if (declared == target.GetLeftPart(UriPartial.Authority)) return true;
+
+        // 主站不可用时，允许插件在明确声明的备用域名上独立读取公开文档。
+        // 请求 origin 仍须与目标完全一致，不能从主站跨域导航或沿用其会话。
+        return source.NetworkMode == "browser" &&
+            request.TryGetProperty("document", out var document) && document.ValueKind == JsonValueKind.True &&
+            source.Domains.Contains(target.IdnHost, StringComparer.OrdinalIgnoreCase) &&
+            Uri.TryCreate(declared, UriKind.Absolute, out var primary) &&
+            primary.Scheme == "https" && primary.IsDefaultPort && primary.UserInfo.Length == 0 &&
+            primary.GetLeftPart(UriPartial.Authority) == declared &&
+            PublicAddressValidator.HostInDomains(primary.IdnHost, source.Domains);
+    }
 
     // 外部图片域永远不使用源站 Cookie。只在请求与声明完全同源时复制当前站点可用的条目。
     public static async Task<ParkHttpResponse> GetAsync(CoreWebView2Environment env, nint parent,
@@ -405,11 +421,26 @@ internal static class BrowserRead
         Uri.TryCreate(address, UriKind.Absolute, out var next) && next.Scheme == "https" && next.IsDefaultPort &&
         next.UserInfo.Length == 0 && next.IdnHost == target.IdnHost && next.HostNameType == UriHostNameType.Dns;
 
-    // 只允许确认层的同源脚本和样式。内置声明的按钮可以在当前页更新状态，
-    // 或访问一次已核对的同源链接并返回原址。禁止子框架、接口调用、POST 和宿主桥。
+    // 只核对原生表单的提交目标，字段及确认动作仍由共享确认脚本检查和执行。
+    private static async Task<string?> BirthDateActionAsync(CoreWebView2 web, Uri target, AgeGateRule gate, CancellationToken token)
+    {
+        var rule = JsonSerializer.Serialize(gate.RawRuleJson);
+        var address = JsonSerializer.Serialize(target.AbsoluteUri);
+        var script = $"{AccessChallengeEngine.DocumentConfirmationScript}(JSON.parse({rule}), {address}, false, 'action')";
+        var state = JsonSerializer.Deserialize<string>(await web.ExecuteScriptAsync(script).WaitAsync(token));
+        if (state?.StartsWith("ACTION:", StringComparison.Ordinal) != true) return null;
+        var action = state["ACTION:".Length..];
+        return IsSameOrigin(target, action) ? action : null;
+    }
+
+    // 生日表单关闭页面脚本，仅授权宿主确认脚本触发的一次同源顶层提交。
+    // 其他确认层仍只允许 GET。禁止子框架、后台请求和宿主桥。
     private static async Task ObserveDocumentAsync(CoreWebView2 web, CoreWebView2Environment env,
         Uri target, AgeGateRule gate, IReadOnlyList<string> domains, CancellationToken token)
     {
+        var birthForm = gate is { HasBirthDate: true, HasAuto: true, IsMultiStage: false,
+            ClickSelector.Length: > 0, ReadySelector.Length: > 0 };
+        if (birthForm) web.Settings.IsScriptEnabled = false;
         web.Settings.IsWebMessageEnabled = false;
         web.Settings.IsBuiltInErrorPageEnabled = false;
         web.Settings.AreDefaultScriptDialogsEnabled = false;
@@ -420,6 +451,9 @@ internal static class BrowserRead
         SourceError? failure = null;
         var address = target.AbsoluteUri;
         var expected = address;
+        string? formAction = null;
+        var method = "GET";
+        bool jsonReply = false;
         bool complete = false;
         var redirects = 0;
         bool Current() => !invalid && !token.IsCancellationRequested && web.Source == expected;
@@ -434,57 +468,75 @@ internal static class BrowserRead
                 loaded.TrySetResult(false);
                 return;
             }
+            // 下一次导航即消耗授权。重定向只准 GET，不能通过 307/308 重发 POST。
+            method = complete && !e.IsRedirected && e.Uri == formAction ? "POST" : "GET";
+            formAction = null;
             navigation = e.NavigationId;
             expected = e.Uri;
-            requested = complete = false;
+            requested = complete = jsonReply = false;
         };
         web.FrameNavigationStarting += (_, e) => e.Cancel = true;
         web.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
         web.WebResourceRequested += (_, e) =>
         {
-            if (!invalid && !token.IsCancellationRequested && e.Request.Method == "GET" && navigation != null)
+            if (!invalid && !token.IsCancellationRequested && navigation != null)
             {
-                if (!requested && e.ResourceContext == CoreWebView2WebResourceContext.Document && e.Request.Uri == expected)
+                if (!requested && e.ResourceContext == CoreWebView2WebResourceContext.Document && e.Request.Uri == expected &&
+                    e.Request.Method == method && (method == "GET" || AppSettings.Instance.AdultConfirmed))
                 {
                     requested = true;
                     return;
                 }
-                if (requested && e.ResourceContext is CoreWebView2WebResourceContext.Script or CoreWebView2WebResourceContext.Stylesheet &&
+                if (requested && e.Request.Method == "GET" &&
+                    e.ResourceContext is CoreWebView2WebResourceContext.Script or CoreWebView2WebResourceContext.Stylesheet &&
                     IsSameOrigin(target, e.Request.Uri)) return;
             }
             e.Response = env.CreateWebResourceResponse(Stream.Null, 403, "Forbidden", "");
         };
         web.WebResourceResponseReceived += (_, e) =>
         {
-            if (e.Request.Uri != expected || e.Request.Method != "GET" || e.Response.StatusCode is >= 300 and < 400) return;
+            if (!requested || e.Request.Uri != expected || e.Request.Method != method || e.Response.StatusCode is >= 300 and < 400) return;
             var headers = e.Response.Headers;
             if (headers.Contains("cf-mitigated") && headers.GetHeader("cf-mitigated").Trim().Equals("challenge", StringComparison.OrdinalIgnoreCase))
                 invalid = true;
             else if (e.Response.StatusCode != 200)
             {
                 invalid = true;
+                if (method == "POST") return;
                 failure = new SourceError("HTTP", "站点返回 HTTP {status}",
                     new Dictionary<string, string> { ["status"] = e.Response.StatusCode.ToString() }, status: e.Response.StatusCode);
             }
-            else if (!headers.Contains("content-type") ||
-                !headers.GetHeader("content-type").Split(';')[0].Trim().Equals("text/html", StringComparison.OrdinalIgnoreCase))
-                invalid = true;
+            else
+            {
+                var mime = headers.Contains("content-type") ? headers.GetHeader("content-type").Split(';')[0].Trim() : "";
+                jsonReply = method == "POST" && mime.Equals("application/json", StringComparison.OrdinalIgnoreCase);
+                if (!jsonReply && !mime.Equals("text/html", StringComparison.OrdinalIgnoreCase)) invalid = true;
+            }
         };
         web.NavigationCompleted += (_, e) =>
         {
             if (e.NavigationId != navigation) return;
-            if (!invalid && !e.IsSuccess && e.HttpStatusCode == 0)
+            if (!invalid && !e.IsSuccess && e.HttpStatusCode == 0 && method == "GET")
                 failure = new SourceError("NETWORK", "网络请求失败");
             complete = requested && e.IsSuccess && e.HttpStatusCode == 200 && !invalid && web.Source == expected;
+            // JSON 回执不能证明确认成功，也不能指定下一个地址。回原页检查正文和 Cookie。
+            if (complete && jsonReply && !token.IsCancellationRequested) web.Navigate(address);
             loaded.TrySetResult(complete);
         };
         web.Navigate(address);
         bool Stable() => complete && Current();
-        if (await loaded.Task.WaitAsync(token) && Stable() &&
-            await AccessChallengeEngine.IsStablePageAsync(web, gate, domains, Stable, token) && Stable())
+        if (await loaded.Task.WaitAsync(token) && Stable())
         {
-            token.ThrowIfCancellationRequested();
-            return;
+            if (birthForm && AppSettings.Instance.AdultConfirmed)
+            {
+                var document = navigation;
+                var action = await BirthDateActionAsync(web, target, gate, token);
+                if (document == navigation && Stable()) formAction = action;
+            }
+            // 页面可能已经就绪。表单缺失或不符合声明时只检查就绪状态，不点击按钮。
+            var rule = birthForm && formAction == null ? gate with { HasAuto = false } : gate;
+            if (Stable() && await AccessChallengeEngine.IsStablePageAsync(web, rule, domains, Stable, token) && Stable())
+                return;
         }
         token.ThrowIfCancellationRequested();
         throw failure ?? new SourceError("CONFIRM_REQUIRED", "站点验证暂未完成");
@@ -602,11 +654,11 @@ internal static class BrowserRead
     }
 
     // 按解压后的流式字节数限制响应，不依赖可能缺失或不准确的 Content-Length。
-    private const string ReadScript = """
-        async ({url,site,image,head,follow,limit}) => {
+    internal const string ReadScript = """
+        async ({url,site,image,head,follow,limit,media,headers}) => {
           const reply = value => window.chrome.webview.postMessage(value);
           try {
-            const r = await fetch(url, {method:head?'HEAD':'GET', mode:'same-origin', credentials: site ? 'same-origin' : 'omit',
+            const r = await fetch(url, {method:head?'HEAD':'GET', mode:media?'cors':'same-origin', headers, credentials: site ? 'same-origin' : 'omit',
               redirect: follow ? 'follow' : 'error', cache:'no-store'});
             const reader = r.body?.getReader(), chunks = [];
             let size = 0;
@@ -614,12 +666,14 @@ internal static class BrowserRead
               const {value,done} = await reader.read();
               if (done) break;
               size += value.length;
-              if (size > limit) { reader.cancel(); reply({oversized:true}); return; }
+              if (size > limit) { reader.cancel(); reply(media ? {error:'LIMIT'} : {oversized:true}); return; }
               chunks.push(value);
             }
             const blob = new Blob(chunks);
-            const send = body => reply({url:r.url, status:r.status, type:r.headers.get('content-type'), challenge:r.headers.get('cf-mitigated'), body});
-            if (!image) { send(await blob.text()); return; }
+            const send = body => reply(media
+              ? {url:r.url, status:r.status, headers:{'content-type':r.headers.get('content-type')}, bodyBase64:body}
+              : {url:r.url, status:r.status, type:r.headers.get('content-type'), challenge:r.headers.get('cf-mitigated'), body});
+            if (!image && !media) { send(await blob.text()); return; }
             if (!r.ok) { send(''); return; }
             const file = new FileReader();
             file.onload = () => send(file.result.split(',')[1]);

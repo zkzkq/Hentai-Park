@@ -75,11 +75,18 @@ export class ProgressIndex {
     const data = event.payload;
     // Manual read-state changes share the event type but do not replace the last position.
     if (!data || typeof data.source !== 'string' || typeof data.workId !== 'string' ||
-        !('position' in data) || !('page' in data) || !Number.isFinite(Date.parse(event.createdAt ?? ''))) return false;
+        (data.visit !== true && (!('position' in data) || !('page' in data))) ||
+        !Number.isFinite(Date.parse(event.createdAt ?? ''))) return false;
     if (event.eventId) {
       if (this.seen.has(event.eventId)) return true;
       this.seen.add(event.eventId);
       if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
+    }
+    // A detail visit reorders history without changing the card's resume position.
+    if (data.visit === true) {
+      this.shareRead(undefined);
+      window.dispatchEvent(new CustomEvent('hp:progress'));
+      return true;
     }
     const change: Change = {
       source: data.source, workId: data.workId,

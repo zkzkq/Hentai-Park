@@ -1,9 +1,11 @@
+import {hrefFor} from './app/app-context.js';
+import {openFromList} from './playback-list.js';
 import { useEffect, useMemo, useState } from 'react';
 import { AdaptiveSheet, EmptyState, StatusMessage, showToast } from '@hentai-park/design-system';
 import { ApiError, expiredCursor, allPages, api, type ApiWork, type RankingItem, type Source } from './api.js';
 import { DiscoveryTitle } from './discovery-translation.js';
 import { useChoiceLabel } from './language-tools.js';
-import { categoryLabels } from './browse-ui.js';
+import { categoryLabels, hiddenDomains, visibleSource } from './browse-ui.js';
 import { CoverImage } from './cover-image.js';
 import {
   detailPreferenceKey,
@@ -67,6 +69,7 @@ function useRankingQuery<T>(load: (signal: AbortSignal) => Promise<T>, identity:
   }, [identity, attempt]);
   return { ...state, retry: () => setAttempt((value) => value + 1) };
 }
+
 
 function jump(event: React.MouseEvent, href: string, navigate: (to: string) => void) {
   if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
@@ -209,10 +212,13 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
 
   const sources = useRankingQuery(() => allPages(api.sources), 'sources:' + revision);
 
+  const visibleSites = useMemo(() => prefs.ready
+    ? (sources.data ?? []).filter(item => visibleSource(item, prefs.settings)) : [],
+    [sources.data, prefs.ready, prefs.settings.hiddenDomains, prefs.settings.homeSourceDomains]);
   const allBoards = useMemo<BoardEntry[]>(() => {
     const commercial: BoardEntry[] = [];
     const community: BoardEntry[] = [];
-    for (const src of sources.data ?? []) {
+    for (const src of visibleSites) {
       if (src.installed === false || !src.enabled || !Array.isArray(src.manifest?.rankings)) continue;
       const manifest = src.manifest ?? {};
       const sourceName = pluginText(manifest, String(manifest.name ?? src.source));
@@ -222,6 +228,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
         const key = typeof raw.key === 'string' ? raw.key : '';
         if (!key) continue;
         const category = typeof raw.category === 'string' && raw.category ? raw.category : defaultCategory;
+        if (hiddenDomains(prefs.settings).includes(category)) continue;
         const section = typeof raw.section === 'string' && raw.section ? raw.section : (rankingOnly ? 'market' : 'site');
         const kind = typeof raw.kind === 'string' && raw.kind ? raw.kind : 'work';
         if (!(SECTION_ORDER as readonly string[]).includes(section) || !(KIND_ORDER as readonly string[]).includes(kind)) continue;
@@ -246,7 +253,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
       }
     }
     return [...commercial, ...community];
-  }, [sources.data]);
+  }, [visibleSites, prefs.settings.hiddenDomains]);
 
   const categories = useMemo(() => {
     const order = Array.isArray(prefs.settings.domainOrder) ? (prefs.settings.domainOrder as string[]) : [];
@@ -289,13 +296,13 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
   const activeCategory = activeBoard?.category || categoryParam || '';
 
   const searchSites = useMemo(
-    () => (activeCategory ? rankingSearchChoices(sources.data ?? [], activeCategory, prefs.settings.homeSourceOrder) : []),
-    [sources.data, activeCategory, prefs.settings.homeSourceOrder],
+    () => (activeCategory ? rankingSearchChoices(visibleSites, activeCategory, prefs.settings.homeSourceOrder) : []),
+    [visibleSites, activeCategory, prefs.settings.homeSourceOrder],
   );
   const searchTarget = rankingTarget(prefs.settings[preferenceKey(activeCategory)], searchSites);
   const detailSites = useMemo(
-    () => (activeCategory ? rankingDetailChoices(sources.data ?? [], activeCategory, activeSource) : []),
-    [sources.data, activeCategory, activeSource],
+    () => (activeCategory ? rankingDetailChoices(visibleSites, activeCategory, activeSource) : []),
+    [visibleSites, activeCategory, activeSource],
   );
   const detailPrefRaw = activeCategory ? prefs.settings[detailPreferenceKey(activeCategory)] : '';
   const detailPref = typeof detailPrefRaw === 'string' && detailSites.some((s) => s.source === detailPrefRaw) ? detailPrefRaw : '';
@@ -361,6 +368,8 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
     [allItems, showBlocked],
   );
   const hiddenCount = Math.max(0, allItems.length - visibleItems.length);
+  const playbackRows = visibleItems.flatMap(item => item.kind === 'work' && item.workId ?
+    [{source: item.source, workId: item.workId, category: activeCategory, blocked: item.blocked}] : []);
 
   const selectBoard = (entry: BoardEntry) => {
     if (prefs.ready) {
@@ -424,7 +433,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
         {allBoards.length > 0 && <div className="page-header-actions">
           <button
             type="button"
-            className={`chip icon-chip ${showBlocked ? 'active' : ''}`}
+            className={`chip icon-chip ranking-header-btn ${showBlocked ? 'active' : ''}`}
             aria-label={t(showBlocked ? '隐藏已屏蔽内容' : '显示已屏蔽内容')}
             title={t(showBlocked ? '隐藏已屏蔽内容' : '显示已屏蔽内容')}
             aria-pressed={showBlocked}
@@ -435,10 +444,11 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
             }}
           >
             <EyeIcon visible={showBlocked} />
+            <span className="ranking-action-label">{t(showBlocked ? '隐藏已屏蔽内容' : '显示已屏蔽内容')}</span>
           </button>
           <button
             type="button"
-            className="chip icon-chip"
+            className="chip icon-chip ranking-header-btn"
             aria-label={t('刷新')}
             title={t('刷新')}
             onClick={() => {
@@ -447,16 +457,18 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
             }}
           >
             <RefreshIcon />
+            <span className="ranking-action-label">{t('刷新')}</span>
           </button>
           <button
             type="button"
-            className="chip icon-chip"
+            className="chip icon-chip ranking-header-btn"
             aria-label={t('排行榜配置')}
             title={t('排行榜配置')}
             disabled={!categories.length}
             onClick={() => setConfigOpen(true)}
           >
             <SettingsIcon />
+            <span className="ranking-action-label">{t('排行榜配置')}</span>
           </button>
         </div>}
       </section>
@@ -482,151 +494,185 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
         />
       ) : null}
 
-      {activeBoard ? (
-        <section className="ranking-controls" aria-label={t('榜单条件')}>
-          <label className="ranking-field">
-            <span>{t('分类')}</span>
+      {activeBoard ? (() => {
+        const optionItems = optionState.data?.items ?? [];
+        const isComplexOption = (type: string | undefined) =>
+          type === 'multi' || type === 'switch' || type === 'text' || type === 'number';
+        const singleInlineOption =
+          optionItems.length === 1 && !isComplexOption(optionItems[0]!.type) ? optionItems[0]! : undefined;
+        const showSecondaryBand = optionItems.length > 0 && !singleInlineOption;
+        const renderSelectOption = (item: (typeof optionItems)[number]) => (
+          <label key={item.key} className="ranking-inline-select">
+            <span>{item.label}</span>
             <select
-              aria-label={t('分类')}
-              value={activeBoard.category}
+              aria-label={t('榜单选项：') + item.label}
+              value={String(effectiveOptions[item.key] ?? item.default ?? '')}
               onChange={(event) => {
-                const next = chooseBoard(allBoards, event.target.value);
-                if (next) selectBoard(next);
+                const selected = item.values.find((v) => String(v.value) === event.target.value);
+                const next = { ...effectiveOptions };
+                if (selected) next[item.key] = selected.value;
+                else delete next[item.key];
+                applyOptionChange(next);
               }}
             >
-              {categories.map((cat) => (
-                <option key={cat} value={cat}>
-                  {t(categoryLabels[cat] ?? cat)}
+              {item.values.map((choice) => (
+                <option key={String(choice.value)} value={String(choice.value)}>
+                  {choiceLabel(item.key, choice.label)}
                 </option>
               ))}
             </select>
           </label>
+        );
 
-          <label className="ranking-field">
-            <span>{t('来源')}</span>
-            <select
-              aria-label={t('来源')}
-              value={activeBoard.section}
-              onChange={(event) => {
-                const next = chooseBoard(allBoards, activeBoard.category, event.target.value);
-                if (next) selectBoard(next);
-              }}
-            >
-              {availableSections.map((sec) => (
-                <option key={sec} value={sec}>
-                  {sectionLabel(sec)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="ranking-field">
-            <span>{t('类型')}</span>
-            <select
-              aria-label={t('类型')}
-              value={activeBoard.kind}
-              onChange={(event) => {
-                const next = chooseBoard(allBoards, activeBoard.category, activeBoard.section, event.target.value);
-                if (next) selectBoard(next);
-              }}
-            >
-              {availableKinds.map((kind) => (
-                <option key={kind} value={kind}>
-                  {kindLabel(kind)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="ranking-field">
-            <span>{t('榜单')}</span>
-            <select
-              aria-label={t('榜单')}
-              value={activeBoard.id}
-              onChange={(event) => {
-                const next = matchingBoards.find((b) => b.id === event.target.value);
-                if (next) selectBoard(next);
-              }}
-            >
-              {matchingBoards.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.sourceName + ' · ' + entry.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          {(optionState.data?.items ?? []).map((item) => {
-            if (item.type === 'multi') {
-              const selectedList = Array.isArray(effectiveOptions[item.key])
-                ? (effectiveOptions[item.key] as Array<string | number | boolean>)
-                : [];
-              return (
-                <div key={item.key} className="ranking-multi-option">
-                  <span className="ranking-field-label">{item.label}</span>
-                  <div className="multi-pill-group">
-                    {item.values.map((choice) => {
-                      const active = selectedList.some((v) => String(v) === String(choice.value));
-                      return (
-                        <button
-                          key={String(choice.value)}
-                          type="button"
-                          className={`chip ${active ? 'active' : ''}`}
-                          aria-pressed={active}
-                          onClick={() => {
-                            const nextList = active
-                              ? selectedList.filter((v) => String(v) !== String(choice.value))
-                              : [...selectedList, choice.value];
-                            applyOptionChange({ ...effectiveOptions, [item.key]: nextList });
-                          }}
-                        >
-                          {choiceLabel(item.key, choice.label)}
-                        </button>
-                      );
-                    })}
-                  </div>
+        return (
+          <section className="ranking-controls" aria-label={t('榜单条件')}>
+            <div className="ranking-primary-bar">
+              {availableSections.length > 1 ? (
+                <div className="ranking-segmented" role="group" aria-label={t('来源')}>
+                  {availableSections.map((sec) => {
+                    const active = activeBoard.section === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        className={`ranking-segment ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          const next = chooseBoard(allBoards, activeBoard.category, sec);
+                          if (next) selectBoard(next);
+                        }}
+                      >
+                        {sectionLabel(sec)}
+                      </button>
+                    );
+                  })}
                 </div>
-              );
-            }
-            return (
-              <label key={item.key} className="ranking-field">
-                <span>{item.label}</span>
+              ) : null}
+
+              {availableKinds.length > 1 ? (
+                <div className="ranking-segmented" role="group" aria-label={t('类型')}>
+                  {availableKinds.map((kind) => {
+                    const active = activeBoard.kind === kind;
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        className={`ranking-segment ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => {
+                          const next = chooseBoard(allBoards, activeBoard.category, activeBoard.section, kind);
+                          if (next) selectBoard(next);
+                        }}
+                      >
+                        {kindLabel(kind)}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              <label className="ranking-inline-select">
+                <span>{t('分类')}</span>
                 <select
-                  aria-label={t('榜单选项：') + item.label}
-                  value={String(effectiveOptions[item.key] ?? item.default ?? '')}
+                  aria-label={t('分类')}
+                  value={activeBoard.category}
                   onChange={(event) => {
-                    const selected = item.values.find((v) => String(v.value) === event.target.value);
-                    const next = { ...effectiveOptions };
-                    if (selected) next[item.key] = selected.value;
-                    else delete next[item.key];
-                    applyOptionChange(next);
+                    const next = chooseBoard(allBoards, event.target.value);
+                    if (next) selectBoard(next);
                   }}
                 >
-                  {item.values.map((choice) => (
-                    <option key={String(choice.value)} value={String(choice.value)}>
-                      {choiceLabel(item.key, choice.label)}
+                  {categories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {t(categoryLabels[cat] ?? cat)}
                     </option>
                   ))}
                 </select>
               </label>
-            );
-          })}
 
-          {optionState.loading ? <p role="status" className="ranking-status-note">{t('正在加载榜单选项')}</p> : null}
-          {optionState.error ? (
-            <StatusMessage tone="danger" title={t('榜单选项读取失败')}>
-              {message(optionState.error)}
-              <button className="chip" type="button" onClick={optionState.retry}>
-                {t('重试榜单选项')}
-              </button>
-            </StatusMessage>
-          ) : null}
-        </section>
-      ) : null}
+              <label className="ranking-inline-select ranking-inline-board">
+                <span>{t('榜单')}</span>
+                <select
+                  aria-label={t('榜单')}
+                  value={activeBoard.id}
+                  onChange={(event) => {
+                    const next = matchingBoards.find((b) => b.id === event.target.value);
+                    if (next) selectBoard(next);
+                  }}
+                >
+                  {matchingBoards.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {entry.sourceName + ' · ' + entry.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-      {activeBoard ? (
+              {singleInlineOption ? (
+                <>
+                  <span className="ranking-divider" aria-hidden="true" />
+                  {renderSelectOption(singleInlineOption)}
+                </>
+              ) : null}
+            </div>
+
+            {showSecondaryBand ? (
+              <div className="ranking-secondary-bar" role="group" aria-label={t('筛选')}>
+                <span className="ranking-filter-label">{t('筛选')}</span>
+                <div className="ranking-secondary-controls">
+                  {optionItems.map((item) => {
+                    if (item.type === 'multi') {
+                      const selectedList = Array.isArray(effectiveOptions[item.key])
+                        ? (effectiveOptions[item.key] as Array<string | number | boolean>)
+                        : [];
+                      return (
+                        <div key={item.key} className="ranking-multi-option">
+                          <span className="ranking-field-label">{item.label}</span>
+                          <div className="multi-pill-group">
+                            {item.values.map((choice) => {
+                              const active = selectedList.some((v) => String(v) === String(choice.value));
+                              return (
+                                <button
+                                  key={String(choice.value)}
+                                  type="button"
+                                  className={`chip ${active ? 'active' : ''}`}
+                                  aria-pressed={active}
+                                  onClick={() => {
+                                    const nextList = active
+                                      ? selectedList.filter((v) => String(v) !== String(choice.value))
+                                      : [...selectedList, choice.value];
+                                    applyOptionChange({ ...effectiveOptions, [item.key]: nextList });
+                                  }}
+                                >
+                                  {choiceLabel(item.key, choice.label)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+                    return renderSelectOption(item);
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {optionState.loading ? <p role="status" className="ranking-status-note">{t('正在加载榜单选项')}</p> : null}
+            {optionState.error ? (
+              <StatusMessage tone="danger" title={t('榜单选项读取失败')}>
+                {message(optionState.error)}
+                <button className="chip" type="button" onClick={optionState.retry}>
+                  {t('重试榜单选项')}
+                </button>
+              </StatusMessage>
+            ) : null}
+          </section>
+        );
+      })() : null}
+
+      {activeBoard && (activeBoard.metric || activeCategory) ? (
         <div className="ranking-meta-bar">
-          <span className="ranking-metric">{activeBoard.metric}</span>
+          {activeBoard.metric ? <span className="ranking-metric">{activeBoard.metric}</span> : null}
           {activeCategory ? <RankingSearchPicker category={activeCategory} sites={searchSites} /> : null}
         </div>
       ) : null}
@@ -663,9 +709,11 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
             const expanded = expandedKeys.has(rowKey);
             const original = externalHref(item.url);
             const useOwnDetail = (!detailPref || detailPref === item.source) && ownCanDetail && Boolean(item.workId);
+            const work = {source: item.source, workId: item.workId ?? '', category: activeCategory};
+            const open = (url: string) => openFromList(work, playbackRows, url, navigate);
             const directDetailHref =
               item.kind === 'work' && useOwnDetail
-                ? '/work/' + [item.source, item.workId!].map(encodeURIComponent).join('/')
+                ? hrefFor(work)
                 : undefined;
             const hasDetail = item.kind === 'work' && (Boolean(directDetailHref) || detailSites.length > 0);
             const searchHref =
@@ -699,29 +747,17 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
                 <div className="ranking-body">
                   <div className="ranking-main">
                     {item.coverAuthorization ? (
-                      directDetailHref ? (
-                        <a
-                          href={directDetailHref}
-                          className={`ranking-cover ${activeCategory === 'jav' ? 'is-jav' : ''}`}
-                          onClick={(e) => jump(e, directDetailHref, navigate)}
-                          aria-label={item.title}
-                        >
-                          <CoverImage authorization={item.coverAuthorization} alt="" className="ranking-cover-img" allowUnblur={!item.coverBlurred} />
-                        </a>
-                      ) : hasDetail ? (
-                        <button
-                          type="button"
-                          className={`ranking-cover ${activeCategory === 'jav' ? 'is-jav' : ''}`}
-                          onClick={openCrossDetail}
-                          aria-label={item.title}
-                        >
-                          <CoverImage authorization={item.coverAuthorization} alt="" className="ranking-cover-img" allowUnblur={!item.coverBlurred} />
-                        </button>
-                      ) : (
-                        <div className={`ranking-cover ${activeCategory === 'jav' ? 'is-jav' : ''}`}>
-                          <CoverImage authorization={item.coverAuthorization} alt={item.title} className="ranking-cover-img" allowUnblur={!item.coverBlurred} />
-                        </div>
-                      )
+                      <div className={`ranking-cover ${activeCategory === 'jav' ? 'is-jav' : ''}`} data-blurred={item.coverBlurred}>
+                        <CoverImage authorization={item.coverAuthorization} alt={hasDetail ? '' : item.title}
+                          className="ranking-cover-img" allowUnblur sourceBlurred={item.coverBlurred} />
+                        {directDetailHref ? (
+                          <a className="ranking-cover-open" href={directDetailHref} aria-label={item.title}
+                            onClick={e => jump(e, directDetailHref, open)} />
+                        ) : hasDetail ? (
+                          <button type="button" className="ranking-cover-open" onClick={openCrossDetail}
+                            aria-label={item.title} />
+                        ) : null}
+                      </div>
                     ) : null}
 
                     <div className="ranking-info-top">
@@ -754,7 +790,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
                           <a
                             className="ranking-action"
                             href={directDetailHref}
-                            onClick={(e) => jump(e, directDetailHref, navigate)}
+                            onClick={(e) => jump(e, directDetailHref, open)}
                           >
                             {t('详情')}
                           </a>
@@ -816,8 +852,8 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
             const originForCat = allBoards.some((b) => b.sourceKey === activeSource && b.category === cat)
               ? activeSource
               : undefined;
-            const dSites = rankingDetailChoices(sources.data ?? [], cat, originForCat);
-            const sSites = rankingSearchChoices(sources.data ?? [], cat, prefs.settings.homeSourceOrder);
+            const dSites = rankingDetailChoices(visibleSites, cat, originForCat);
+            const sSites = rankingSearchChoices(visibleSites, cat, prefs.settings.homeSourceOrder);
             const dKey = detailPreferenceKey(cat);
             const sKey = preferenceKey(cat);
             const dVal = typeof prefs.settings[dKey] === 'string' && dSites.some((s) => s.source === prefs.settings[dKey])
@@ -833,7 +869,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
                     <span>{t('详情站点')}</span>
                     <select
                       value={dVal}
-                      disabled={!prefs.ready || prefs.busy}
+                      disabled={!prefs.ready}
                       onChange={(e) => void prefs.save({ [dKey]: e.target.value })}
                     >
                       <option value="">{t('源站优先')}</option>
@@ -848,7 +884,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
                     <span>{t('搜索站点')}</span>
                     <select
                       value={sVal}
-                      disabled={!prefs.ready || prefs.busy}
+                      disabled={!prefs.ready}
                       onChange={(e) => void prefs.save({ [sKey]: e.target.value })}
                     >
                       <option value="">{t('全部')}</option>
@@ -873,7 +909,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
           category={resolving.category}
           origin={resolving.origin}
           pinned={resolving.pinned}
-          candidates={rankingDetailChoices(sources.data ?? [], resolving.category, resolving.origin)}
+          candidates={rankingDetailChoices(visibleSites, resolving.category, resolving.origin)}
           navigate={navigate}
           onClose={() => setResolving(null)}
         />

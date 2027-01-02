@@ -24,7 +24,7 @@ export const settingsSectionTitles = {
   reading: '阅读',
   playback: '播放设置',
   shortVideo: '短视频',
-  tavern: '模型连接设置',
+  tavern: 'AI 服务设置',
   shelf: '收藏与下载',
   search: '搜索与翻译',
   network: '网络',
@@ -40,14 +40,16 @@ export type Route = { path: string; label: string; href?: string };
 export const routes: Route[] = [
   { path: '/discover', label: '发现' },
   { path: '/search', label: '搜索' },
+  { path: '/sites', label: '内容站点' },
+  { path: '/rankings', label: '排行榜' },
   { path: '/library', label: '收藏' },
+  { path: '/history', label: '历史' },
   { path: '/downloads', label: '下载' },
   { path: '/subscriptions', label: '订阅' },
-  { path: '/history', label: '历史' },
+  { path: '/reverse-search', label: '图片反搜' },
   { path: '/tavern', label: '酒馆' },
-  { path: '/sites', label: '内容站点' },
-  { path: '/settings', label: '设置' },
   { path: '/sources', label: '站点管理' },
+  { path: '/settings', label: '设置' },
 ];
 
 export function searchSelectionQuery(params: URLSearchParams) {

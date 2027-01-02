@@ -141,14 +141,14 @@ internal fun AuthorVideos(store: ProgressStore, prefs: ReaderPreferences, source
                                 collection != null -> ParkTool(prefs.tr("取消"), R.drawable.close_action) { collection?.cancel() }
                                 loaded == false -> ParkTool(prefs.tr("重试"), R.drawable.refresh_action) { attempt++ }
                                 failure != null -> ParkTool(prefs.tr("重试"), R.drawable.refresh_action) { collect(shouldPlay, retry = true) }
-                                saved == null -> Button(enabled = loaded == true, onClick = { collect(true) }) {
+                                saved == null -> ParkButton(enabled = loaded == true, onClick = { collect(true) }) {
                                     Icon(painterResource(R.drawable.play_action), contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
                                     Text(prefs.tr("播放全部"))
                                 }
                             }
                             if (collection == null && saved != null) {
-                                Button(onClick = {
+                                ParkButton(onClick = {
                                     privacyGeneration = prefs.privacyGeneration.takeUnless { prefs.incognito }
                                     player = saved
                                 }) {
@@ -202,8 +202,11 @@ internal fun SavedAuthorPlaylists(store: ProgressStore, prefs: ReaderPreferences
         when {
             loaded == null -> PageLoading()
             loaded == false -> Failure("加载失败", prefs::tr) { attempt++ }
-            visible.isEmpty() -> Text(prefs.tr("没有播放列表"), Modifier.padding(16.dp))
             else -> LazyColumn(state = listState) {
+                if (visible.isEmpty()) item {
+                    LibraryEmptyState(prefs, R.drawable.playlist_play, "没有播放列表",
+                        "在作者视频页点“播放全部”，保存的列表会显示在这里。")
+                }
                 itemsIndexed(visible, key = { _, row -> JSONArray().put(row.source).put(row.url).toString() }) { _, row ->
                     ListItem(headlineContent = { Text(row.author) }, supportingContent = { PlaylistPosition(store, prefs, row, refreshKey) },
                         leadingContent = { Icon(painterResource(R.drawable.playlist_play), contentDescription = null) },

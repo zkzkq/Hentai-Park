@@ -28,15 +28,26 @@ internal static class DetailThumbnails
         CancellationTokenSource? pending = null;
         var section = new StackPanel { Spacing = 8 };
         var settings = AppSettings.Instance;
-        var header = new Grid();
+        var header = new Grid { ColumnSpacing = 12 };
         header.ColumnDefinitions.Add(new ColumnDefinition());
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.Children.Add(new TextBlock { Text = L.Tr("页面预览"), FontSize = 18, VerticalAlignment = VerticalAlignment.Center });
-        var columns = new ComboBox { ItemsSource = Enumerable.Range(2, 7).ToArray(), SelectedItem = settings.PreviewColumns };
-        AutomationProperties.SetName(columns, L.Tr("每行预览数"));
-        ToolTipService.SetToolTip(columns, L.Tr("每行预览数"));
-        Grid.SetColumn(columns, 1);
-        header.Children.Add(columns);
+        var heading = ParkKit.SerifHeader(L.Tr("页面预览"), 18);
+        heading.VerticalAlignment = VerticalAlignment.Center;
+        header.Children.Add(heading);
+        var columns = new ComboBox { ItemsSource = Enumerable.Range(2, 7).ToArray(), SelectedItem = settings.PreviewColumns, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(columns, L.Tr("详情页每行预览图数"));
+        ToolTipService.SetToolTip(columns, L.Tr("详情页每行预览图数"));
+        var columnBar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                new TextBlock { Text = L.Tr("详情页每行预览图数"), FontSize = 12.5, Foreground = ParkTheme.Current.OnSurfaceVariant, VerticalAlignment = VerticalAlignment.Center },
+                columns,
+            },
+        };
+        Grid.SetColumn(columnBar, 1);
+        header.Children.Add(columnBar);
         section.Children.Add(header);
         var grid = new Grid { ColumnSpacing = 8, RowSpacing = 10 };
         void Place(FrameworkElement tile, int index)
@@ -59,25 +70,52 @@ internal static class DetailThumbnails
             if (columns.SelectedItem is int count) { settings.PreviewColumns = count; Reflow(count); }
         };
         section.Children.Add(grid);
+        const int initialCount = 8;
+        const int batchSize = 20;
         var next = 0;
         var more = ParkKit.TonalButton(L.Tr("加载更多预览"));
-        section.Children.Add(more);
+        var collapse = ParkKit.TonalButton(L.Tr("收起"));
+        var actions = new FlowWrapPanel { BalanceActions = true, HorizontalSpacing = 8, VerticalSpacing = 8 };
+        actions.Children.Add(more);
+        actions.Children.Add(collapse);
+        section.Children.Add(actions);
 
-        void Append()
+        void UpdateActions()
         {
-            var end = Math.Min(previews.Count, next + (next == 0 ? 20 : 40));
+            more.Visibility = next < previews.Count || remote ? Visibility.Visible : Visibility.Collapsed;
+            collapse.Visibility = next > initialCount ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        void Append(int count)
+        {
+            var end = Math.Min(previews.Count, next + count);
             while (next < end)
             {
                 var index = previews[next].Index ?? next;
                 var entry = previews[next++];
                 var label = ((long)index + 1).ToString();
-                var image = new Image { MaxHeight = 208, Stretch = Stretch.Uniform };
+                var image = new Image { Stretch = Stretch.Uniform };
+                var frame = new AspectBox
+                {
+                    Aspect = 0.7,
+                    FallbackWidth = 120,
+                    MinBoxHeight = 48,
+                    MaxBoxHeight = 208,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Children = { image },
+                };
                 var content = new StackPanel { Spacing = 3 };
-                content.Children.Add(image);
-                content.Children.Add(new TextBlock { Text = label, HorizontalAlignment = HorizontalAlignment.Center });
-                var button = new Button { Content = content, Padding = new Thickness(2),
-                    HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-                button.SizeChanged += (_, _) => image.Height = Math.Clamp((button.ActualWidth - 6) / .7, 48, 208);
+                content.Children.Add(frame);
+                content.Children.Add(new TextBlock { Text = label, FontFamily = ParkTheme.MonoFont, FontSize = 12, Foreground = ParkTheme.Current.OnSurfaceVariant, HorizontalAlignment = HorizontalAlignment.Center });
+                var button = new Button
+                {
+                    Style = ParkTheme.SharedStyle("ParkCardButtonStyle"),
+                    Content = content,
+                    Padding = new Thickness(4),
+                    CornerRadius = new CornerRadius(8),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                };
                 AutomationProperties.SetName(button, L.Tr("页面预览") + " " + label);
                 button.Click += (_, _) => open(index);
                 BitmapBounds? crop=entry.Width>0&&entry.Height>0?new BitmapBounds{X=(uint)entry.X,Y=(uint)entry.Y,Width=(uint)entry.Width,Height=(uint)entry.Height}:null;
@@ -85,19 +123,16 @@ internal static class DetailThumbnails
                 Place(button, grid.Children.Count);
                 grid.Children.Add(button);
             }
-            more.Visibility = next < previews.Count || remote ? Visibility.Visible : Visibility.Collapsed;
+            UpdateActions();
         }
-        bool manualStarted = false;
-        bool needsRetry = false;
-        ScrollViewer? viewport = null;
 
         async Task LoadMoreAsync()
         {
-            if (next < previews.Count) { Append(); return; }
+            if (next < previews.Count) { Append(batchSize); return; }
             if (!remote || pending != null) return;
             using var request = new CancellationTokenSource();
             pending = request;
-            more.IsEnabled = false;
+            more.IsEnabled = collapse.IsEnabled = false;
             try
             {
                 var batch = await AppHost.Instance.Sources.ReadThumbnailPageAsync(detail, page + 1, request.Token, review);
@@ -106,59 +141,35 @@ internal static class DetailThumbnails
                 previews.AddRange(batch.Items.Where(p => p.Index is int i ? indices.Add(i) : tiles.Add((p.Url, p.X, p.Y))));
                 if (batch.HasNext && previews.Count == count)
                 {
-                    needsRetry = true;
-                    more.Content = L.Tr("重试");
+                    ParkKit.SetTonalButtonLabel(more, L.Tr("重试"));
                     return;
                 }
                 page++;
                 remote = batch.HasNext;
-                more.Content = L.Tr("加载更多预览");
-                Append();
+                ParkKit.SetTonalButtonLabel(more, L.Tr("加载更多预览"));
+                Append(batchSize);
             }
             catch (OperationCanceledException) when (request.IsCancellationRequested) { }
             catch
             {
                 if (!request.IsCancellationRequested)
-                {
-                    needsRetry = true;
-                    more.Content = L.Tr("重试");
-                }
+                    ParkKit.SetTonalButtonLabel(more, L.Tr("重试"));
             }
-            finally { pending = null; more.IsEnabled = true; }
+            finally { pending = null; more.IsEnabled = collapse.IsEnabled = true; }
         }
 
-        async void OnScroll(object? sender, ScrollViewerViewChangedEventArgs args)
+        section.Unloaded += (_, _) => pending?.Cancel();
+        more.Click += async (_, _) => await LoadMoreAsync();
+        collapse.Click += (_, _) =>
         {
-            if (args.IsIntermediate || !manualStarted || needsRetry || pending is not null ||
-                viewport is null || more.Visibility != Visibility.Visible) return;
-            var top = more.TransformToVisual(viewport).TransformPoint(default).Y;
-            if (top >= -more.ActualHeight && top <= viewport.ActualHeight)
-                await LoadMoreAsync();
-        }
-
-        section.Loaded += (_, _) =>
-        {
-            for (DependencyObject? parent = VisualTreeHelper.GetParent(section); parent is not null; parent = VisualTreeHelper.GetParent(parent))
-            {
-                if (parent is not ScrollViewer scroll) continue;
-                viewport = scroll;
-                scroll.ViewChanged += OnScroll;
-                break;
-            }
+            while (next > initialCount) grid.Children.RemoveAt(--next);
+            Reflow(grid.ColumnDefinitions.Count);
+            ParkKit.SetTonalButtonLabel(more, L.Tr("加载更多预览"));
+            UpdateActions();
+            more.Focus(FocusState.Programmatic);
+            header.StartBringIntoView();
         };
-        section.Unloaded += (_, _) =>
-        {
-            pending?.Cancel();
-            if (viewport is not null) viewport.ViewChanged -= OnScroll;
-            viewport = null;
-        };
-        more.Click += async (_, _) =>
-        {
-            manualStarted = true;
-            needsRetry = false;
-            await LoadMoreAsync();
-        };
-        Append();
+        Append(initialCount);
         return section;
     }
 }

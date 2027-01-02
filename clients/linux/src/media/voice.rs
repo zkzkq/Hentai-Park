@@ -31,14 +31,30 @@ impl Captions {
         });
         caption.label.set_wrap(true);
         caption.label.set_selectable(true);
-        body.append(&caption.label);
+        caption.label.set_xalign(0.0);
+        caption.label.set_valign(gtk::Align::Center);
+        let caption_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .min_content_height(52)
+            .max_content_height(52)
+            .propagate_natural_height(false)
+            .hexpand(true)
+            .child(&caption.label)
+            .build();
+        let caption_strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        caption_strip.add_css_class("park-caption-strip");
+        caption_strip.set_size_request(-1, 56);
+        caption_strip.append(&caption_scroll);
         let off = app.tr("关");
         let labels: Vec<_> = std::iter::once(off.as_str())
             .chain(tracks.iter().map(|(_, s)| s.as_str()))
             .collect();
         let select = gtk::DropDown::from_strings(&labels);
         select.set_tooltip_text(Some(&app.tr("字幕")));
-        body.append(&select);
+        select.set_valign(gtk::Align::Center);
+        caption_strip.append(&select);
+        body.append(&caption_strip);
         let (app, key, origin) = (app.clone(), key.clone(), origin.clone());
         let owner = Rc::downgrade(&caption);
         select.connect_selected_notify(move |select| {
@@ -415,22 +431,26 @@ fn render(
     filters.set_margin_bottom(8);
     filters.set_visible(!rows.is_empty());
     list.append(&filters);
-    let album_tracks = Rc::new(
-        rows.iter()
-            .filter(|v| matches!(v["type"].as_str(), Some("audio" | "video")))
-            .map(|v| {
-                (
-                    ChapterKey {
-                        source: source.clone(),
-                        work_id: work.clone(),
-                        chapter_id: text(v, "id"),
-                    },
-                    text(v, "name"),
-                    captions(v, &rows),
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
+    let mut by_folder: std::collections::HashMap<Option<&str>, Vec<player::Track>> =
+        Default::default();
+    for item in rows
+        .iter()
+        .filter(|v| matches!(v["type"].as_str(), Some("audio" | "video")))
+    {
+        by_folder.entry(item["parent"].as_str()).or_default().push((
+            ChapterKey {
+                source: source.clone(),
+                work_id: work.clone(),
+                chapter_id: text(item, "id"),
+            },
+            text(item, "name"),
+            captions(item, &rows),
+        ));
+    }
+    let albums: std::collections::HashMap<_, _> = by_folder
+        .into_iter()
+        .map(|(key, tracks)| (key, Rc::new(tracks)))
+        .collect();
     let mut entries = Vec::new();
     let mixed =
         rows.iter().any(|n| n["type"] == "video") && rows.iter().any(|n| n["type"] == "audio");
@@ -486,14 +506,16 @@ fn render(
                 });
             }
             Some("audio" | "video") => {
-                let tracks = album_tracks.clone();
+                let tracks = albums
+                    .get(&row["parent"].as_str())
+                    .cloned()
+                    .unwrap_or_default();
                 let subs = captions(row, &rows);
                 button.connect_clicked(move |_| {
                     if let Some(w) = target.upgrade() {
                         if let Some(index) = tracks
                             .iter()
                             .position(|t| t.0.chapter_id == key.chapter_id)
-                            .filter(|_| tracks.len() > 1)
                         {
                             player::open_album(
                                 &w,
@@ -750,11 +772,14 @@ fn connect_frames(
     buttons: Vec<gtk::Button>,
 ) {
     let sequence = Rc::new(Sequence {
+        actions: None,
+        works: Default::default(),
         changed: None,
         app,
         frames: RefCell::new(frames),
         next: RefCell::new(None),
         automatic: false,
+        vertical: false,
     });
     for (index, button) in buttons.into_iter().enumerate() {
         let sequence = sequence.clone();

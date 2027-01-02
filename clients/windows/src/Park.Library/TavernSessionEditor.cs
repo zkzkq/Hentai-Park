@@ -14,6 +14,7 @@ public sealed class TavernSessionEditor:IDisposable
     readonly TavernChat temporary;readonly WindowProgress store;
     public string Document{get;private set;}
     public string Id => id;
+    public bool IsPrivate => !privacy.Enabled;
     internal TavernSessionEditor(string id,AppSettings.PlaybackHistoryScope privacy,TavernChat temporary,WindowProgress store){
         this.id=id;this.privacy=privacy;this.temporary=temporary;this.store=store;Document=temporary.Document();
     }

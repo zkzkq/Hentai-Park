@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
 import { api, ApiError, expiredCursor, type ApiWork } from './api.js';
+import type { PlaybackSearch } from './playback-list.js';
 import { t } from './i18n.js';
 import { computeBatchAspect } from './browse-ui.js';
 
@@ -14,12 +15,14 @@ type Feed = {
   seen: Set<string>;
   lastPage: number;
   cardPages: Map<string, number>;
+  pageCursors: Map<number, string | undefined>;
   empty: number;
 };
 
 export function appendPage(previous: Feed | undefined, page: Page, cursor: string | undefined,
   matches: (work: ApiWork) => boolean, manual: boolean, number = (previous?.lastPage ?? 0) + 1): Feed {
   const cardPages = new Map(previous?.cardPages);
+  const pageCursors = new Map(previous?.pageCursors).set(number, cursor);
   const visited = new Set(previous?.visited);
   if (cursor) visited.add(cursor);
   if (page.page.nextCursor && visited.has(page.page.nextCursor)) throw new Error(t('分页链接重复，请重试重新加载。'));
@@ -42,7 +45,7 @@ export function appendPage(previous: Feed | undefined, page: Page, cursor: strin
     else sections[i] = {...sections[i], items: [...sections[i].items, ...items]};
   }
   const items = [...(previous?.items ?? []), ...page.items.filter(accept)];
-  return { items, sections, visited, seen, cardPages, lastPage: number, cursor: page.page.nextCursor,
+  return { items, sections, visited, seen, cardPages, pageCursors, lastPage: number, cursor: page.page.nextCursor,
     aspect: previous?.aspect ?? (visible.length ? computeBatchAspect(visible) : undefined),
     empty: visible.length ? 0 : 1 + (manual ? 0 : previous?.empty ?? 0) };
 }
@@ -58,12 +61,12 @@ window.addEventListener('hp:browse-invalidated', event => {
 });
 
 export function useSourceFeed(query: Query, enabled: boolean, automatic: boolean, privateMode: boolean,
-  version: number, dates: string, matches: (work: ApiWork) => boolean) {
+  version: number, dates: string, matches: (work: ApiWork) => boolean, search?: PlaybackSearch) {
   const sentinelRef = useRef<HTMLDivElement>(null);
   const [, redraw] = useReducer(n => n + 1, 0);
-  const key = JSON.stringify([query, dates]);
+  const key = JSON.stringify([query, dates, search]);
   const entry = useMemo<Entry>(() => {
-    const saved = enabled && !privateMode && tabs.get(query.source)?.get(key);
+    const saved = enabled && !search && !privateMode && tabs.get(query.source)?.get(key);
     return saved && Date.now() - saved.touched < 9 * 60_000 ? saved : { touched: Date.now() };
   }, [key, enabled, privateMode, version]);
 
@@ -93,7 +96,9 @@ export function useSourceFeed(query: Query, enabled: boolean, automatic: boolean
       const traversed = new Set(resume?.visited);
       if (resume?.cursor) traversed.add(resume.cursor);
       for (let number = (resume?.lastPage ?? prior?.lastPage ?? 0) + 1; ; number++) {
-        const page = await api.works({...query, cursor: cursor ?? undefined}, request.signal).catch(error => {
+        // Search cursors are bound to the original search and must never restart a site feed.
+        const page = search ? await api.search({...search, cursor: cursor ?? undefined}, request.signal)
+          : await api.works({...query, cursor: cursor ?? undefined}, request.signal).catch(error => {
           if (!cursor || !expiredCursor(error) || request.signal.aborted) throw error;
           entry.expired = true;
           prior = undefined;
@@ -140,7 +145,7 @@ export function useSourceFeed(query: Query, enabled: boolean, automatic: boolean
 
   useLayoutEffect(() => {
     if (!enabled) return;
-    if (!privateMode) {
+    if (!privateMode && !search) {
       const entries = tabs.get(query.source) ?? new Map<string, Entry>();
       entries.delete(key);
       entries.set(key, entry);
@@ -148,7 +153,7 @@ export function useSourceFeed(query: Query, enabled: boolean, automatic: boolean
       tabs.delete(query.source);
       tabs.set(query.source, entries);
       if (tabs.size > 16) tabs.delete(tabs.keys().next().value!);
-    } else tabs.delete(query.source);
+    } else if (privateMode) tabs.delete(query.source);
     if (!entry.data) void load(false);
     const frame = requestAnimationFrame(() => {
       if (entry.top !== undefined && !location.hash) window.scrollTo(0, entry.top);

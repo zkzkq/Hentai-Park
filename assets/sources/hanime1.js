@@ -98,7 +98,7 @@ Park.register({
   },
   key: 'hanime1',
   name: 'Hanime1',
-  version: '0.0.17', minAppVersion: '0.13.6',
+  version: '0.0.18', minAppVersion: '0.13.6',
   type: 'video',
   category: 'anime',
   color: '#E5355F',
@@ -110,7 +110,8 @@ Park.register({
   idPattern: '^(\\d{1,8})$',
   idExample: '408297',
   imageHeaders: { Referer: 'https://hanime1.me/' },
-  network: { mode: 'browser', origin: 'https://hanime1.me', vpnHint: true },
+  diagnostics: {speed: {method: 'feed', feed: 'ranking'}, checks: {auto: true, search: {samples: ['title', 'tag', 'author']}}},
+  network: {endpoints: [{key: 'primary', origin: 'https://hanime1.me'}], mode: 'browser', origin: 'https://hanime1.me', vpnHint: true },
   media: { mode: 'native', scope: 'session', origin: 'https://hanime1.me' },
 
   settings: [
@@ -164,7 +165,7 @@ Park.register({
 
   searchHint: '搜索作品名、标签或作者',
   searchFilters: browseFilters,
-  BASE: 'https://hanime1.me',
+  get BASE() { return this.network.origin; },
 
   genre(value) {
     const g = value === '@setting' || value === undefined ? this.config.genre : value;

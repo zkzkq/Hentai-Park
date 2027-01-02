@@ -26,7 +26,7 @@ function TagName({ tag }: { tag: WorkTag }) {
 
 export function DetailTags({ tags, maxTerms, maxLength, navigate, more, authors }: {
   tags: readonly WorkTag[]; maxTerms?: number; maxLength?: number; navigate: (path: string) => void;
-  more: (tag: WorkTag) => void; authors?: React.ReactNode;
+  more: (tag: WorkTag, contextMenu?: boolean) => void; authors?: React.ReactNode;
 }) {
   const grid = useRef<HTMLDivElement>(null);
   const [stacked, setStacked] = useState(false);
@@ -78,10 +78,10 @@ export function DetailTags({ tags, maxTerms, maxLength, navigate, more, authors 
             const next = checked ? selected.filter(item => item !== term) : [...selected, term];
             return <button key={index} type="button" className="tag-choice" aria-pressed={checked}
               disabled={!checked && !fits(next)} onClick={() => setOrder(next)}>
-              {checked && <span aria-hidden="true">✓</span>}<TagName tag={tag} />
+              <TagName tag={tag} />
             </button>;
           }
-          return <span key={index} className="detail-tag action-tag" onContextMenu={event => {event.preventDefault(); more(tag);}}>
+          return <span key={index} className="detail-tag action-tag" onContextMenu={event => {event.preventDefault(); more(tag, true);}}>
             {canSearchTag(tag) ? <>
               <a className="action-tag-link" href={tagHref(tag)} onClick={event => navigateClick(event, navigate, tagHref(tag))}><TagName tag={tag} /></a>
               <button type="button" className="action-tag-more" aria-label={t('更多') + ' · ' + tag.label} onClick={() => more(tag)}>…</button>
@@ -94,7 +94,7 @@ export function DetailTags({ tags, maxTerms, maxLength, navigate, more, authors 
 }
 
 export function DetailTagActions({tag, subscribable, navigate, close}: {
-  tag: WorkTag; subscribable: boolean; navigate: (path: string) => void; close: () => void;
+  tag: WorkTag; subscribable: boolean; navigate?: (path: string) => void; close: () => void;
 }) {
   const locale = useLanguage();
   const local = useTagTranslation(tag);
@@ -133,7 +133,7 @@ export function DetailTagActions({tag, subscribable, navigate, close}: {
   }, t('已添加更新订阅'));
   return <AdaptiveSheet open title={rule} closeLabel={t('关闭')} onClose={close}>
     <div className="action-row">
-      {canSearchTag(tag) && <a className="primary-link" href={tagHref(tag)}
+      {navigate && canSearchTag(tag) && <a className="primary-link" href={tagHref(tag)}
         onClick={event => {close(); navigateClick(event, navigate, tagHref(tag));}}>{t('搜索此标签')}</a>}
       <button type="button" className="chip" disabled={busy} onClick={() => void copy(tag.label)}>{t('复制')}</button>
       <button type="button" className="chip" disabled={busy} onClick={() => {setError(''); setAttempt(value => value + 1);}}>

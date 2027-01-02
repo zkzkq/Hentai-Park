@@ -1,6 +1,5 @@
 package com.hentaipark.hentai_park
 
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
 import androidx.activity.compose.BackHandler
@@ -18,17 +17,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -52,6 +46,7 @@ internal fun CaptureButton(
     title: String,
     prefs: ReaderPreferences,
     tint: Color? = null,
+    filled: Boolean = false,
 ) {
     val context = LocalContext.current
     val running by LiveCaptureService.busy.collectAsState()
@@ -64,23 +59,34 @@ internal fun CaptureButton(
             showParkToast(context, prefs.tr("录制失败，已保存已有内容"))
         }
     }
-    IconButton(
-        enabled = !stopping,
-        onClick = {
-            if (active) {
-                stopping = true
-                LiveCaptureService.stop(context, source, work)
-            } else {
-                LiveCaptureService.start(context, source, work, title, prefs.tr("正在录制"))
-                showParkToast(context, prefs.tr("已开始录制，可在下载页管理"))
-            }
-        },
-    ) {
-        Icon(
-            painterResource(if (active) R.drawable.stop_circle else R.drawable.record_action),
-            contentDescription = prefs.tr(if (active) "停止录制" else "开始录制"),
-            tint = if (active) MaterialTheme.colorScheme.error else tint ?: LocalContentColor.current,
-        )
+    val onClick = {
+        if (active) {
+            stopping = true
+            LiveCaptureService.stop(context, source, work)
+        } else {
+            LiveCaptureService.start(context, source, work, title, prefs.tr("正在录制"))
+            showParkToast(context, prefs.tr("已开始录制，可在下载页管理"))
+        }
+    }
+    val iconRes = if (active) R.drawable.stop_circle else R.drawable.record_action
+    val label = prefs.tr(if (active) "停止录制" else "开始录制")
+    if (filled) {
+        DetailIconButton(
+            enabled = !stopping,
+            active = active,
+            destructive = active,
+            onClick = onClick,
+        ) {
+            Icon(painterResource(iconRes), contentDescription = label)
+        }
+    } else {
+        IconButton(enabled = !stopping, onClick = onClick) {
+            Icon(
+                painterResource(iconRes),
+                contentDescription = label,
+                tint = if (active) MaterialTheme.colorScheme.error else tint ?: LocalContentColor.current,
+            )
+        }
     }
 }
 
@@ -98,8 +104,6 @@ internal fun LivePlayer(
     val activity = LocalContext.current.activity()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val appLocked = LocalAppLocked.current
-    val windowFocusCount = LocalWindowFocusCount.current
-    val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
 
     val player = remember(source, work) { createParkPlayer(context) }
@@ -121,12 +125,10 @@ internal fun LivePlayer(
     var choosingArea by remember { mutableStateOf(false) }
     var translation by rememberSaveable { mutableStateOf(PageTranslation.Default) }
     var displayMode by rememberSaveable(source, work) { mutableStateOf(VideoDisplay.Inline) }
-    val barMemory = remember(source, work) { SystemBarMemory() }
 
     val hasChat = manifest.optJSONObject("capabilities")?.optBoolean("liveChat") == true
     val vpnHint = manifest.optJSONObject("network")?.optBoolean("vpnHint") == true
     val fullscreen = displayMode != VideoDisplay.Inline
-    val multiWindow = remember(activity, configuration) { activity?.isInMultiWindowMode == true }
 
     val runningRecordings by LiveCaptureService.busy.collectAsState()
     val recordingActive = source to work in runningRecordings
@@ -152,42 +154,7 @@ internal fun LivePlayer(
     }
     BackHandler(enabled = fullscreen || back != null, onBack = leave)
 
-    // System bars & orientation for live fullscreen (exact parity with VOD fullscreen)
-    DisposableEffect(activity, displayMode, multiWindow, windowFocusCount) {
-        if (!fullscreen || activity == null) {
-            barMemory.recorded = false
-            return@DisposableEffect onDispose {}
-        }
-        val window = activity.window
-        val bars = WindowCompat.getInsetsController(window, window.decorView)
-        val portrait = displayMode == VideoDisplay.Portrait
-        val barTypes = if (portrait) WindowInsetsCompat.Type.statusBars() else WindowInsetsCompat.Type.systemBars()
-        val insets = ViewCompat.getRootWindowInsets(window.decorView)
-        val status = WindowInsetsCompat.Type.statusBars()
-        val nav = WindowInsetsCompat.Type.navigationBars()
-        if (!barMemory.recorded) {
-            barMemory.status = insets?.isVisible(status) != false
-            barMemory.navigation = insets?.isVisible(nav) != false
-            barMemory.recorded = true
-        }
-        val behavior = bars.systemBarsBehavior
-        val prevLightNav = bars.isAppearanceLightNavigationBars
-        val orientation = activity.requestedOrientation
-        if (!multiWindow) {
-            activity.requestedOrientation = if (portrait) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
-        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        bars.isAppearanceLightNavigationBars = false
-        bars.hide(barTypes)
-        onDispose {
-            if (!multiWindow) activity.requestedOrientation = orientation
-            bars.systemBarsBehavior = behavior
-            bars.isAppearanceLightNavigationBars = prevLightNav
-            if (barMemory.status) bars.show(status)
-            if (barMemory.navigation) bars.show(nav)
-        }
-    }
+    VideoWindowMode(displayMode)
 
     DisposableEffect(player, lifecycle, source, work) {
         val observer = LifecycleEventObserver { _, event ->
@@ -526,10 +493,18 @@ internal fun RecordingLibrary(
             ParkBackButton(prefs, onClick = ::up)
             ParkBarTitle(prefs.tr("录制分卷"))
         }
-        if (data?.isFailure == true) Failure("无法读取录制文件", prefs::tr) { retry++ }
-        LazyColumn {
-            items(data?.getOrNull().orEmpty(), key = { it.getString("id") }) { row ->
-                RecordingEntry(store, prefs, row, { retry++ }) { id, part -> volume = part; selected = id }
+        val rows = data?.getOrNull()
+        when {
+            data == null -> PageLoading()
+            rows == null -> Failure("无法读取录制文件", prefs::tr) { retry++ }
+            else -> LazyColumn {
+                if (rows.isEmpty()) item {
+                    LibraryEmptyState(prefs, R.drawable.record_action, "暂无录制",
+                        "在支持录制的直播中点“开始录制”，录制分卷会显示在这里。")
+                }
+                items(rows, key = { it.getString("id") }) { row ->
+                    RecordingEntry(store, prefs, row, { retry++ }) { id, part -> volume = part; selected = id }
+                }
             }
         }
     }
@@ -552,12 +527,8 @@ internal fun OfflineVideoPlayer(
     val activity = LocalContext.current.activity()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val appLocked = LocalAppLocked.current
-    val windowFocusCount = LocalWindowFocusCount.current
-    val configuration = LocalConfiguration.current
-    val multiWindow = remember(activity, configuration) { activity?.isInMultiWindowMode == true }
 
     var displayMode by rememberSaveable(asset.path) { mutableStateOf(if (pageHorizontally) VideoDisplay.Inline else VideoDisplay.Inline) }
-    val barMemory = remember { SystemBarMemory() }
     val fullscreen = displayMode != VideoDisplay.Inline
     var speed by rememberSaveable(asset.path) { mutableFloatStateOf(1f) }
     var failed by remember(asset.path) { mutableStateOf(false) }
@@ -586,41 +557,7 @@ internal fun OfflineVideoPlayer(
 
     BackHandler(enabled = fullscreen) { displayMode = VideoDisplay.Inline }
 
-    DisposableEffect(activity, displayMode, multiWindow, windowFocusCount) {
-        if (!fullscreen || activity == null) {
-            barMemory.recorded = false
-            return@DisposableEffect onDispose {}
-        }
-        val window = activity.window
-        val bars = WindowCompat.getInsetsController(window, window.decorView)
-        val portrait = displayMode == VideoDisplay.Portrait
-        val barTypes = if (portrait) WindowInsetsCompat.Type.statusBars() else WindowInsetsCompat.Type.systemBars()
-        val insets = ViewCompat.getRootWindowInsets(window.decorView)
-        val status = WindowInsetsCompat.Type.statusBars()
-        val nav = WindowInsetsCompat.Type.navigationBars()
-        if (!barMemory.recorded) {
-            barMemory.status = insets?.isVisible(status) != false
-            barMemory.navigation = insets?.isVisible(nav) != false
-            barMemory.recorded = true
-        }
-        val behavior = bars.systemBarsBehavior
-        val prevLightNav = bars.isAppearanceLightNavigationBars
-        val orientation = activity.requestedOrientation
-        if (!multiWindow) {
-            activity.requestedOrientation = if (portrait) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
-        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        bars.isAppearanceLightNavigationBars = false
-        bars.hide(barTypes)
-        onDispose {
-            if (!multiWindow) activity.requestedOrientation = orientation
-            bars.systemBarsBehavior = behavior
-            bars.isAppearanceLightNavigationBars = prevLightNav
-            if (barMemory.status) bars.show(status)
-            if (barMemory.navigation) bars.show(nav)
-        }
-    }
+    VideoWindowMode(displayMode)
 
     DisposableEffect(player, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -799,7 +736,7 @@ internal fun RecordingEntry(
         ) {
             for (i in 0 until parts.length()) {
                 val number = parts.getInt(i)
-                OutlinedButton(onClick = { play(id, number) }) {
+                ParkSecondaryButton(onClick = { play(id, number) }) {
                     Text("${prefs.tr("录制分卷")} ${number + 1}")
                 }
             }

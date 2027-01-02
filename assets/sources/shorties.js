@@ -9,10 +9,11 @@ Park.register({
     "ru": {"竖屏短视频推荐，上下滑动连续播放": "Рекомендации вертикальных видео с непрерывным просмотром свайпами", "请刷新短视频列表": "Обновите ленту коротких видео"},
     "ar": {"竖屏短视频推荐，上下滑动连续播放": "اقتراحات مقاطع عمودية مع تشغيل متواصل بالسحب لأعلى وأسفل", "请刷新短视频列表": "حدّث قائمة المقاطع القصيرة"},
   },
-  key: 'shorties', name: 'Pornhub Shorties', version: '0.0.10', minAppVersion: '0.13.6', type: 'video', category: 'shortvideo',
+  key: 'shorties', name: 'Pornhub Shorties', version: '0.0.11', minAppVersion: '0.13.6', type: 'video', category: 'shortvideo',
   color: '#FF9900', description: '竖屏短视频推荐，上下滑动连续播放', language: 'en',
   homepage: 'https://www.pornhub.com/shorties', domains: ['pornhub.com'],
-  network: {mode: 'auto', origin: 'https://www.pornhub.com', vpnHint: true},
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://www.pornhub.com'}], mode: 'auto', origin: 'https://www.pornhub.com', vpnHint: true},
   // CDN 按 Accept 返回 AVIF；显式请求已在 Android 解码验证的 JPEG。
   imageHeaders: {Referer: 'https://www.pornhub.com/', Accept: 'image/jpeg'},
   media: {mode: 'native', scope: 'session', origin: 'https://www.pornhub.com'},

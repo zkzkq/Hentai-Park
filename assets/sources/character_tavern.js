@@ -111,9 +111,10 @@
         '包含世界书': 'يتضمن كتاب عالم', '原创内容': 'محتوى أصلي',
       },
     },
-    key: 'character_tavern', name: 'Character Tavern', version: '0.0.4', minAppVersion: '0.14.0',
+    key: 'character_tavern', name: 'Character Tavern', version: '0.0.5', minAppVersion: '0.14.0',
     type: 'tavern', category: 'tavern', color: '#805F9A', description: '角色卡',
-    homepage: SITE, domains: ['character-tavern.com'], network: {vpnHint: true},
+    diagnostics: {checks: {auto: true}},
+    homepage: SITE, domains: ['character-tavern.com'], network: {endpoints: [{key: 'primary', origin: 'https://character-tavern.com'}], vpnHint: true},
     defaultFeed: 'popular', feeds: [{key: 'popular', label: '热门'}],
     searchFilters: [
       {key: 'sort', label: '排序', default: 'best', values: [

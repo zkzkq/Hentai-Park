@@ -1,9 +1,10 @@
 Park.register({
-  key: 'metadata-javdb', name: 'JavDB', version: '0.0.7', minAppVersion: '0.11.0',
+  key: 'metadata-javdb', name: 'JavDB', version: '0.0.8', minAppVersion: '0.11.0',
   type: 'video', category: 'jav', metadataOnly: true,
   description: '作品资料与磁链', homepage: 'https://javdb.com/',
   domains: ['javdb.com'],
-  network: {
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://javdb.com'}],
     mode: 'browser', origin: 'https://javdb.com', vpnHint: true,
     confirmation: {
       selector: '.over18-modal.is-active',

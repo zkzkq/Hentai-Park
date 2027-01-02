@@ -1,4 +1,5 @@
 mod game;
+mod confirmation;
 mod playback;
 pub use playback::play_web;
 mod site;
@@ -203,6 +204,7 @@ impl Host {
     }
 
     async fn read(&self, source: &str, input: Value) -> Result<Value> {
+        let start = Instant::now();
         let address = url_field(&input, "url")?;
         let origin = url_field(&input, "origin")?;
         let domains = |field: &str| -> Result<Vec<String>> {
@@ -253,6 +255,23 @@ impl Host {
         if response["status"] == 407 {
             return Err("NETWORK");
         }
+        static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
+        if confirmation::eligible(&input, &response, &address) && same_origin {
+            let step = VerificationStep(self.clone(), NEXT_STEP.fetch_add(1, Ordering::Relaxed));
+            step.set("正在处理站点确认");
+            let budget = Duration::from_millis(input["timeoutMs"].as_u64().unwrap_or(30_000).min(45_000))
+                .saturating_sub(start.elapsed() + Duration::from_secs(2));
+            let limit = if input["confirmation"]["auto"]["questionnaire"].is_object() { 24 } else { 18 };
+            if budget >= Duration::from_secs(4) {
+                let attempt = self.confirm_read(&address, &input, &jar, &step);
+                if let Ok(Ok(page)) = glib::future_with_timeout(budget.min(Duration::from_secs(limit)), attempt).await {
+                    return Ok(page);
+                }
+            }
+            // 保留初次确认页供手动处理，临时浏览器的会话不会写回。
+            response["recoveryAttempted"] = json!(true);
+            return Ok(response);
+        }
         if response["challenge"] == true
             && response["firewallBlocked"] != true
             && input["mediaSession"].is_null()
@@ -263,7 +282,6 @@ impl Host {
             && input["redirect"].as_str() != Some("error")
             && input["allowChallenge"] != false
         {
-            static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
             let step = VerificationStep(self.clone(), NEXT_STEP.fetch_add(1, Ordering::Relaxed));
             step.set("正在自动处理人机验证");
             // Execute the normal challenge page in this isolated WebKit profile,
@@ -348,21 +366,8 @@ impl Host {
             && response["url"].as_str() == Some(address.as_str())
         {
             let active = cookie_headers(&jar, &address).await?;
-            if response["hiddenGate"] == true {
-                if let Some(required) = input["confirmation"]["requiredCookies"].as_array() {
-                    if !required.iter().all(|name| {
-                        active.iter().any(|line| {
-                            line.split(';')
-                                .next()
-                                .and_then(|pair| pair.split_once('='))
-                                .is_some_and(|(key, value)| {
-                                    Some(key) == name.as_str() && !value.is_empty()
-                                })
-                        })
-                    }) {
-                        response["confirmationRequired"] = json!(true);
-                    }
-                }
+            if response["hiddenGate"] == true && !confirmation::has_cookies(&input["confirmation"], &active) {
+                response["confirmationRequired"] = json!(true);
             }
             response["cookies"] = json!(active);
         }
@@ -422,6 +427,10 @@ async fn wait_for_load(view: &WebView, load: impl FnOnce()) -> Result<bool> {
 }
 
 async fn restrict_resources(view: &WebView, domains: &[String]) -> Result<()> {
+    filter_resources(view, domains, false).await
+}
+
+async fn filter_resources(view: &WebView, domains: &[String], exact: bool) -> Result<()> {
     let mut filters = vec![json!({"trigger":{"url-filter":".*"},"action":{"type":"block"}})];
     for raw in domains {
         let bare = raw.strip_prefix("*.").unwrap_or(raw);
@@ -433,7 +442,9 @@ async fn restrict_resources(view: &WebView, domains: &[String]) -> Result<()> {
             return Err("BLOCKED");
         }
         let domain = bare.replace('.', r"\.");
-        let prefix = if raw.starts_with("*.") {
+        let prefix = if exact {
+            ""
+        } else if raw.starts_with("*.") {
             r"[a-z0-9-]+\."
         } else {
             r"([a-z0-9-]+\.)*"

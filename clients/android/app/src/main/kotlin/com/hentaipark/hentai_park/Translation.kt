@@ -38,8 +38,11 @@ internal fun TranslationTargets(prefs: ReaderPreferences, selected: Set<String>,
 }
 
 @Composable
-internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences,
-                                      submit: (List<String>) -> Unit) {
+internal fun KeywordTranslationButton(
+    original: String,
+    prefs: ReaderPreferences,
+    submit: (List<String>) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var open by remember(original) { mutableStateOf(false) }
@@ -49,8 +52,12 @@ internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences
     var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     DisposableEffect(original, open) { onDispose { job?.cancel() } }
     IconButton(onClick = { open = true }) {
-        Icon(painterResource(R.drawable.translate_action), prefs.tr("多语言搜索"),
-            Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(
+            painterResource(R.drawable.translate_action),
+            prefs.tr("多语言搜索"),
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
     if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(prefs.tr("多语言搜索")) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -84,7 +91,7 @@ internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences
         }) { Text(prefs.tr("翻译并搜索")) } })
 }
 
-internal suspend fun translate(context: Context, original: String, target: String): String {
+internal suspend fun translate(context: Context, original: String, target: String, novelPassage: Boolean = false): String {
     return translationSlots.withPermit {
         sourceCall(context) { service, request ->
             buildString {
@@ -102,7 +109,10 @@ internal suspend fun translate(context: Context, original: String, target: Strin
                     val content = segment.trim()
                     if (content.isEmpty()) append(segment) else {
                         append(segment.takeWhile(Char::isWhitespace))
-                        val value = try { service.translateText(content, target, request) }
+                        val value = try {
+                            if (novelPassage) service.translateNovelPassage(content, target, request)
+                            else service.translateText(content, target, request)
+                        }
                         catch (e: Exception) { RuntimeJournal.sourceFailure(RuntimeJournal.Event.Translation,e); throw e }
                         append(value)
                         append(segment.takeLastWhile(Char::isWhitespace))
@@ -160,26 +170,44 @@ internal fun PageTranslationSheet(prefs: ReaderPreferences, mode: PageTranslatio
     var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val retry = LocalTranslationRetry.current
-    ModalBottomSheet(onDismissRequest=dismiss) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            TextButton(onClick = { change(PageTranslation.Manual); retry.intValue++; dismiss() }, modifier = Modifier.fillMaxWidth()) {
-                Text(prefs.tr("翻译当前页面"))
+    AdaptiveSheet(
+        onDismiss = dismiss,
+        prefs = prefs,
+    ) {
+        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+            ParkSheetSection(prefs.tr("翻译"))
+            ParkSheetAction(prefs.tr("翻译当前页面"), R.drawable.translate_action) {
+                change(PageTranslation.Manual); retry.intValue++; dismiss()
             }
+            ParkSheetSection(showDivider = true)
             val auto = prefs.autoTranslate
-            ListItem(headlineContent={ Text(prefs.tr("自动翻译可见内容")) },
-                modifier=Modifier.toggleable(auto, enabled=!saving, role=Role.Switch) { value ->
-                    saving=true
+            val rowColors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent)
+            ListItem(
+                colors = rowColors,
+                headlineContent = { Text(prefs.tr("自动翻译可见内容")) },
+                modifier = Modifier.toggleable(auto, enabled = !saving, role = Role.Switch) { value ->
+                    saving = true
                     scope.launch {
-                        try { prefs.autoTranslation(value); failed=false }
+                        try { prefs.autoTranslation(value); failed = false }
                         catch (cancel: CancellationException) { throw cancel }
-                        catch (_: Exception) { failed=true }
-                        finally { saving=false }
+                        catch (_: Exception) { failed = true }
+                        finally { saving = false }
                     }
-                }, trailingContent={ Switch(checked=auto, onCheckedChange=null) })
-            ListItem(headlineContent={ Text(prefs.tr("显示原文（仅当前页面）")) },
-                modifier=Modifier.toggleable(mode.original, role=Role.Switch) { change(mode.showOriginal(it)) },
-                trailingContent={ Switch(checked=mode.original, onCheckedChange=null) })
-            if (failed) Text(prefs.tr("保存失败，请重试"))
+                },
+                trailingContent = { Switch(checked = auto, onCheckedChange = null) },
+            )
+            ListItem(
+                colors = rowColors,
+                headlineContent = { Text(prefs.tr("显示原文（仅当前页面）")) },
+                modifier = Modifier.toggleable(mode.original, role = Role.Switch) { change(mode.showOriginal(it)) },
+                trailingContent = { Switch(checked = mode.original, onCheckedChange = null) },
+            )
+            if (failed) Text(
+                prefs.tr("保存失败，请重试"),
+                Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+                color = MaterialTheme.colorScheme.error,
+            )
+            Spacer(Modifier.height(ParkGap.s))
         }
     }
 }
@@ -188,6 +216,20 @@ internal fun PageTranslationSheet(prefs: ReaderPreferences, mode: PageTranslatio
 internal fun RemoteText(original: String, active: Boolean, prefs: ReaderPreferences, style: TextStyle = LocalTextStyle.current,
                         maxLines: Int = Int.MAX_VALUE, selectable:Boolean=false, cardTitle: Boolean = false, minLines: Int = 1,
                         silentFailure: Boolean = false, onOverflow: ((Boolean) -> Unit)? = null) {
+    WithRemoteText(original, active, prefs, cardTitle, silentFailure) { displayed ->
+        if (selectable) SelectableArticleText(displayed, prefs, style)
+        else Text(displayed, style = style, minLines = minLines, maxLines = maxLines,
+            overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
+            onTextLayout = { onOverflow?.invoke(it.hasVisualOverflow) })
+    }
+}
+
+@Composable
+internal fun WithRemoteText(
+    original: String, active: Boolean, prefs: ReaderPreferences,
+    cardTitle: Boolean = false, silentFailure: Boolean = true,
+    content: @Composable (String) -> Unit,
+) {
     val context = LocalContext.current
     val target = translationCode(prefs.copy.locale())
     var translated by remember(original, target, active) { mutableStateOf<String?>(null) }
@@ -212,7 +254,6 @@ internal fun RemoteText(original: String, active: Boolean, prefs: ReaderPreferen
             }
         }
     }
-    if (selectable) SelectableArticleText(translated ?: original,prefs,style) else Text(translated ?: original, style = style, minLines=minLines, maxLines=maxLines, overflow=if(maxLines==Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
-        onTextLayout={onOverflow?.invoke(it.hasVisualOverflow)})
+    content(translated ?: original)
     if (failed) TextButton(onClick = { attempt++ }) { Text(prefs.tr("翻译失败，请重试")) }
 }

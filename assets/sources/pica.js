@@ -17,7 +17,7 @@ Park.register({
   },
   key: 'pica',
   name: '哔咔漫画',
-  version: '0.0.18', minAppVersion: '0.9.2',
+  version: '0.0.20', minAppVersion: '0.9.2',
   type: 'comic',
   category: 'doujin',
   color: '#EC97B6',
@@ -30,7 +30,8 @@ Park.register({
   idPattern: '^([0-9a-f]{24})$',
   idExample: '5821859b5f6b9a4f93dbf6e9',
   imageHeaders: {},
-  network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://manhuabika.com'}], vpnHint: true },
 
   settings: [
     {
@@ -121,6 +122,9 @@ Park.register({
     },
     async status() {
       const account = this.activeAccount();
+      // Stored managed credentials without a token have not been validated by this read.
+      if (this.network.pinned && !account?.token && account?.email && account?.password)
+        return {loggedIn: false, configured: true, verified: false};
       return { loggedIn: !!(account && account.token), configured: !!(account && (account.token || (account.email && account.password))), name: account && (account.name || account.email) || '' };
     },
   },
@@ -341,6 +345,7 @@ Park.register({
   async ensureSession(staleToken, force = false) {
     const current = this.activeAccount();
     if (current && current.token && (staleToken === undefined || current.token !== staleToken)) return;
+    if (this.network.pinned) throw Park.error('LOGIN_REQUIRED', '哔咔需要登录后才能使用');
     if (!this.config.managedAccount || this.store.get('credentials')) {
       if (current?.token) {
         this.store.set('token', null);

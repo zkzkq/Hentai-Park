@@ -125,14 +125,15 @@ internal fun LibraryUpdates(store:ProgressStore,prefs:ReaderPreferences,changed:
     }
     Column(if (shelfChapter==null) Modifier.fillMaxSize().systemBarsPadding() else Modifier.fillMaxSize()){
         Row(Modifier.fillMaxWidth().padding(
-            start = if (shelfChapter == null) ParkGap.iconEdge else 0.dp, end = ParkGap.iconEdge,
+            start = ParkGap.iconEdge, end = ParkGap.iconEdge,
         ), verticalAlignment = Alignment.CenterVertically) {
             if (shelfChapter==null) {
                 ParkBackButton(prefs, onClick=back)
                 ParkBarTitle(prefs.tr("书库更新"))
                 ParkTool(prefs.tr("筛选"), R.drawable.tune) { options=!options }
             } else {
-                ShelfSegments(prefs, true, back, Modifier.weight(1f).padding(start=16.dp))
+                ParkBackButton(prefs, onClick=back)
+                ParkBarTitle(prefs.tr("收藏更新"))
                 PageTranslationAction(prefs,translation,true){translation=it}
                 subscriptions?.let { IconButton(onClick=it){Icon(painterResource(R.drawable.settings_notice),prefs.tr("订阅"))} }
             }
@@ -147,18 +148,18 @@ internal fun LibraryUpdates(store:ProgressStore,prefs:ReaderPreferences,changed:
                 color=MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             Row(Modifier.pageGutter().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                ParkFilterChip(category==null,{category=null},{Text(prefs.tr("全部"))},enabled=!working)
+                ParkFilterChip(category == null, { category = null }, { Text(prefs.tr("全部")) }, enabled = !working, multi = false)
                 for(row in data?.optJSONArray("categories").objects()){
                     val id=row.getLong("id")
-                    ParkFilterChip(category==id,{category=id},{Text(row.getString("name"))},enabled=!working)
+                    ParkFilterChip(category == id, { category = id }, { Text(row.getString("name")) }, enabled = !working, multi = false)
                 }
             }
             if(options) {
-                UpdateInterval(prefs,"书库更新",prefs.libraryHours,listOf(0,6,12,24,48,168)){hours->
+                UpdateInterval(prefs,"检查收藏更新的频率",prefs.libraryHours,listOf(0,6,12,24,48,168)){hours->
                     scope.launch{try{prefs.updateInterval(false,hours)}catch(e:CancellationException){throw e}catch(_:Exception){error=true}}
                 }
-                val filters=mapOf("updateOnlyMultiChapter" to "只检查多章节作品","updateSkipUnread" to "跳过有未读章节的作品",
-                    "updateSkipNotStarted" to "跳过还没开始读的作品","autoDownloadNew" to "自动下载新章节")
+                val filters=mapOf("updateOnlyMultiChapter" to "仅检查多章节作品的更新","updateSkipUnread" to "跳过有未读章节的作品",
+                    "updateSkipNotStarted" to "检查更新时跳过尚未阅读的作品","autoDownloadNew" to "自动下载收藏作品的新章节")
                 for((key,label) in filters)Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically){
                     Text(prefs.tr(label),Modifier.weight(1f))
                     Switch(prefs.libraryOptions[key]==true,{value->scope.launch{
@@ -187,9 +188,12 @@ internal fun LibraryUpdates(store:ProgressStore,prefs:ReaderPreferences,changed:
         }
         PullToRefreshBox(isRefreshing=working,onRefresh=::check,modifier=Modifier.fillMaxSize()) {
           LazyColumn(Modifier.fillMaxSize()) {
-            if (shelfChapter!=null && data!=null && entries.isEmpty() && !error && !readFailed) {
-                item { LibraryEmptyState(prefs,R.drawable.refresh_action,"暂无更新","下拉检查收藏中连载作品的新章节。自动检查可在“我的 → 书架与下载”中设置。") {
-                    FilledTonalButton(onClick=::check,enabled=!working){ Text(prefs.tr("检查更新")) }
+            if (data == null && !readFailed) item { InlineLoading() }
+            if (data != null && entries.isEmpty() && !working && !error && !readFailed) {
+                if (data?.optBoolean("hasFavorites", true) == false) item {
+                    LibraryEmptyState(prefs, R.drawable.nav_favorites, "还没有收藏", "在作品详情页点“收藏”，作品就会出现在这里")
+                } else item { LibraryEmptyState(prefs,R.drawable.refresh_action,"暂无更新","下拉检查收藏中连载作品的新章节。自动检查可在“我的 → 书架与下载”中设置。") {
+                    ParkSecondaryButton(onClick=::check,enabled=!working){ Text(prefs.tr("检查更新")) }
                 } }
             }
             val groups=if(shelfChapter==null) mapOf("" to entries) else entries.groupBy {dateFormat.format(Date(it.getLong("fetched")))}

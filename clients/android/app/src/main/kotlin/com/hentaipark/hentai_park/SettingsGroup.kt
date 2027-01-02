@@ -12,8 +12,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 
 @Composable
@@ -72,19 +75,43 @@ private fun SettingsIcon(icon: Int) {
 internal fun SettingsSwitch(
     title: String,
     checked: Boolean,
-    enabled: Boolean,
+    enabled: Boolean = true,
     detail: String? = null,
     icon: Int? = null,
     change: (Boolean) -> Unit,
 ) {
-    ListItem(
-        leadingContent = icon?.let { { SettingsIcon(it) } },
-        headlineContent = { Text(title) },
-        supportingContent = detail?.let { { Text(it) } },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        trailingContent = { Switch(checked, onCheckedChange = null, enabled = enabled) },
-        modifier = Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change),
-    )
+    val toggle = Modifier.fillMaxWidth().toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change)
+    @Composable
+    fun StandardRow() {
+        ListItem(
+            leadingContent = icon?.let { { SettingsIcon(it) } },
+            headlineContent = { Text(title) },
+            supportingContent = detail?.let { { Text(it) } },
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            trailingContent = { Switch(checked, onCheckedChange = null, enabled = enabled) },
+            modifier = toggle,
+        )
+    }
+    if (detail == null) {
+        StandardRow()
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth >= 400.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
+            StandardRow()
+        } else {
+            // Let the explanation use the space below the switch and icon.
+            Column(toggle.padding(horizontal = ParkGap.l, vertical = ParkGap.m),
+                verticalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(ParkGap.m)) {
+                    if (icon != null) SettingsIcon(icon)
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                    Switch(checked, onCheckedChange = null, enabled = enabled)
+                }
+                Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
 }
 
 @Composable
@@ -114,14 +141,28 @@ internal fun SettingAction(
 }
 
 @Composable
-internal fun SettingsSliderLabel(label: String, value: Int) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(ParkGap.m)) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-        Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer) {
-            Text(value.toString(), Modifier.padding(horizontal = ParkGap.m, vertical = ParkGap.xs),
-                style = MaterialTheme.typography.labelLarge)
+internal fun DownloadLimitStepper(label: String, saved: Int, step: (Int) -> Unit) {
+    @Composable
+    fun Controls() {
+        IconButton(enabled = saved > 1, onClick = { step(-1) },
+            modifier = Modifier.semantics { contentDescription = "$label −" }) { Text("−") }
+        Text(saved.toString(), style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { stateDescription = "$label · $saved" })
+        IconButton(enabled = saved < 8, onClick = { step(1) },
+            modifier = Modifier.semantics { contentDescription = "$label +" }) { Text("+") }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        if (maxWidth < 340.dp * scale) {
+            Column(Modifier.fillMaxWidth()) {
+                Text(label, style = MaterialTheme.typography.bodyLarge)
+                Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) { Controls() }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                Controls()
+            }
         }
     }
 }

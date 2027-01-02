@@ -1,3 +1,4 @@
+import { useTavernLeaveCheck } from './tavern-leave.js';
 import { FilePicker } from './file-picker.js';
 import { uuid } from './uuid.js';
 import { useState, useRef, useEffect, useMemo } from 'react';
@@ -68,7 +69,7 @@ export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSa
   const latest = useRef({ draft, portrait });
   latest.current = { draft, portrait };
   const { incognito } = useSharedState();
-  const privateSession = useRef(incognito);
+  const privateSession = useRef(incognito !== false);
   if (incognito) privateSession.current = true;
   const committed = useRef(false);
   useEffect(() => {
@@ -78,7 +79,7 @@ export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSa
       .then((saved) => {
         if (
           live &&
-          !sharedStateStore.getSnapshot().incognito &&
+          sharedStateStore.getSnapshot().incognito === false &&
           saved &&
           latest.current.draft === initial.current &&
           !latest.current.portrait
@@ -99,6 +100,23 @@ export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSa
     if (privateSession.current || committed.current || (draft === initial.current && !portrait)) return;
     void writeDraft(draftKey, { data: draft, portrait }).catch(() => setMessage(t('草稿保存不可用')));
   }, [draftKey, draft, portrait, incognito]);
+  const guard = !!privateSession.current && (draft !== initial.current || !!portrait);
+  useTavernLeaveCheck('editor', () => {
+    if (committed.current) return 'allow';
+    if (saving) return 'block';
+    return guard ? 'confirm' : 'allow';
+  });
+  useEffect(() => {
+    if (!guard) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (committed.current) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [guard]);
+
   async function exitCreation() {
     if (!onExit || saving) return;
     if (draft === initial.current && !portrait) return onExit();
@@ -350,6 +368,7 @@ export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSa
       }
       return next;
     });
+  const EntriesHeading = onExit ? 'h2' : 'h5';
   return (
     <section className={onExit ? 'tavern-editor tavern-create' : 'detail-secondary tavern-editor'}>
       {onExit ? (
@@ -616,9 +635,7 @@ export function TavernAssetEditor({ asset, onSaved, onExit }: { asset: Row; onSa
           </label>
         </>
       ) : null}
-      <h5>
-        {t('世界书条目')} ({entries.length})
-      </h5>
+      <EntriesHeading>{t('世界书条目')} ({entries.length})</EntriesHeading>
       <button
         className="chip"
         onClick={() =>

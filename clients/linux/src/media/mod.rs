@@ -3,10 +3,11 @@ mod live;
 mod mpris;
 mod player;
 mod sequence;
-pub use sequence::{author_list, paged_short_videos};
+pub(crate) use sequence::VerticalActions;
+pub use sequence::{author_list, episodes, paged_short_videos};
 mod voice;
 
-pub(crate) use downloads::{download_limits,downloads_changed};
+pub(crate) use downloads::{downloads_changed, limit_fields};
 pub use downloads::{enqueue, enqueue_game, mount_downloads, start_queue, stop_queue};
 pub use player::open_video;
 pub use voice::attachments;
@@ -15,6 +16,16 @@ pub use voice::open_voice;
 use crate::app::App;
 use gtk::prelude::*;
 use std::path::Path;
+
+pub(crate) fn comic_export_error(error: park_ffi::StorageError) -> &'static str {
+    use park_ffi::StorageError;
+    match error {
+        StorageError::UnavailableDownload => "离线文件不可用，请检查存储位置后重试",
+        StorageError::IoFailure => "导出失败，请检查存储空间和写入权限",
+        StorageError::InvalidDownload => "下载内容无效或图片无法处理，请检查后重新下载",
+        _ => "导出失败，请重试",
+    }
+}
 
 fn settings(data: &Path) -> serde_json::Value {
     std::fs::read(data.join("park/settings.json"))
@@ -79,15 +90,14 @@ fn child(
 }
 
 fn notice(parent: &gtk::ApplicationWindow, app: &App, message: &str) {
-    let dialog = gtk::MessageDialog::builder()
-        .transient_for(parent)
+    let dialog = gtk::AlertDialog::builder()
+        .message(app.tr(message))
+        .buttons([app.tr("确定")])
+        .cancel_button(0)
+        .default_button(0)
         .modal(true)
-        .destroy_with_parent(true)
-        .text(app.tr(message))
-        .buttons(gtk::ButtonsType::Ok)
         .build();
-    dialog.connect_response(|dialog, _| dialog.close());
-    dialog.present();
+    dialog.show(Some(parent));
 }
 
 pub fn is_blocked(app: &App, source: &str, item: &serde_json::Value) -> bool {

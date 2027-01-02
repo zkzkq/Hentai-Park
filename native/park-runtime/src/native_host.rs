@@ -224,7 +224,13 @@ impl NativeHost {
     pub fn snapshot(&self) -> Value {
         let mut snapshot = self.state.borrow().snapshot().clone();
         if let Some(settings) = snapshot["settings"].as_object_mut() {
-            settings.remove("siteRequestHeaders");
+            if settings
+                .remove("siteRequestHeaders")
+                .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
+                .unwrap_or(false)
+            {
+                settings.insert("__siteHeaders".into(), Value::Bool(true));
+            }
             settings.remove("siteUserAgent");
             settings.remove("siteCookieImport");
         }

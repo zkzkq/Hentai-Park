@@ -143,32 +143,39 @@ internal fun FolderLibrary(prefs: ReaderPreferences, back: () -> Unit) {
             ParkTool(prefs.tr("添加文件夹"), R.drawable.add_action, enabled=idle) { picker.launch(null) }
         }
         if (active != null) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+                horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Box(Modifier.weight(1f)) {
-                    TextButton(enabled = idle, onClick = { choosing = true }) {
-                        Text(active.directoryName(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(painterResource(R.drawable.list_action), prefs.tr("只读文件夹"))
-                    }
-                    DropdownMenu(choosing, onDismissRequest = { choosing = false }) {
-                        for (uri in roots) DropdownMenuItem(text = { Text(uri.directoryName()) }, onClick = {
-                            choosing = false
-                            if (uri != active) {
-                                root = uri
-                                rows = emptyList()
-                                limit = 64
-                                error = null
-                                scope.launch { scroll.scrollToItem(0) }
+                    ParkMenuChip(active.directoryName(), active = true, onClick = { if (idle) choosing = true })
+                    ParkDropdownMenu(choosing, onDismissRequest = { choosing = false }) {
+                        for (uri in roots) {
+                            ParkChoiceMenuItem(
+                                label = uri.directoryName(),
+                                selected = uri == active,
+                                icon = R.drawable.folder_action,
+                            ) {
+                                choosing = false
+                                if (uri != active) {
+                                    root = uri
+                                    rows = emptyList()
+                                    limit = 64
+                                    error = null
+                                    scope.launch { scroll.scrollToItem(0) }
+                                }
                             }
-                        })
+                        }
                     }
                 }
-                TextButton(enabled = idle, onClick = { removing = true }) { Text(prefs.tr("移除")) }
+                ParkTool(prefs.tr("移除"), R.drawable.delete_action, enabled = idle) { removing = true }
             }
             if (removing) AlertDialog(
                 onDismissRequest = { removing = false },
                 title = { Text(active.directoryName()) },
                 text = { Text(prefs.tr("移除文件夹引用和阅读进度？原文件会保留。")) },
-                confirmButton = { TextButton(onClick = { removing = false; editRoot(active, true) }) { Text(prefs.tr("移除")) } },
+                confirmButton = { TextButton(onClick = { removing = false; editRoot(active, true) }) { Text(prefs.tr("移除"), color = MaterialTheme.colorScheme.error) } },
                 dismissButton = { TextButton(onClick = { removing = false }) { Text(prefs.tr("取消")) } },
             )
         }

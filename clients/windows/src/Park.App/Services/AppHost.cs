@@ -174,10 +174,20 @@ public sealed class AppHost
     private void RebuildBlockEngine()
     {
         var settings = AppSettings.Instance;
-        var rules = new Park.Native.Bindings.ContentFilter(System.Text.Json.JsonSerializer.Serialize(new {blockPresets=settings.BlockPresets}));
+        var presets = settings.BlockPresets;
+        var hasActivePresets = presets.Any(pair =>
+            pair.Value is System.Text.Json.Nodes.JsonObject cfg &&
+            cfg["on"] is System.Text.Json.Nodes.JsonValue on &&
+            on.TryGetValue<bool>(out var enabled) && enabled);
+        Func<string, string[], bool>? presetMatch = null;
+        if (hasActivePresets)
+        {
+            var rules = new Park.Native.Bindings.ContentFilter(System.Text.Json.JsonSerializer.Serialize(new { blockPresets = presets }));
+            presetMatch = (title, tags) => rules.FirstMatch(title, tags) is not null;
+        }
         CurrentBlockEngine = new BlockRuleEngine(settings.BlockedTags, works: settings.BlockedIdentities(false), authors: settings.BlockedIdentities(true))
         {
-            PresetMatch = (title,tags) => rules.FirstMatch(title,tags) is not null
+            PresetMatch = presetMatch
         };
     }
 

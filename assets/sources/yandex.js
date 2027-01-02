@@ -31,11 +31,12 @@ Park.register({
       "通用图片反搜；可查找网页出处与相似图片": "بحث عكسي عن صفحات المصدر والصور المشابهة"
     }
   },
-  key: 'yandex', name: 'Yandex', version: '0.0.3', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'yandex', name: 'Yandex', version: '0.0.4', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'general',
   homepage: 'https://yandex.com/images/',
   description: '通用图片反搜；可查找网页出处与相似图片',
-  domains: ['yandex.com'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['yandex.com'], network: {endpoints: [{key: 'primary', origin: 'https://yandex.com'}], vpnHint: true },
   async reverseSearch(image) {
     const response = await this.http.post('https://yandex.com/images/search', {
       params: { rpt: 'imageview', cbir_page: 'sites' },

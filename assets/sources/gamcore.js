@@ -99,10 +99,11 @@
     return {items: rows, page, hasNext};
   }
   Park.register({
-    key: 'gamcore', name: 'Gamcore', version: '0.0.6', minAppVersion: '0.13.0',
+    key: 'gamcore', name: 'Gamcore', version: '0.0.7', minAppVersion: '0.13.0',
     type: 'game', category: 'onlineGame', color: '#F5681B',
     description: '在线 HTML 与 Flash 游戏，支持分类和搜索', homepage: BASE, language: 'multi',
-    domains: ['gamcore.com'], network: {mode: 'auto', vpnHint: true},
+    diagnostics: {checks: {auto: true}},
+    domains: ['gamcore.com'], network: {endpoints: [{key: 'primary', origin: 'https://gamcore.com'}], mode: 'auto', vpnHint: true},
     linkPatterns: ['https?://(?:www\\.)?gamcore\\.com/games/([a-z0-9_]+)'],
     idPattern: '^([a-z0-9_]+)$', idExample: 'orbeffect',
     defaultFeed: 'popular',

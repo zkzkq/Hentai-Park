@@ -8,6 +8,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -42,13 +44,14 @@ internal fun BrowseWorkActions(
 @Composable
 internal fun WorkActions(store: ProgressStore, prefs: ReaderPreferences, source: String, id: String,
     title: String, sites: Map<String,JSONObject>, changed: () -> Unit, dismiss: () -> Unit,
-    details: () -> Unit, openExisting: (String,String) -> Unit, position: HistoryPosition? = null,
+    details: (() -> Unit)?, openExisting: (String,String) -> Unit, position: HistoryPosition? = null,
     preview: JSONObject? = null, initialFavorite: Boolean? = null, canInteract: Boolean = sites[source]?.optBoolean("interaction")==true) {
     val context=LocalContext.current
     val undo = LocalWorkUndo.current
     val reader=rememberSiteReader(prefs)
     val scope=rememberCoroutineScope()
     var page by remember(source,id) { mutableStateOf("menu") }
+    var confirmRemoval by remember(source, id) { mutableStateOf<HistoryPosition?>(null) }
     var item by remember(source,id) { mutableStateOf<JSONObject?>(null) }
     var favorite by remember(source,id) { mutableStateOf(initialFavorite ?: false) }
     var authors by remember { mutableStateOf(emptyList<String>()) }
@@ -89,57 +92,118 @@ internal fun WorkActions(store: ProgressStore, prefs: ReaderPreferences, source:
         }
         return
     }
-    ModalBottomSheet(onDismissRequest={if(!busy)dismiss()},
-        sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()) {
-            ListItem(headlineContent={RemoteText(title,prefs.autoTranslate && source !in setOf("local","tavern-session"),
-                prefs,MaterialTheme.typography.titleMedium,maxLines=2)},
-                supportingContent={Text(summary?.optString("subtitle")?.ifBlank { id } ?: id)})
-            HorizontalDivider()
-            if(page=="authors") {
-                Text(prefs.tr("屏蔽作者"),Modifier.padding(16.dp),style=MaterialTheme.typography.titleMedium)
-                for(author in authors) WorkMenuRow(author,!busy) {
-                    perform {undo.block(source,id,"blockedAuthors",author);changed()}
+    confirmRemoval?.let { snapshot ->
+        AlertDialog(
+            onDismissRequest = { if (!busy) confirmRemoval = null },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+                    Text(prefs.tr("删除阅读记录"), Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    Text(prefs.tr("从继续阅读与历史中移除，章节的已读状态会保留。"))
+                    HistoryRemovalItem(snapshot, title, sites[snapshot.source]?.optString("name"))
                 }
-            } else if(summary!=null) {
-                if(canInteract)
-                    WorkMenuRow(prefs.tr("原站互动"),!busy) { page="interaction" }
-                WorkMenuRow(prefs.tr("屏蔽作品"),!busy) {
-                    perform {undo.block(source,id,"blockedWorks",title);changed()}
-                }
-                WorkMenuRow(prefs.tr("屏蔽作者"),!busy) {
-                    perform("作者信息获取失败，请重试") {
-                        authors=summary.filterAuthors()
-                        val post=summary.optString("presentation")!="work" && summary.optJSONArray("media")!=null
-                        if(authors.isEmpty() && !post) {
-                            val args=JSONArray().put(id).put(summary).toString()
-                            val raw=reader.read(context){ service,request->
-                                service.browse(source,BrowseMethod.DETAIL,args,request)
-                            }
-                            val result=JSONObject(raw)
-                            require(result.optString("id",id)==id)
-                            authors=result.filterAuthors()
+            },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    perform {
+                        try {
+                            withContext(Dispatchers.IO) { store.removeHistoryPositions(listOf(snapshot)) }
+                        } catch (_: uniffi.park_ffi.StorageException.Conflict) {
+                            notifyUser("历史记录已变化，本次未删除。请核对后重试。")
+                        } finally {
+                            confirmRemoval = null
                         }
-                        if(authors.isEmpty()) {notifyUser("本站未提供作者信息");dismiss()} else page="authors"
+                        changed()
+                    }
+                }) { Text(prefs.tr("移除")) }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { confirmRemoval = null }) { Text(prefs.tr("取消")) }
+            }
+        )
+    }
+    AdaptiveSheet(
+        onDismiss = { if (!busy) dismiss() },
+        prefs = prefs,
+    ) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+                headlineContent = {
+                    RemoteText(
+                        title,
+                        prefs.autoTranslate && source !in setOf("local", "tavern-session"),
+                        prefs,
+                        MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                    )
+                },
+                supportingContent = { Text(summary?.optString("subtitle")?.ifBlank { id } ?: id) },
+            )
+            if (page == "authors") {
+                ParkSheetSection(prefs.tr("屏蔽作者"), showDivider = true)
+                for (author in authors) {
+                    ParkSheetAction(author, R.drawable.visibility_off, enabled = !busy, destructive = true) {
+                        perform { undo.block(source, id, "blockedAuthors", author); changed() }
                     }
                 }
-                WorkFavoriteAction(store,prefs,source,id,summary,favorite,sites.values.toList(),{changed()},
-                    {target->openExisting(target.getString("source"),target.getString("id"))},dismiss) { enabled,toggle->
-                    WorkMenuRow(prefs.tr(if(favorite)"取消应用内收藏" else "应用内收藏"),enabled && !busy,toggle)
+            } else if (summary != null) {
+                ParkSheetSection(prefs.tr("作品"), showDivider = true)
+                if (details != null) ParkSheetAction(prefs.tr("打开详情"), R.drawable.auto_stories, enabled = !busy, onClick = details)
+                WorkFavoriteAction(
+                    store, prefs, source, id, summary, favorite, sites.values.toList(), { changed() },
+                    { target -> openExisting(target.getString("source"), target.getString("id")) }, dismiss,
+                ) { enabled, toggle ->
+                    ParkSheetAction(
+                        prefs.tr(if (favorite) "取消应用内收藏" else "应用内收藏"),
+                        if (favorite) R.drawable.favorites_selected else R.drawable.nav_favorites,
+                        enabled = enabled && !busy,
+                        onClick = toggle,
+                    )
                 }
-                if(favorite) WorkMenuRow(prefs.tr("设置分类"),!busy) { page="categories" }
-                WorkMenuRow(prefs.tr("打开详情"),!busy,details)
-                if(position!=null) WorkMenuRow(prefs.tr("删除阅读记录"),!busy) {
-                    perform {withContext(Dispatchers.IO){store.removeHistoryPositions(listOf(position))};changed()}
+                if (favorite) {
+                    ParkSheetAction(prefs.tr("设置分类"), R.drawable.category_action, enabled = !busy) {
+                        page = "categories"
+                    }
                 }
-            } else if(error==null) LinearProgressIndicator(Modifier.fillMaxWidth())
-            error?.let { if(summary==null) Failure(it,prefs::tr){reload++}
-                else Text(prefs.tr(it),Modifier.padding(16.dp),color=MaterialTheme.colorScheme.error) }
+                if (canInteract) {
+                    ParkSheetAction(prefs.tr("原站互动"), R.drawable.thumb_up_action, enabled = !busy) {
+                        page = "interaction"
+                    }
+                }
+
+                ParkSheetSection(prefs.tr("内容过滤"), showDivider = true)
+                if (position != null) {
+                    ParkSheetAction(prefs.tr("删除阅读记录"), R.drawable.delete_action, enabled = !busy, destructive = true) {
+                        confirmRemoval = position
+                    }
+                }
+                ParkSheetAction(prefs.tr("屏蔽作品"), R.drawable.visibility_off, enabled = !busy, destructive = true) {
+                    perform { undo.block(source, id, "blockedWorks", title); changed() }
+                }
+                ParkSheetAction(prefs.tr("屏蔽作者"), R.drawable.visibility_off, enabled = !busy, destructive = true) {
+                    perform("作者信息获取失败，请重试") {
+                        authors = summary.filterAuthors()
+                        val post = summary.optString("presentation") != "work" && summary.optJSONArray("media") != null
+                        if (authors.isEmpty() && !post) {
+                            val args = JSONArray().put(id).put(summary).toString()
+                            val raw = reader.read(context) { service, request ->
+                                service.browse(source, BrowseMethod.DETAIL, args, request)
+                            }
+                            val result = JSONObject(raw)
+                            require(result.optString("id", id) == id)
+                            authors = result.filterAuthors()
+                        }
+                        if (authors.isEmpty()) { notifyUser("本站未提供作者信息"); dismiss() } else page = "authors"
+                    }
+                }
+            } else if (error == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            error?.let {
+                if (summary == null) Failure(it, prefs::tr) { reload++ }
+                else Text(prefs.tr(it), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(ParkGap.s))
         }
     }
-}
-
-@Composable
-private fun WorkMenuRow(label:String, enabled:Boolean, action:()->Unit) {
-    ListItem(headlineContent={Text(label)},modifier=Modifier.fillMaxWidth().clickable(enabled=enabled,onClick=action))
 }

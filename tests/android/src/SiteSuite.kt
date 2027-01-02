@@ -105,7 +105,11 @@ class SiteSuite : Instrumentation() {
                                     trace, timer, activity, prefs, overlayMutex, reversePicture
                                 )
                                 val startedAt = SystemClock.elapsedRealtime()
-                                try { probe.run() }
+                                try {
+                                    if (arguments.getString("parkReadOnlyDiagnostics") == "yes")
+                                        probe.diagnose(arguments.getString("endpoint"), arguments.getString("checks"))
+                                    else probe.run()
+                                }
                                 catch (_: Exception) { probe.result.put("runner", "ERROR") }
                                 finally {
                                     events.remove(key)
@@ -604,6 +608,33 @@ private class Probe(
                     route.revoke()
                 }
             }
+        }
+    }
+
+    fun diagnose(endpoint: String?, checks: String?) {
+        step("manifest", retryOnTransient=false) { r ->
+            if (wasDisabled) service.setPluginEnabled(key,true,r)
+            val manifest=JSONObject(service.sourceManifest(key,r))
+            if (endpoint!=null) requireData(manifest.getJSONObject("network").getJSONArray("endpoints").rows()
+                .any { it.text("key")==endpoint })
+            true
+        } ?: return
+        val plan=JSONObject().put("speed",false).put("pages",true).put("full",true).put("endpoint",endpoint)
+        if (checks!=null) plan.put("checks",JSONArray(checks.split(',')))
+        val steps=step("entry",timeoutSec=195,retryOnTransient=false) { r ->
+            JSONArray(service.diagnoseSites(listOf(key),plan.toString(),r)).getJSONObject(0)
+                .getJSONArray("routes").getJSONObject(0).getJSONArray("steps").rows()
+        } ?: return
+        if (steps.isEmpty()) result.put("entry","UNSUPPORTED")
+        for (row in steps) {
+            val code=when(val raw=row.text("code")) {
+                "CLOUDFLARE","VERIFICATION_REQUIRED","CONFIRM_REQUIRED" -> "MANUAL"
+                "LOGIN_REQUIRED" -> "LOGIN"
+                "FIREWALL_BLOCKED" -> "FIREWALL"
+                "HTTP","PROXY","TLS_CERTIFICATE" -> "NETWORK"
+                else -> raw
+            }
+            result.put(row.text("name"),code)
         }
     }
 

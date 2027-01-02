@@ -15,7 +15,7 @@ Park.register({
   },
   key: 'huangguo',
   name: '黄果短剧',
-  version: '0.0.18', minAppVersion: '0.13.6',
+  version: '0.0.19', minAppVersion: '0.13.6',
   type: 'video',
   category: 'aiDrama',
   color: '#F2AD24',
@@ -29,7 +29,8 @@ Park.register({
   imageDecrypt: {
     type: 'aes-cbc', key: 'f5d965df75336270', iv: '97b60394abc2fbe1'
   },
-  network: { mode: 'native', vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: ['https://huangguoai.com', 'https://huangguoai.io', 'https://huangguodrama.io', 'https://f17d8.gcnvuvpqf.cc', 'https://xr6w.gcnvuvpqf.cc'].map(origin=>({key:origin.slice(8).replace(/[^a-z0-9]/g,'_'),origin})), fallback: 'readonly', mode: 'native', vpnHint: true },
   media: {mode: 'native', scope: 'session', origin: 'https://huangguoai.com',
     requestHeaders: {'x-cdn-auth': {scope: 'playback-origin'}, 'x-cdn-app': {scope: 'playback-origin'}}},
   defaultFeed: 'recommend',
@@ -65,14 +66,10 @@ Park.register({
   searchHint: '搜索作品名、标签或作者',
 
   COVER_ASPECT: 374 / 420,
-  mirrorOrigins: [
-    'https://huangguoai.com', 'https://huangguoai.io', 'https://huangguodrama.io',
-    'https://f17d8.gcnvuvpqf.cc', 'https://xr6w.gcnvuvpqf.cc',
-  ],
   _resolver: null,
   _ensureResolver() {
     if (!this._resolver) {
-      const origins = this.mirrorOrigins;
+      const origins = this.network.endpoints.map(e=>e.origin);
       this._resolver = Park.createDomainResolver({
         initialOrigin: origins[0],
         accept: origin => origins.includes(origin),

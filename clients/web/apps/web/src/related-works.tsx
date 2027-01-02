@@ -1,6 +1,7 @@
 import { useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { request, type ApiWork } from './api.js';
-import { navigateClick } from './app/app-context.js';
+import {openFromList} from './playback-list.js';
+import { hrefFor, navigateClick } from './app/app-context.js';
 import { computeBatchAspect, MediaPlaceholderIcon } from './browse-ui.js';
 import { CoverImage } from './cover-image.js';
 import { BookJacket } from './shared/book-jacket.js';
@@ -10,7 +11,7 @@ import { t } from './i18n.js';
 import { PreferenceSettingsContext } from './preferences.js';
 import './related-works.css';
 
-type Props = { source: string; navigate?: (href: string) => void };
+type Props = { source: string; category?: string; navigate?: (href: string) => void };
 type RelatedPage = { items: ApiWork[]; hasNext?: boolean; cursor?: string; page?: number; reset?: boolean };
 
 function uniqueWorks(source: string, items: unknown) {
@@ -31,12 +32,12 @@ function uniqueWorks(source: string, items: unknown) {
   return [...works.values()].filter(work => !work.blocked);
 }
 
-export function RelatedShelf({ source, navigate, title, items, children }: Props & {
+export function RelatedShelf({ source, category, navigate, title, items, children }: Props & {
   title: string; items: unknown; children?: ReactNode;
 }) {
   const prefs = useContext(PreferenceSettingsContext);
   const blur = useSharedSelector((state) => state.coverBlur);
-  const works = uniqueWorks(source, items);
+  const works = uniqueWorks(source, items).map(row => ({...row, category: row.category || category || ''}));
   if (!works.length && !children) return null;
   const aspect = computeBatchAspect(works);
   const columns = Math.min(8, Math.round(Number(prefs.gridColumns)));
@@ -47,11 +48,12 @@ export function RelatedShelf({ source, navigate, title, items, children }: Props
         <div className={'related-grid' + (aspect > 1.15 ? ' landscape' : '') + (columns > 0 ? ' fixed-columns' : '')}
           style={columns > 0 ? {'--related-columns': columns} as CSSProperties : undefined}>
           {works.map(work => {
-            const href = '/work/' + [source, work.workId].map(encodeURIComponent).join('/');
+            const href = hrefFor(work);
+            const open = (url: string) => navigate && openFromList(work, works, url, navigate);
             if (work.mediaKind === 'novel' && !work.coverAuthorization && !work.coverBlurred && !blur) {
               return (
                 <a className="related-jacket" key={work.workId} href={href} title={work.title}
-                  onClick={event => navigate && navigateClick(event, navigate, href)}>
+                  onClick={event => navigate && navigateClick(event, open, href)}>
                   <BookJacket work={work} />
                 </a>
               );
@@ -61,18 +63,18 @@ export function RelatedShelf({ source, navigate, title, items, children }: Props
                 <div className={'browse-cover-frame' + (work.coverBlurred ? ' source-blurred' : '')}
                   style={{aspectRatio: aspect}}>
                   {work.coverAuthorization
-                    ? <CoverImage authorization={work.coverAuthorization} alt="" className="cover-image" retryLabel={t('重试封面')} allowUnblur/>
+                    ? <CoverImage authorization={work.coverAuthorization} alt="" className="cover-image" retryLabel={t('重试封面')} allowUnblur sourceBlurred={work.coverBlurred}/>
                     : <MediaPlaceholderIcon mediaKind={work.mediaKind} category={work.category}/>}
                   <a
                     href={href}
                     className="browse-cover-link"
                     aria-label={t('打开作品 ') + work.title}
-                    onClick={event => navigate && navigateClick(event, navigate, href)}
+                    onClick={event => navigate && navigateClick(event, open, href)}
                   />
                 </div>
                 <h3 className="browse-card-title">
-                  <a href={href} title={work.title} onClick={event => navigate && navigateClick(event, navigate, href)}>
-                    <DiscoveryTitle text={work.title}/>
+                  <a href={href} title={work.title} onClick={event => navigate && navigateClick(event, open, href)}>
+                    <span><DiscoveryTitle text={work.title}/></span>
                   </a>
                 </h3>
               </article>
@@ -85,7 +87,7 @@ export function RelatedShelf({ source, navigate, title, items, children }: Props
   );
 }
 
-export function RelatedPanel({ source, workId, initial, remote, navigate }: Props & {
+export function RelatedPanel({ source, category, workId, initial, remote, navigate }: Props & {
   workId: string; initial: unknown; remote: boolean;
 }) {
   const [items, setItems] = useState<ApiWork[]>([]);
@@ -139,7 +141,7 @@ export function RelatedPanel({ source, workId, initial, remote, navigate }: Prop
 
   const combined = reset || !Array.isArray(initial) ? items : [...initial, ...items];
   return (
-    <RelatedShelf source={source} title={t('相关作品')} items={combined} navigate={navigate}>
+    <RelatedShelf category={category} source={source} title={t('相关作品')} items={combined} navigate={navigate}>
       {next && <div ref={active} className="action-row">
         {busy ? <span role="status">{t('正在读取相关作品')}</span> : <>
           {error && <span role="status">{error}</span>}

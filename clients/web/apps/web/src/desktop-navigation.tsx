@@ -9,8 +9,9 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
   const kind = parts[1];
   const params = new URLSearchParams(query);
   const section = kind === 'settings' && params.has('section');
+  const updates = kind === 'library' && params.get('view') === 'recent';
   if (
-    !section &&
+    !section && !updates &&
     !['domain', 'sites', 'source', 'work', 'channel', 'post', 'album', 'rankings', 'reverse-search', 'history', 'offline', 'tavern', 'logs', 'licenses'].includes(
       kind ?? '',
     )
@@ -28,7 +29,7 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
           ? '/work/' + [parts[2], parts[3]].join('/')
           : kind === 'source'
             ? '/sites'
-            : kind === 'history' || kind === 'tavern'
+            : updates || kind === 'history' || kind === 'tavern'
               ? '/library'
               : kind === 'offline'
                 ? '/downloads'

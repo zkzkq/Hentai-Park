@@ -85,11 +85,11 @@ export class SearchSuggestions {
 
   async single(source: string, keyword: string, aggregate: boolean, signal?: AbortSignal) {
     const manifest = this.catalog.manifest(source);
-    if (aggregate && !this.permitted(source)) return {items: []};
+    if (aggregate && (!this.permitted(source) || !this.catalog.suggestionSources([source]).length)) return {items: []};
     const dictionary = await this.dictionary(keyword, [source], true, signal);
     signal?.throwIfAborted();
     const local = localItems(keyword, dictionary);
-    if (!this.permitted(aggregate ? source : undefined) || !manifest.capabilities?.searchSuggestions) {
+    if (!this.permitted(aggregate ? source : undefined) || (aggregate && !this.catalog.suggestionSources([source]).length) || !manifest.capabilities?.searchSuggestions) {
       return merge([], aggregate ? [] : local);
     }
     try {

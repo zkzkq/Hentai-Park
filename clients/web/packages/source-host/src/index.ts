@@ -15,6 +15,7 @@ import { Cookie, CookieJar } from 'tough-cookie';
 import {
   // 旧插件提交的私有状态进入宿主缓存前移除已停用的字段。
   stripRetiredFields,
+  sourceContract,
   compareVersions,
   operationCapability,
   toAbortError,
@@ -38,7 +39,9 @@ import { hostAllowed, mediaRequestHeaders, redirectRequest, REDIRECT_STATUSES } 
 import { configureSourceUserAgent, getSourceUserAgent, withDefaultUserAgent } from './user-agent.js';
 
 export { configureFakeIpAllowed, isFakeIpAllowed, isPrivateAddress } from './network-primitives.js';
-export { lookupSite } from './doh.js';
+export { isLanAddress } from './stream.js';
+export { parseHttpProxy } from './proxy.js';
+export { configureDoh, validateDoh, lookupSite } from './doh.js';
 export { HostError, validateNetworkUrl, type NetworkRequest, type NetworkResponse };
 export { BrowserDocumentQueue };
 export { nativeCookieJar } from './native-cookie-backup.js';
@@ -797,6 +800,7 @@ export interface SourceHostOptions {
 
 function pluginSettings(settings: Record<string, unknown>) {
   const { siteRequestHeaders, siteUserAgent, siteCookieImport, ...plugin } = settings;
+  if (siteRequestHeaders) plugin.__siteHeaders = true;
   return plugin;
 }
 
@@ -899,7 +903,7 @@ export class SourceHost {
     signal: AbortSignal,
   ) {
     const record = this.registry.get(source);
-    if (!record?.enabled) throw new HostError('CONFIG', 'source disabled');
+    if (!record?.enabled || this.restriction(record.manifest)) throw new HostError('CONFIG', 'source disabled');
     const state = await this.privateState(source);
     await this.syncBrowserCookies(record.manifest, state, cookies, initial, signal);
   }
@@ -1244,7 +1248,7 @@ export class SourceHost {
           throw new HostError('RATE_LIMITED', 'account update is in progress');
         }
         const registered = this.registry.get(manifest.key);
-        if (registered && !registered.enabled) throw new HostError('CONFIG', 'source disabled');
+        if (registered && (!registered.enabled || this.restriction(registered.manifest))) throw new HostError('CONFIG', 'source disabled');
         if (
           registered &&
           (resolve(pluginPath) !== resolve(registered.packagePath) || registered.manifest.version !== manifest.version)
@@ -1322,7 +1326,7 @@ export class SourceHost {
 
   constructor(
     private readonly runnerPath: string,
-    private readonly appVersion = '0.19.1',
+    private readonly appVersion = '0.21.0',
     private readonly options: SourceHostOptions = {},
   ) {
     this.browserExecutor = options.browserExecutor;
@@ -1344,12 +1348,18 @@ export class SourceHost {
     this.idleTimer.unref();
   }
 
+  restriction(manifest: Pick<PluginManifest, 'apiVersion' | 'minAppVersion' | 'maxAppVersion'>) {
+    return pluginRestriction(manifest, this.appVersion);
+  }
+
   loadManifest(input: unknown): PluginManifest {
+    const api = (input as Partial<PluginManifest> | null)?.apiVersion;
+    if (typeof api === 'number' && Number.isInteger(api) && api > 0 && api !== sourceContract.apiVersion)
+      throw new PluginVersionError({kind: 'api', version: ''});
     validateManifest(input);
     const m = input as PluginManifest;
-    if (!compatible(this.appVersion, m.minAppVersion, m.maxAppVersion)) {
-      throw new HostError('INCOMPATIBLE', 'plugin is incompatible with this app version');
-    }
+    const restriction = this.restriction(m);
+    if (restriction) throw new PluginVersionError(restriction);
     return m;
   }
 
@@ -1375,7 +1385,7 @@ export class SourceHost {
       const state = await this.privateState(m.key);
       if (signal.aborted) throw runnerError(toAbortError(signal));
       const registered = this.registry.get(m.key);
-      if (registered && !registered.enabled) throw new HostError('CONFIG', 'source disabled');
+      if (registered && (!registered.enabled || this.restriction(registered.manifest))) throw new HostError('CONFIG', 'source disabled');
       if (!operationCapability(method) || m.capabilities?.[operationCapability(method)!] !== true) {
         throw new HostError('UNSUPPORTED', 'capability is not declared');
       }
@@ -1661,6 +1671,8 @@ export class SourceHost {
   }
 
   async setEnabled(source: string, enabled: boolean) {
+    const record = this.registry.get(source);
+    if (enabled && record) this.loadManifest(record.manifest);
     if (!enabled) await this.dispose(source);
     const result = this.registry.setEnabled(source, enabled);
     await this.registry.flush();
@@ -1669,7 +1681,7 @@ export class SourceHost {
 
   mediaContext(source: string, row: unknown): string | undefined {
     const registered = this.registry.get(source);
-    if (!registered?.enabled) throw new HostError('CONFIG', 'source disabled');
+    if (!registered?.enabled || this.restriction(registered.manifest)) throw new HostError('CONFIG', 'source disabled');
     const key = row && typeof row === 'object' ? this.mediaContexts.get(row) : undefined;
     if (!key) return undefined;
     const resource = this.mediaResources.get(key);
@@ -1697,7 +1709,7 @@ export class SourceHost {
     } = {},
   ): Promise<Response> {
     const r = this.registry.get(source);
-    if (!r?.enabled) throw new HostError('CONFIG', 'source disabled');
+    if (!r?.enabled || this.restriction(r.manifest)) throw new HostError('CONFIG', 'source disabled');
     const target = new URL(url);
     const resource = options.mediaContext ? this.mediaResources.get(options.mediaContext) : undefined;
     if (options.mediaContext && (!resource || resource.source !== source)) {
@@ -1743,6 +1755,8 @@ export class SourceHost {
             url,
             method: options.method ?? 'GET',
             headers,
+            // Browser video requests must start on the validated playback origin.
+            ...(!options.image && headers.origin ? { origin: headers.origin } : {}),
             responseType: 'base64',
             signal: options.signal,
             mode: 'browser',
@@ -1891,7 +1905,7 @@ export class SourceHost {
 
   async browserCookies(source: string) {
     const record = this.registry.get(source);
-    if (!record?.enabled) throw new HostError('CONFIG', 'source disabled');
+    if (!record?.enabled || this.restriction(record.manifest)) throw new HostError('CONFIG', 'source disabled');
     return this.cookiesForBrowser(record.manifest, await this.privateState(source));
   }
 
@@ -1935,7 +1949,7 @@ export class SourceHost {
   ) {
     return this.withSourceExecution(source, options, async (signal) => {
       const record = this.registry.get(source);
-      if (!record?.enabled || record.manifest.capabilities?.reverseSearch !== true) {
+      if (!record?.enabled || this.restriction(record.manifest) || record.manifest.capabilities?.reverseSearch !== true) {
         throw new HostError('UNSUPPORTED', 'reverse search is unavailable');
       }
       if (
@@ -1974,7 +1988,7 @@ export class SourceHost {
   ) {
     return this.withSourceExecution(source, options, async (signal) => {
       const record = this.registry.get(source);
-      if (!record?.enabled) throw new HostError('CONFIG', 'source disabled');
+      if (!record?.enabled || this.restriction(record.manifest)) throw new HostError('CONFIG', 'source disabled');
       if (
         !input ||
         typeof input !== 'object' ||
@@ -2067,8 +2081,20 @@ export class SourceHost {
         .filter((setting) => setting.default !== undefined)
         .map((setting) => [setting.key, setting.default]),
     );
+    const settings = { ...defaults, ...state.settings };
+    const network = record.manifest.network;
+    if (typeof settings.siteEndpointOrder === 'string' && network?.endpoints) {
+      const allowed = new Set(network.endpoints.map(entry => entry.key));
+      settings.siteEndpointOrder = [...new Set(settings.siteEndpointOrder.split(','))].filter(key => allowed.has(key)).join(',');
+    }
+    if (network?.legacySetting) {
+      const previous = state.settings[network.legacySetting];
+      const legacy = network.endpoints?.find(e=>e.origin==='https://'+String(previous));
+      if (legacy && state.settings.siteEndpointOrder==null) settings.siteEndpointOrder=legacy.key;
+      delete settings[network.legacySetting];
+    }
     return {
-      settings: structuredClone({ ...defaults, ...state.settings }),
+      settings: structuredClone(settings),
       version: state.settingsVersion,
       updatedAt: state.settingsUpdatedAt,
     };
@@ -2083,6 +2109,13 @@ export class SourceHost {
       const record = this.registry.get(source);
       if (!record) throw new HostError('CONFIG', 'source not registered');
       validateSourceSettings(record.manifest, settings);
+      const order = settings.siteEndpointOrder;
+      if (typeof order === 'string' && order && record.manifest.network?.endpoints) {
+        const allowed = new Set(record.manifest.network.endpoints.map(entry => entry.key));
+        const keys = order.split(',');
+        if (new Set(keys).size !== keys.length || keys.some(key => !allowed.has(key)))
+          throw new HostError('CONFIG', 'invalid endpoint order');
+      }
       const current = await this.privateState(source);
       if (!Number.isSafeInteger(version) || version !== current.settingsVersion) {
         throw new HostError('CONFIG', 'source settings version conflict', { reason: 'SETTINGS_CONFLICT' });
@@ -2122,7 +2155,7 @@ export class SourceHost {
       throw new HostError('RATE_LIMITED', 'account update is in progress');
     }
     const r = this.registry.get(source);
-    if (!r?.enabled || !r.manifest.account) throw new HostError('UNSUPPORTED', 'source account is unavailable');
+    if (!r?.enabled || this.restriction(r.manifest) || !r.manifest.account) throw new HostError('UNSUPPORTED', 'source account is unavailable');
     if (operation === 'enableManaged' && r.manifest.account.managedAccount !== true) {
       throw new HostError('UNSUPPORTED', 'managed account is not declared');
     }
@@ -2241,7 +2274,7 @@ export class SourceHost {
   ) {
     const action = this.mutation.then(async () => {
       const record = this.registry.get(source);
-      if (!record?.enabled || !record.manifest.account) throw new HostError('UNSUPPORTED', 'account is unavailable');
+      if (!record?.enabled || this.restriction(record.manifest) || !record.manifest.account) throw new HostError('UNSUPPORTED', 'account is unavailable');
       await this.dispose(source);
       await this.stateWriting;
       const previous = await this.privateState(source);
@@ -2461,6 +2494,21 @@ export class SourceHost {
   }
 }
 
+export type PluginRestriction = { kind: 'minimum' | 'maximum' | 'api'; version: string };
+export class PluginVersionError extends HostError {
+  constructor(readonly restriction: PluginRestriction) {
+    super('INCOMPATIBLE', 'plugin is incompatible with this app version');
+  }
+}
+
+export function pluginRestriction(m: Pick<PluginManifest, 'apiVersion' | 'minAppVersion' | 'maxAppVersion'>,
+  app: string): PluginRestriction | undefined {
+  if (m.apiVersion !== sourceContract.apiVersion) return {kind: 'api', version: ''};
+  if (compareVersions(app, m.minAppVersion) < 0) return {kind: 'minimum', version: m.minAppVersion};
+  if (m.maxAppVersion && compareVersions(app, m.maxAppVersion) >= 0) return {kind: 'maximum', version: m.maxAppVersion};
+  return undefined;
+}
+
 function compatible(actual: string, required: string, maximum?: string) {
   return compareVersions(actual, required) >= 0 &&
     (maximum === undefined || compareVersions(actual, maximum) < 0);
@@ -2536,7 +2584,8 @@ export function permissionChanges(previous: PluginManifest | undefined, next: Pl
                 ...(m.account.localStorageKeys ?? []).map((v) => `account-storage:${v}`),
               ]
             : []),
-          ...Object.keys(m.capabilities ?? {}).filter((k) => m.capabilities?.[k as keyof typeof m.capabilities] === true),
+          // Diagnostics only orchestrate previously granted read operations.
+          ...Object.keys(m.capabilities ?? {}).filter((k) => k !== 'diagnose' && m.capabilities?.[k as keyof typeof m.capabilities] === true),
         ]
       : [];
   const before = new Set(permissions(previous));
@@ -2628,7 +2677,12 @@ async function relocatedRecord(value: unknown, directory: string | undefined): P
     throw new HostError('CONFIG', 'invalid source registry record');
   }
   const record = value as SourceRegistryRecord;
-  validateManifest(record.manifest);
+  // Retain verified older registrations for replacement. Execution and installation
+  // still validate the original protocol, including after a rollback.
+  const api = record.manifest?.apiVersion;
+  if (Number.isInteger(api) && api > 0 && api !== sourceContract.apiVersion)
+    validateManifest({...record.manifest, apiVersion: sourceContract.apiVersion});
+  else validateManifest(record.manifest);
   if (record.source !== record.manifest.key || record.version !== record.manifest.version || typeof record.enabled !== 'boolean') {
     throw new HostError('INVALID_MANIFEST', 'source registry identity is invalid');
   }

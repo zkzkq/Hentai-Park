@@ -6,6 +6,7 @@ import android.webkit.WebView
 import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import org.json.JSONTokener
 
 internal fun verificationHost(url: String): String? = runCatching {
     val uri = java.net.URI(url)
@@ -49,7 +50,10 @@ internal fun runDeclarativeConfirmation(
     val deadline = clock() + timeoutMs
     var submittedGeneration: Long? = null
     var submissions = 0
-    val maxSubmissions = 4
+    val birthForm = conf.optJSONObject("auto")?.optJSONObject("birthDate") != null
+    val maxSubmissions = if (birthForm) 1 else 4
+    var submittedAction: String? = null
+    var returned = false
     var stableUrl: String? = null
     var stableSince = 0L
 
@@ -93,7 +97,12 @@ internal fun runDeclarativeConfirmation(
         val alreadySubmitted = submittedGeneration == generation || submissions >= maxSubmissions
         val check = """(() => {
             const conf = JSON.parse($rule);
-            const state = $script(conf, $address, $alreadySubmitted);
+            const inspect = $script;
+            const action = conf.auto?.birthDate && !$alreadySubmitted
+                ? inspect(conf, $address, false, 'action') : null;
+            if (action && !action.startsWith('ACTION:') && !action.startsWith('READY:')) return action;
+            const state = inspect(conf, $address, $alreadySubmitted);
+            if (state === 'SUBMITTED' && action) return state + ':' + action.slice(7);
             if (state.startsWith('READY:') && !($ready)({gate:conf.selector,ready:conf.readySelector})) return 'WAITING';
             return state;
         })()"""
@@ -102,6 +111,8 @@ internal fun runDeclarativeConfirmation(
             if (!evalCompleted && !expired()) {
                 evalCompleted = true
                 stableUrl = null
+                submittedGeneration = generation
+                if (birthForm) submissions = maxSubmissions
                 handler.postDelayed(::step, 250L)
             }
         }
@@ -111,16 +122,27 @@ internal fun runDeclarativeConfirmation(
             evalCompleted = true
             handler.removeCallbacks(evalWatchdog)
             if (expired()) return@evaluateJavascript finish(false)
-            val state = raw?.trim('"')
+            val state = raw?.let { runCatching { JSONTokener(it).nextValue() as? String }.getOrNull() }
             // A navigation can start before the submit callback is delivered.
             // Never replay an action on the same document generation, while still
             // allowing a distinct next-stage document generation (up to maxSubmissions).
             val changed = generation != documentGeneration() || view.url != url
-            if (state == "SUBMITTED") {
+            val submitted = state == "SUBMITTED" || state?.startsWith("SUBMITTED:") == true
+            if (submitted) {
                 submittedGeneration = generation
                 submissions++
+                submittedAction = state.substringAfter("SUBMITTED:", "").takeIf { verificationHost(it) == targetHost }
             } else if (state == null || state == "null" || changed) {
                 submittedGeneration = generation
+                if (birthForm) submissions = maxSubmissions
+            } else if (state == "RECEIPT") {
+                // 只接受本次同源表单的回执。回原地址验证，不读取回执里的跳转目标。
+                if (returned || submittedAction != url || generation == submittedGeneration) return@evaluateJavascript finish(false)
+                returned = true
+                stableUrl = null
+                view.loadUrl(targetUrl)
+                handler.postDelayed(::step, 250L)
+                return@evaluateJavascript
             }
             if (!changed && state?.startsWith("READY:") == true &&
                 confirmationStateReady(view, targetUrl, conf)) {
@@ -137,7 +159,7 @@ internal fun runDeclarativeConfirmation(
                 stableUrl = null
             }
             // The next document can briefly have no gate and no ready content.
-            handler.postDelayed(::step, if (state == "SUBMITTED") 350L else 250L)
+            handler.postDelayed(::step, if (submitted) 350L else 250L)
         }
     }
     handler.postDelayed(timeout, timeoutMs)

@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { TextDecoder as HostTextDecoder, TextEncoder as HostTextEncoder } from 'node:util';
 import { cryptoOperation } from './crypto.js';
 import { fileURLToPath } from 'node:url';
-import { CAPABILITY_NAMES, operationCapability } from '@hentai-park/source-contract';
+import { CAPABILITY_NAMES, operationCapability, sourceContract } from '@hentai-park/source-contract';
 import { normalizeRuntimeManifest, legacyInvocation, normalizePluginError } from '@hentai-park/source-runtime';
 import type { PluginManifest } from '@hentai-park/source-contract';
 
@@ -195,6 +195,7 @@ function send(message: unknown) {
 }
 
 let manifest: PluginManifest;
+let unsupportedApi: number | undefined;
 let loaded: Promise<void>;
 const network = new Map<string, { bridgeId: string; invocationId?: string }>();
 let stopped = false;
@@ -360,7 +361,10 @@ async function load() {
   run(polyfill, 'polyfills.js');
   run(await fs.readFile(runtimePath, 'utf8'), 'park_runtime.js');
   run(
+    // Web 宿主支持独立作者目录，插件在注册时决定是否导出相应方法。
     `Park.__native = Object.freeze({
+      authorSearch: true,
+      mixedNovel: true,
       request: args => __call('request', args),
       chatRequest: args => __call('chatRequest', args),
       crypto: (op, args) => __call('crypto', { op, args }),
@@ -389,6 +393,12 @@ async function load() {
   const raw = read<Record<string, unknown>>(
     '({...Park.manifest(__definition.key),account:__definition.account?{...Park.manifest(__definition.key).account,registerUrl:__definition.account.registerUrl}:null,navigationDomains:__definition.navigationDomains,frameDomains:__definition.frameDomains})',
   );
+  if (typeof raw.apiVersion === 'number' && Number.isInteger(raw.apiVersion) &&
+      raw.apiVersion > 0 && raw.apiVersion !== sourceContract.apiVersion) {
+    // Report only the unsupported protocol. Never prepare this script for execution.
+    unsupportedApi = raw.apiVersion;
+    return;
+  }
   const declared = read<Record<string, unknown>>('__definition.capabilities || {}');
   const available = read<Record<string, boolean>>(
     `Object.fromEntries(${JSON.stringify(CAPABILITY_NAMES)}.map(k=>[k,typeof __definition[k]==='function']))`,
@@ -538,6 +548,11 @@ async function handle(line: string) {
     }
 
     await loaded;
+    if (unsupportedApi !== undefined) {
+      if (msg.method === 'manifest') send({ id: msg.id, result: {apiVersion: unsupportedApi} });
+      else send({ id: msg.id, error: {code: 'INCOMPATIBLE', message: 'unsupported plugin API'} });
+      return;
+    }
 
     if (network.has(msg.id)) {
       const entry = network.get(msg.id)!;
@@ -650,7 +665,7 @@ async function handle(line: string) {
         id: msg.id,
         manifestKey: manifest.key,
         state,
-        special: Boolean(account || reverseResult || filterOptions || method.includes('.')),
+        special: Boolean(method === 'diagnose' || account || reverseResult || filterOptions || method.includes('.')),
         method,
         rawParams: msg.params.params ?? null,
         pathName: invocation.path,

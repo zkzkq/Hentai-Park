@@ -7,6 +7,7 @@ public sealed class CoverPrivacyLoader<T>(bool forced,Func<bool> enabled,Func<bo
     private readonly CoverPrivacySlot slot=new(forced);
     private CancellationTokenSource? pending;
     public void Invalidate()=>slot.Invalidate();
+    public void CancelPending(){pending?.Cancel();pending=null;}
     public void Unload(){Invalidate();pending?.Cancel();pending=null;clear();}
     public async Task LoadAsync(bool refresh){
         pending?.Cancel();using var own=new CancellationTokenSource();pending=own;var ct=own.Token;

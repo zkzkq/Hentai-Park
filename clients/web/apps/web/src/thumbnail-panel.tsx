@@ -9,20 +9,24 @@ export function PreviewGrid({ title, className, loading, children }: {
 }) {
   const prefs = usePreferences();
   const columns = Number(prefs.settings.previewColumns);
+  // Honor the requested column count only where every preview remains usable.
+  const gridTemplateColumns = columns
+    ? `repeat(auto-fill, minmax(min(100%, max(72px, calc((100% - ${columns - 1} * var(--preview-gap)) / ${columns}))), 1fr))`
+    : undefined;
   return <>
     <div className="preview-grid-header">
       <h2>{title}</h2>
       {!loading && <select
-        aria-label={t('每行预览数')}
+        aria-label={t('详情页每行预览图数')}
         value={columns}
-        disabled={!prefs.ready || prefs.busy}
+        disabled={!prefs.ready}
         onChange={event => void prefs.save({ previewColumns: Number(event.target.value) })}
       >
         <option value={0}>{t('自动')}</option>
         {[2,3,4,5,6,7,8].map(n => <option key={n} value={n}>{t('每行 {count} 个', {count: n})}</option>)}
       </select>}
     </div>
-    <div className={className} style={columns ? {gridTemplateColumns: 'repeat(' + columns + ', minmax(0, 1fr))'} : undefined}>
+    <div className={className} style={{gridTemplateColumns}}>
       {children}
     </div>
   </>;
@@ -40,16 +44,84 @@ function ThumbnailImage({item,page,href,navigate}:{item:Thumbnail;page:number;hr
  return <div className="work-thumbnail-link">{href?<a href={href} aria-label={t('阅读第')+page+t('页')} onClick={event=>{if(navigate&&event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{content}</a>:content}
    {unavailable?<button className="chip" onClick={()=>{setFailed(false);setAttempt(n=>n+1);}}>{t('重试图片')}</button>:null}</div>;
 }
-export function ThumbnailPanel({source,workId,available,total,readHref,navigate,initialItems}:{initialItems:Thumbnail[];source:string;workId:string;available:boolean;total?:number;readHref?:string;navigate?:(href:string)=>void}) {
- const [items,setItems]=useState<Thumbnail[]>([]),[visible,setVisible]=useState(20),[hasNext,setHasNext]=useState(available),[page,setPage]=useState(1),[busy,setBusy]=useState(false),[error,setError]=useState('');const active=useRef<AbortController|undefined>(undefined);
- const sentinel=useRef<HTMLDivElement>(null),[automatic,setAutomatic]=useState(false);
- const base='/api/v1/works/'+[source,workId].map(encodeURIComponent).join('/');
- useEffect(()=>{active.current?.abort();setItems(initialItems);setPage(1);setVisible(20);setAutomatic(false);setError('');setBusy(false);setHasNext(available&&(total===undefined||initialItems.length<total));return()=>active.current?.abort();},[base,available,total,initialItems]);
- const more=async()=>{setAutomatic(true);if(visible<items.length){setVisible(n=>n+40);return;}const abort=new AbortController();active.current?.abort();active.current=abort;setBusy(true);setError('');try{const value=await request<{items:Thumbnail[];hasNext:boolean}>(base+'/thumbnails?page='+page,{signal:abort.signal});if(abort.signal.aborted)return;const identity=(row:Thumbnail)=>JSON.stringify([row.index,row.mediaAuthorization.resourceKey,row.offsetX,row.offsetY]);const seen=new Set(items.map(identity));const fresh=value.items.filter(row=>!seen.has(identity(row))&&Boolean(seen.add(identity(row))));if(!fresh.length&&value.hasNext)throw new Error(t('来源未返回新的页面预览，请重试。'));setItems(previous=>[...previous,...fresh]);setVisible(n=>n+value.items.length);setPage(n=>n+1);setHasNext(value.hasNext);}catch(reason){if(!abort.signal.aborted)setError(String(reason));}finally{if(!abort.signal.aborted)setBusy(false);}};
- useEffect(()=>{const target=sentinel.current;if(!target||!automatic||busy||error||!(visible<items.length||hasNext))return;const observer=new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting)){observer.disconnect();void more();}},{rootMargin:'200px'});observer.observe(target);return()=>observer.disconnect();},[automatic,busy,error,visible,items.length,hasNext]);
- if(!items.length&&!available&&!error)return null;
- return <section className="work-thumbnail-section"><PreviewGrid title={t('页面预览')} className="work-thumbnail-grid">{items.slice(0,visible).map((item,index)=>{
-   const page=(item.index??index)+1;
-   return <figure key={item.index??index}><ThumbnailImage item={item} page={page} href={readHref?readHref+'?page='+page:undefined} navigate={navigate}/><figcaption>{page}</figcaption></figure>;
- })}</PreviewGrid><div ref={sentinel}/>{busy?<p role="status">{t("正在读取页面预览")}</p>:null}{error?<p role="status">{error}<button className="chip" onClick={()=>void more()}>{t('重试')}</button></p>:null}{visible<items.length||hasNext?<button className="chip" disabled={busy} onClick={()=>void more()}>{t('加载更多预览')}</button>:null}</section>;
+const initialCount = 8;
+const batchSize = 20;
+const emptyThumbnails: Thumbnail[] = [];
+
+export function ThumbnailPanel({source,workId,available,total,readHref,navigate,initialItems=emptyThumbnails}:{initialItems?:Thumbnail[];source:string;workId:string;available:boolean;total?:number;readHref?:string;navigate?:(href:string)=>void}) {
+  const [items,setItems] = useState(initialItems);
+  const [visible,setVisible] = useState(initialCount);
+  const [hasNext,setHasNext] = useState(available);
+  const [page,setPage] = useState(1);
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  const active = useRef<AbortController|undefined>(undefined);
+  const section = useRef<HTMLElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const base = '/api/v1/works/'+[source,workId].map(encodeURIComponent).join('/');
+  useEffect(()=>{
+    setItems(initialItems);
+    setPage(1);
+    setVisible(initialCount);
+    setError('');
+    setBusy(false);
+    setHasNext(available && (total===undefined || initialItems.length<total));
+    return ()=>active.current?.abort();
+  },[base,available,total,initialItems]);
+
+  async function more() {
+    if (busy) return;
+    if (visible<items.length) {
+      setVisible(Math.min(items.length,visible+batchSize));
+      return;
+    }
+    const abort = new AbortController();
+    active.current = abort;
+    setBusy(true);
+    setError('');
+    try {
+      const value = await request<{items:Thumbnail[];hasNext:boolean}>(base+'/thumbnails?page='+page,{signal:abort.signal});
+      if (abort.signal.aborted) return;
+      const identity = (row:Thumbnail)=>JSON.stringify([row.index,row.mediaAuthorization.resourceKey,row.offsetX,row.offsetY]);
+      const seen = new Set(items.map(identity));
+      const fresh = value.items.filter(row=>!seen.has(identity(row)) && Boolean(seen.add(identity(row))));
+      if (!fresh.length && value.hasNext) throw new Error(t('来源未返回新的页面预览，请重试。'));
+      setItems([...items,...fresh]);
+      setVisible(items.length+Math.min(fresh.length,batchSize));
+      setPage(page+1);
+      setHasNext(value.hasNext);
+    } catch(reason) {
+      if (!abort.signal.aborted) setError(String(reason));
+    } finally {
+      if (!abort.signal.aborted) setBusy(false);
+    }
+  }
+
+  function collapse() {
+    setVisible(initialCount);
+    setError('');
+    requestAnimationFrame(()=>{
+      moreButton.current?.focus({preventScroll:true});
+      section.current?.scrollIntoView({block:'start'});
+    });
+  }
+
+  if (!items.length && !hasNext && !error) return null;
+  return <section className="work-thumbnail-section" ref={section}>
+    <PreviewGrid title={t('页面预览')} className="work-thumbnail-grid">
+      {items.slice(0,visible).map((item,index)=>{
+        const number=(item.index??index)+1;
+        return <figure key={item.index??index}>
+          <ThumbnailImage item={item} page={number} href={readHref?readHref+'?page='+number:undefined} navigate={navigate}/>
+          <figcaption>{number}</figcaption>
+        </figure>;
+      })}
+    </PreviewGrid>
+    {busy && <p role="status">{t("正在读取页面预览")}</p>}
+    {error && <p role="alert">{error}</p>}
+    <div className="action-row">
+      {(visible<items.length || hasNext) && <button ref={moreButton} className="chip" disabled={busy} onClick={()=>void more()}>{t(error?'重试':'加载更多预览')}</button>}
+      {Math.min(visible,items.length)>initialCount && <button className="chip" disabled={busy} onClick={collapse}>{t('收起')}</button>}
+    </div>
+  </section>;
 }

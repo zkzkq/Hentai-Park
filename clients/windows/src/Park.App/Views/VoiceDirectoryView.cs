@@ -73,6 +73,7 @@ internal static class VoiceDirectoryView
         void Render(bool failed = false)
         {
             panel.Children.Clear();
+            var headerRow = new Park.App.Controls.FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 6 };
             if (parents.Count != 0)
             {
                 var back = ParkKit.TonalButton(L.Tr("返回"), "\uE72B", onClick: () =>
@@ -81,12 +82,28 @@ internal static class VoiceDirectoryView
                     Render();
                 });
                 back.IsEnabled = pending == null;
-                panel.Children.Add(back);
+                headerRow.Children.Add(back);
             }
-            panel.Children.Add(new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap });
-            var controls = new StackPanel { Spacing = 8, Orientation = Orientation.Horizontal };
-            controls.Children.Add(Filter(false, form, v => { form = v; Render(); }));
-            controls.Children.Add(Filter(true, language, v => { language = v; Render(); }));
+            var directoryName = new TextBlock
+            {
+                Text = name,
+                FontFamily = ParkTheme.SansFont,
+                FontSize = 16,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = ParkTheme.Current.OnSurface,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            if (parents.Count > 0) DiscoveryTitles.Shared.BindText(directoryName);
+            headerRow.Children.Add(directoryName);
+            panel.Children.Add(headerRow);
+            var controls = new Park.App.Controls.FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 8 };
+            var formFilter = Filter(false, form, v => { form = v; Render(); });
+            formFilter.Header = L.Tr("媒体类型");
+            var langFilter = Filter(true, language, v => { language = v; Render(); });
+            langFilter.Header = L.Tr("语言");
+            controls.Children.Add(formFilter);
+            controls.Children.Add(langFilter);
             panel.Children.Add(controls);
             var captions = folder.Entries.Where(x => x.Type == "subtitle" && x.SubtitleLanguage == "zh").ToArray();
             var mixed = folder.Entries.Any(x => x.Type == "audio") && folder.Entries.Any(x => x.Type == "video");
@@ -116,8 +133,14 @@ internal static class VoiceDirectoryView
                 var row = new Grid { ColumnSpacing = 12 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                row.Children.Add(new TextBlock { Text = node.Name, TextWrapping = TextWrapping.Wrap,
-                    VerticalAlignment = VerticalAlignment.Center });
+                row.Children.Add(DiscoveryTitles.Remote(new TextBlock
+                {
+                    Text = node.Name,
+                    FontFamily = ParkTheme.SansFont,
+                    Foreground = ParkTheme.Current.OnSurface,
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                }));
                 var label = directory ? L.Tr("目录") : L.Tr("播放");
                 var open = ParkKit.TonalButton(label, directory ? "\uE8B7" : "\uE768", onClick: () =>
                 {
@@ -134,14 +157,26 @@ internal static class VoiceDirectoryView
                 row.Children.Add(open);
                 rows.Add(row);
             }
-            if (rows.Count > 0) panel.Children.Add(ParkKit.RowGroupCard($"{rows.Count}", rows));
+            if (rows.Count > 0) panel.Children.Add(ParkKit.RowGroupCard($"{L.Tr("目录")} · {rows.Count}", rows));
             if (pending != null) panel.Children.Add(new ProgressRing { IsActive = true, Width = 32, Height = 32 });
             else
             {
-                if (failed) panel.Children.Add(new TextBlock { Text = L.Tr("章节目录暂不可用") });
+                if (failed) panel.Children.Add(new TextBlock
+                {
+                    Text = L.Tr("章节目录暂不可用"),
+                    FontFamily = ParkTheme.SansFont,
+                    Foreground = ParkTheme.Current.OnSurfaceVariant,
+                    TextWrapping = TextWrapping.Wrap,
+                });
                 if (folder.NextPage != null)
-                    panel.Children.Add(ParkKit.TonalButton(failed ? L.Tr("重试") : L.Tr("加载更多"), onClick: () => _ = LoadAsync()));
-                else if (rows.Count == 0) panel.Children.Add(new TextBlock { Text = L.Tr("目录为空") });
+                    panel.Children.Add(ParkKit.TonalButton(failed ? L.Tr("重试") : L.Tr("加载更多"), failed ? "\uE72C" : "\uE74B", onClick: () => _ = LoadAsync()));
+                else if (rows.Count == 0) panel.Children.Add(new TextBlock
+                {
+                    Text = L.Tr("目录为空"),
+                    FontFamily = ParkTheme.SansFont,
+                    Foreground = ParkTheme.Current.OnSurfaceVariant,
+                    TextWrapping = TextWrapping.Wrap,
+                });
             }
         }
         return panel;

@@ -7,6 +7,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.media.AudioManager
 import android.text.SpannableStringBuilder
@@ -146,10 +148,10 @@ internal class VideoControls(
     private var centerPlay: ImageButton? = null
     private var loadingSpinner: android.widget.ProgressBar? = null
     private var centerShowing = false
-    private var playIconPlaying: Boolean? = null
+    private var playIcon: Int? = null
     private var popup: PopupWindow? = null
     private var menu: VideoMenu? = null
-    // 按优先级从低到高放进更多菜单的底栏胶囊；空间不足时先收起低优先级的。
+    // 底栏按钮按优先级从低到高排列，空间不足时先将低优先级的收进更多菜单。
     private val collapsed = HashSet<Int>()
 
     private val gestures = VideoGestures(
@@ -195,8 +197,8 @@ internal class VideoControls(
             Color.WHITE, Color.TRANSPARENT, Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, null
         ))
         view.findViewById<DefaultTimeBar>(R.id.exo_progress)?.apply {
-            setPlayedColor(colors.accent)
-            setScrubberColor(colors.accent)
+            setPlayedColor(Color.WHITE)
+            setScrubberColor(Color.WHITE)
         }
         wireControls()
         player.addListener(listener)
@@ -221,8 +223,7 @@ internal class VideoControls(
         if (fullscreen == active) return
         dismissPopups()
         fullscreen = active
-        gestures.setAllowZoom(active)
-        gestures.resetTransform()
+        gestures.setFullscreen(active)
         if (!active) gestures.restoreBrightness()
         applyChrome()
     }
@@ -249,6 +250,7 @@ internal class VideoControls(
 
     fun setQueue(label: String?, open: (() -> Unit)?) {
         queue = if (label != null && open != null) label to open else null
+        updateMenuButton()
     }
 
     fun setQueueSteps(prev: (() -> Unit)?, next: (() -> Unit)?) {
@@ -292,6 +294,7 @@ internal class VideoControls(
         recordLabel = label
         recordEnabled = enabled
         recordClick = onClick
+        updateMenuButton()
     }
 
     fun setOffline(value: Boolean) { offline = value }
@@ -365,7 +368,7 @@ internal class VideoControls(
             setOnClickListener { onRotate?.invoke() }
         }
         view.findViewById<ImageButton>(R.id.video_more)?.apply {
-            contentDescription = tr("更多")
+            setColorFilter(Color.WHITE)
             setOnClickListener { showMenu(it) }
         }
         view.findViewById<ImageButton>(R.id.video_fullscreen)?.setOnClickListener { onFullscreen?.invoke(!fullscreen) }
@@ -400,7 +403,7 @@ internal class VideoControls(
     private fun isWindowPortrait() = activity.resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
 
     /**
-     * 底栏胶囊的显示规则：竖屏全屏只保留时间轴与传输键，其余进菜单；倍速只在横屏全屏直显。
+     * 竖屏全屏只保留时间轴与传输键，其余进菜单；倍速只在横屏全屏直显。
      * 之后按可用宽度从低优先级起收进菜单（倍速、字幕、选集、清晰度），窄屏和大字体下不挤掉全屏键。
      */
     private fun updateChips() {
@@ -454,6 +457,7 @@ internal class VideoControls(
             val visibility = if (id in shown) View.VISIBLE else View.GONE
             view.findViewById<View>(id)?.let { if (it.visibility != visibility) it.visibility = visibility }
         }
+        updateMenuButton()
     }
 
     // ---- 播放与暂停 ----
@@ -469,14 +473,18 @@ internal class VideoControls(
     }
 
     private fun updatePlayUi() {
-        val playing = player.isPlaying
-        val changed = playIconPlaying != null && playIconPlaying != playing
-        playIconPlaying = playing
-        view.findViewById<ImageButton>(R.id.video_play)?.let { btn ->
-            swapIcon(btn, if (playing) R.drawable.video_pause else R.drawable.video_play, changed)
-            btn.contentDescription = tr(if (playing) "暂停" else "播放")
+        val ended = player.playbackState == Player.STATE_ENDED
+        val (icon, label) = when {
+            ended -> R.drawable.replay_action to "重播"
+            player.isPlaying -> R.drawable.video_pause to "暂停"
+            else -> R.drawable.video_play to "播放"
         }
-        if (player.playbackState == Player.STATE_ENDED) gestures.showControls()
+        view.findViewById<ImageButton>(R.id.video_play)?.let { btn ->
+            if (playIcon != icon) swapIcon(btn, icon, playIcon != null)
+            playIcon = icon
+            btn.contentDescription = tr(label)
+        }
+        if (ended) gestures.showControls()
         gestures.onPlaybackStateUpdated()
         updateCenterPlay()
     }
@@ -510,6 +518,19 @@ internal class VideoControls(
         }
         view.addView(btn, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
         centerPlay = btn
+        // On short inline players the center button must not intercept timeline taps.
+        val bottomBar = view.findViewById<View>(R.id.video_bottom_bar)
+        bottomBar?.addOnLayoutChangeListener { bar, _, _, _, _, _, _, _, _ ->
+            val available = (view.height - bar.height).coerceAtLeast(0)
+            val side = minOf(size, available)
+            if (btn.layoutParams.width != side) {
+                btn.layoutParams = btn.layoutParams.apply { width = side; height = side }
+                val padding = side / 4
+                btn.setPadding(padding, padding, padding, padding)
+            }
+            btn.translationY = minOf(0f, available - (view.height + side) / 2f)
+            updateCenterPlay()
+        }
         updateCenterPlay()
     }
 
@@ -519,8 +540,8 @@ internal class VideoControls(
         val state = player.playbackState
         val ended = state == Player.STATE_ENDED
         btn.setImageResource(if (ended) R.drawable.replay_action else R.drawable.video_play)
-        btn.contentDescription = tr(if (ended) "重试" else "播放")
-        val show = !resolving && !scrubbing && !player.isPlaying && (state == Player.STATE_READY || ended)
+        btn.contentDescription = tr(if (ended) "重播" else "播放")
+        val show = btn.layoutParams.width >= dp(48) && !resolving && !scrubbing && !player.isPlaying && (state == Player.STATE_READY || ended)
         if (centerShowing == show && btn.visibility == (if (show) View.VISIBLE else View.INVISIBLE)) return
         centerShowing = show
         btn.animate().cancel()
@@ -582,69 +603,105 @@ internal class VideoControls(
 
     private fun showEpisodePicker(anchor: View) {
         if (episodes.size < 2) return
-        showChoices(anchor, episodes, episodeIndex) { if (it != episodeIndex) onEpisode?.invoke(it) }
+        showChoices(anchor, episodes, episodeIndex, multiline = true) { if (it != episodeIndex) onEpisode?.invoke(it) }
     }
 
     /** 锚定在按钮上的选择面板，当前项使用主题选中色；选项多时限高滚动。打开期间保持控制层。 */
-    private fun showChoices(anchor: View, labels: List<String>, current: Int, pick: (Int) -> Unit) {
+    private fun showChoices(
+        anchor: View, labels: List<String>, current: Int, multiline: Boolean = false, pick: (Int) -> Unit,
+    ) {
         dismissPopups()
+        if (released || !anchor.isAttachedToWindow || !anchor.isLaidOut || !anchor.isShown) return
+
+        // Compare the visible frame, cutout insets and anchor in screen coordinates, even in split screen.
+        val root = anchor.rootView
+        val origin = IntArray(2)
+        root.getLocationOnScreen(origin)
+        val insets = ViewCompat.getRootWindowInsets(anchor)?.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
+        )
+        val safe = Rect()
+        anchor.getWindowVisibleDisplayFrame(safe)
+        if (!safe.intersect(
+                origin[0] + (insets?.left ?: 0), origin[1] + (insets?.top ?: 0),
+                origin[0] + root.width - (insets?.right ?: 0), origin[1] + root.height - (insets?.bottom ?: 0),
+            )) return
+        val screen = IntArray(2)
+        anchor.getLocationOnScreen(screen)
+        val above = screen[1] - safe.top - dp(4)
+        val below = safe.bottom - screen[1] - anchor.height - dp(4)
+        val maxH = minOf(safe.height() / 2, maxOf(above, below))
+        val maxW = minOf(dp(if (multiline) 360 else 250), safe.width() - 2 * dp(8))
+        if (maxH <= 0 || maxW <= 0) return
         val panel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.video_menu_bg)
-            background.setTint(colors.surface)
             val p = dp(5)
             setPadding(p, p, p, p)
         }
         labels.forEachIndexed { i, label ->
             panel.addView(TextView(activity).apply {
                 text = label
-                textSize = 13f
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                maxWidth = dp(240)
+                textSize = if (multiline) 14f else 13f
+                if (!multiline) {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                }
+                gravity = if (multiline) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
                 minWidth = dp(72)
-                gravity = Gravity.CENTER
                 minHeight = dp(48)
+                isFocusable = true
                 isSelected = i == current
-                if (isSelected) setBackgroundColor(colors.selection)
+                if (isSelected) {
+                    setBackgroundColor(colors.selection)
+                    if (multiline) typeface = if (android.os.Build.VERSION.SDK_INT >= 28)
+                        Typeface.create(typeface, 600, false) else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                }
                 setTextColor(if (isSelected) colors.onSelection else colors.textPrimary)
-                setPadding(dp(20), dp(9), dp(20), dp(9))
+                val side = dp(if (multiline) 16 else 20)
+                setPadding(side, dp(9), side, dp(9))
                 setOnClickListener {
                     dismissPopups()
                     pick(i)
                 }
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        val maxH = (activity.resources.displayMetrics.heightPixels * 0.5f).toInt()
-        val scroll = object : ScrollView(activity) {
-            override fun onMeasure(widthSpec: Int, heightSpec: Int) =
-                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST))
-        }.apply {
-            isVerticalScrollBarEnabled = false
+        val scroll = ScrollView(activity).apply {
+            // Keep the edges stationary as the list scrolls and shield text from moving video.
+            setBackgroundResource(R.drawable.video_menu_bg)
+            (background.mutate() as android.graphics.drawable.GradientDrawable).setColor(colors.surface)
+            clipToOutline = true
             addView(panel)
         }
-        val pop = PopupWindow(scroll, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
+        scroll.measure(
+            View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST),
+        )
+        val pop = PopupWindow(scroll, scroll.measuredWidth, scroll.measuredHeight, true).apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             isOutsideTouchable = true
             elevation = 8 * density
         }
-        scroll.measure(
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST),
-        )
         gestures.holdControls(true)
         pop.setOnDismissListener {
             if (popup === pop) popup = null
             gestures.holdControls(false)
+            if (!released && anchor.isShown && !anchor.isInTouchMode) anchor.requestFocus()
         }
-        val loc = IntArray(2)
-        anchor.getLocationInWindow(loc)
-        if (loc[1] < activity.resources.displayMetrics.heightPixels / 2) {
-            pop.showAsDropDown(anchor, 0, dp(4), Gravity.END)
-        } else {
-            pop.showAsDropDown(anchor, 0, -(scroll.measuredHeight + anchor.height), Gravity.CENTER_HORIZONTAL)
+        val x = (screen[0] + (anchor.width - pop.width) / 2)
+            .coerceIn(safe.left + dp(8), safe.right - dp(8) - pop.width)
+        val y = if (above >= below) screen[1] - dp(4) - pop.height else screen[1] + anchor.height + dp(4)
+        val window = IntArray(2)
+        anchor.getLocationInWindow(window)
+        // The measured x is a physical screen coordinate regardless of the locale.
+        val left = Gravity.getAbsoluteGravity(Gravity.START, View.LAYOUT_DIRECTION_LTR)
+        pop.showAtLocation(anchor, Gravity.TOP or left,
+            x - screen[0] + window[0], y - screen[1] + window[1])
+        scroll.post {
+            panel.getChildAt(current)?.let { row ->
+                if (!scroll.isInTouchMode) row.requestFocus()
+                scroll.scrollTo(0, row.top - panel.paddingTop)
+            }
         }
-        if (current > 0) scroll.post { panel.getChildAt(current)?.let { scroll.scrollTo(0, it.top - dp(40)) } }
         popup = pop
     }
 
@@ -655,33 +712,52 @@ internal class VideoControls(
 
     // ---- 更多菜单 ----
 
+    private val speedInMenu get() = !live && R.id.video_speed in collapsed
+    private val captionsInMenu get() = !live && R.id.video_captions in collapsed
+    private val qualityInMenu get() = qualities.size > 1 && R.id.video_quality in collapsed
+    private val episodesInMenu get() = episodes.size > 1 && R.id.video_episodes in collapsed
+    // 直播弹幕复用字幕键，点播弹幕没有单独的底栏按钮。
+    private val danmakuInMenu get() = danmakuAvailable && danmakuToggle != null && (!live || R.id.video_captions in collapsed)
+    private val areaInMenu get() = live && danmakuAvailable && danmakuOn && danmakuAreaClick != null
+    private val recordInMenu get() = live && recordLabel != null && recordClick != null
+    private val hasMenuCommands get() = speedInMenu || qualityInMenu || episodesInMenu || queue != null ||
+        danmakuInMenu || areaInMenu || recordInMenu || (captionsInMenu && captionsAvailable())
+
+    private fun updateMenuButton() {
+        if (released) return
+        val button = view.findViewById<ImageButton>(R.id.video_more) ?: return
+        val more = hasMenuCommands
+        val label = tr(if (more) "更多" else "详细信息")
+        if (button.contentDescription == label) return
+        button.setImageResource(if (more) R.drawable.video_more else R.drawable.video_info)
+        button.contentDescription = label
+    }
+
     private fun showMenu(anchor: View) {
         dismissPopups()
-        val qualityCollapsed = qualities.size > 1 && R.id.video_quality in collapsed
-        val episodesCollapsed = episodes.size > 1 && R.id.video_episodes in collapsed
         val drawer = VideoMenu(activity, tr, colors, VideoMenu.Actions(
-            showSpeed = !live && R.id.video_speed in collapsed,
-            showCaptions = !live && R.id.video_captions in collapsed,
+            showSpeed = speedInMenu,
+            showCaptions = captionsInMenu && hasMenuCommands,
             speeds = speeds,
             speed = { userSpeed },
             onSpeed = { applyUserSpeed(it, true) },
             quality = qualities.getOrNull(qualityIndex),
-            onQuality = if (qualityCollapsed) ({ view.post { showQualityPicker(anchor) } }) else null,
+            onQuality = if (qualityInMenu) ({ view.post { showQualityPicker(anchor) } }) else null,
             captionsAvailable = captionsAvailable(),
             captionsOn = captionsOn(),
             onCaptions = { toggleCaptions() },
-            onEpisodes = if (episodesCollapsed) ({
+            onEpisodes = if (episodesInMenu) ({
                 val sheet = onOpenEpisodesSheet
                 if (sheet != null) sheet() else view.post { showEpisodePicker(anchor) }
             }) else null,
             queue = queue?.let { (label, open) -> label to { open() } },
-            danmakuOn = if (danmakuAvailable) danmakuOn else null,
-            onDanmakuToggle = if (danmakuAvailable) danmakuToggle else null,
-            danmakuArea = if (live && danmakuAvailable && danmakuOn) danmakuAreaLabel else null,
-            onDanmakuArea = if (live && danmakuAvailable && danmakuOn) danmakuAreaClick else null,
-            recordLabel = if (live) recordLabel else null,
+            danmakuOn = if (danmakuInMenu) danmakuOn else null,
+            onDanmakuToggle = if (danmakuInMenu) danmakuToggle else null,
+            danmakuArea = if (areaInMenu) danmakuAreaLabel else null,
+            onDanmakuArea = if (areaInMenu) danmakuAreaClick else null,
+            recordLabel = if (recordInMenu) recordLabel else null,
             recordEnabled = recordEnabled,
-            onRecord = if (live) recordClick else null,
+            onRecord = if (recordInMenu) recordClick else null,
             infoRows = videoInfoRows(),
             onDismiss = { gestures.holdControls(false) },
         ))
@@ -827,9 +903,6 @@ internal class VideoControls(
         }
         view.findViewById<LinearLayout>(R.id.video_bottom_bar)?.let {
             if (fullscreen) it.setPadding(side, 0, side, dp(16)) else it.setPadding(dp(8), 0, dp(8), dp(4))
-        }
-        view.findViewById<View>(R.id.exo_progress)?.let { bar ->
-            bar.layoutParams = (bar.layoutParams as LinearLayout.LayoutParams).apply { bottomMargin = if (fullscreen) 0 else dp(-8) }
         }
         view.findViewById<LinearLayout>(R.id.video_button_row)?.let { gaps(it, if (fullscreen) dp(14) else dp(6), 2) }
         view.findViewById<ImageButton>(R.id.video_fullscreen)?.apply {

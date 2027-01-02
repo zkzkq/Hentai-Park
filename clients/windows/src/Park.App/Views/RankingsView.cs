@@ -18,25 +18,32 @@ using Windows.System;
 
 namespace Park.App.Views;
 
-internal sealed class RankingsView : UserControl
+internal sealed class RankingsView : WorkspacePage
 {
     private static readonly string[] SectionOrder = ["market", "site"];
     private static readonly string[] KindOrder = ["work", "actress", "genre", "seller"];
 
     private readonly MainWindow _window;
-    private readonly DiscoveryTitles _titles = new();
+    private readonly DiscoveryTitles _titles = DiscoveryTitles.Shared;
     private readonly List<RankingBoard> _allBoards;
     private readonly List<string> _categories;
     private readonly StackPanel _body = new() { Spacing = 14 };
-    private readonly StackPanel _selectorCardContent = new() { Spacing = 12 };
-    private readonly FlowWrapPanel _boardSelectors = new() { HorizontalSpacing = 12, VerticalSpacing = 10 };
-    private readonly FlowWrapPanel _optionSelectors = new() { HorizontalSpacing = 12, VerticalSpacing = 10 };
+    private readonly StackPanel _selectorCardContent = new() { Spacing = 0 };
+    private readonly FlowWrapPanel _boardSelectors = new() { HorizontalSpacing = 12, VerticalSpacing = 8 };
+    private readonly FlowWrapPanel _inlineOptionHost = new() { HorizontalSpacing = 8, VerticalSpacing = 4, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+    private readonly FlowWrapPanel _optionSelectors = new() { HorizontalSpacing = 14, VerticalSpacing = 8 };
+    private readonly Border _optionBand = new() { Visibility = Visibility.Collapsed };
     private readonly TextBlock _metricText = new()
     {
         FontFamily = ParkTheme.SansFont,
-        FontSize = 13,
+        FontSize = 12.5,
         Foreground = ParkTheme.Current.OnSurfaceVariant,
         TextWrapping = TextWrapping.Wrap,
+    };
+    private readonly StackPanel _metricBanner = new()
+    {
+        Orientation = Orientation.Horizontal,
+        Spacing = 6,
         Visibility = Visibility.Collapsed,
     };
     private readonly TextBlock _hiddenNotice = new()
@@ -75,7 +82,10 @@ internal sealed class RankingsView : UserControl
     internal RankingsView(MainWindow window, string? initialDomain = null, RankingBoard? initialBoard = null)
     {
         _window = window;
+        UsesVisibleDomains = true;
+        var hidden = AppSettings.Instance.HiddenDomains;
         _allBoards = AppHost.Instance.Sources.RankingBoards()
+            .Where(b => !hidden.Contains(b.Category) && !hidden.Contains(b.Source.Category))
             .Where(b => SectionOrder.Contains(b.Section) && KindOrder.Contains(b.Kind))
             .ToList();
         var domainOrder = AppSettings.Instance.DomainOrder;
@@ -84,51 +94,67 @@ internal sealed class RankingsView : UserControl
             .Where(cat => _allBoards.Any(b => b.Category == cat))
             .ToList();
 
-        _blockedButton = ParkKit.CompactIconButton("\uED1A", L.Tr("显示已屏蔽内容"), ToggleBlocked);
-        _refreshButton = ParkKit.CompactIconButton("\uE72C", L.Tr("刷新"), () => _ = LoadAsync(reset: true));
-        _configButton = ParkKit.CompactIconButton("\uE713", L.Tr("排行榜配置"), () => _ = OpenConfigurationAsync());
+        _blockedButton = ParkKit.TonalButton(L.Tr("显示已屏蔽内容"), "\uED1A", onClick: ToggleBlocked);
+        _refreshButton = ParkKit.TonalButton(L.Tr("刷新"), "\uE72C", onClick: () => _ = LoadAsync(reset: true));
+        _configButton = ParkKit.TonalButton(L.Tr("排行榜配置"), "\uE713", onClick: () => _ = OpenConfigurationAsync());
         _configButton.IsEnabled = _allBoards.Count > 0;
 
-        var header = new Grid { ColumnSpacing = 12 };
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.Children.Add(ParkKit.SerifHeader(L.Tr("排行榜"), 26));
-
-        var tools = new StackPanel
+        var tools = new Park.App.Controls.FlowWrapPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
+            HorizontalSpacing = 8, VerticalSpacing = 6,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { _titles.Controls, _blockedButton, _refreshButton, _configButton },
+            Children = { _blockedButton, _refreshButton, _configButton },
         };
-        Grid.SetColumn(tools, 1);
-        header.Children.Add(tools);
-        _body.Children.Add(header);
-
         if (_allBoards.Count == 0)
         {
             _body.Children.Add(ParkKit.EmptyState(
                 "\uE8CB",
                 L.Tr("暂无可用排行榜"),
                 L.Tr("在站点管理中启用或安装站点"),
-                ParkKit.TonalButton(L.Tr("查看全部"), onClick: () => _window.OpenSourceManagement())));
+                ParkKit.TonalButton(L.Tr("管理站点"), onClick: () => _window.OpenSourceManagement())));
         }
         else
         {
             var c = ParkTheme.Current;
-            _selectorCardContent.Children.Add(_boardSelectors);
-            _selectorCardContent.Children.Add(_optionSelectors);
-            _selectorCardContent.Children.Add(_metricText);
+            _optionBand.Background = c.ContainerHigh;
+            _optionBand.BorderBrush = c.OutlineVariant;
+            _optionBand.BorderThickness = new Thickness(0, 1, 0, 0);
+            _optionBand.CornerRadius = new CornerRadius(0, 0, 11, 11);
+            _optionBand.Padding = new Thickness(14, 8, 14, 8);
+            var filterHeader = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0),
+                Children =
+                {
+                    new FontIcon { Glyph = "\uE71C", FontSize = 11.5, Foreground = c.OnSurfaceVariant, VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = L.Tr("筛选"), FontSize = 12, FontWeight = FontWeights.Medium, Foreground = c.OnSurfaceVariant, VerticalAlignment = VerticalAlignment.Center },
+                },
+            };
+            var optionBandRow = new Grid { ColumnSpacing = 10 };
+            optionBandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            optionBandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            optionBandRow.Children.Add(filterHeader);
+            Grid.SetColumn(_optionSelectors, 1);
+            optionBandRow.Children.Add(_optionSelectors);
+            _optionBand.Child = optionBandRow;
+
+            _selectorCardContent.Children.Add(new Border { Padding = new Thickness(14, 10, 14, 10), Child = _boardSelectors });
+            _selectorCardContent.Children.Add(_optionBand);
             var selectorCard = new Border
             {
                 Background = c.Card,
                 BorderBrush = c.OutlineVariant,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(16, 14, 16, 14),
                 Child = _selectorCardContent,
             };
+            _metricBanner.Children.Add(new FontIcon { Glyph = "\uE946", FontSize = 12.5, Foreground = c.OnSurfaceVariant, VerticalAlignment = VerticalAlignment.Center });
+            _metricBanner.Children.Add(_metricText);
             _body.Children.Add(selectorCard);
+            _body.Children.Add(_metricBanner);
             _body.Children.Add(_hiddenNotice);
             _body.Children.Add(_rows);
             _body.Children.Add(_footer);
@@ -145,15 +171,9 @@ internal sealed class RankingsView : UserControl
             RebuildBoardSelectors();
         }
 
-        var container = new Grid { Padding = new Thickness(24, 18, 24, 36) };
-        container.Children.Add(_body);
-        SizeChanged += (_, e) =>
-        {
-            var compact = e.NewSize.Width < 720;
-            container.Padding = compact ? new Thickness(16, 14, 16, 28) : new Thickness(24, 18, 24, 36);
-        };
-
-        Content = new ScrollViewer { Content = container };
+        _body.Padding = new Thickness(0, 0, 0, 36);
+        SetScrollingBody(ParkKit.SerifHeader(L.Tr("排行榜"), 26), _allBoards.Count == 0 ? null : tools,
+            new ScrollViewer { Content = _body }, maxWidth: 1080);
         Loaded += (_, _) =>
         {
             _lifetime = new CancellationTokenSource();
@@ -216,7 +236,7 @@ internal sealed class RankingsView : UserControl
         nav[$"board-{board.Category}-{board.Section}-{board.Kind}"] = board.Id;
     }
 
-    private void SelectBoard(RankingBoard next)
+    private void SelectBoard(RankingBoard next, string? focusKey = null)
     {
         if (_board?.Id == next.Id) return;
         _board = next;
@@ -224,8 +244,104 @@ internal sealed class RankingsView : UserControl
         _options = null;
         _optionReaders.Clear();
         _optionSelectors.Children.Clear();
+        _inlineOptionHost.Children.Clear();
+        _inlineOptionHost.Visibility = Visibility.Collapsed;
+        _optionBand.Visibility = Visibility.Collapsed;
         RebuildBoardSelectors();
+        if (focusKey is not null)
+        {
+            FrameworkElement? FindTarget(DependencyObject node)
+            {
+                if (node is FrameworkElement fe && Equals(fe.Tag, focusKey)) return fe;
+                for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+                    if (FindTarget(VisualTreeHelper.GetChild(node, i)) is { } found) return found;
+                return null;
+            }
+            if (FindTarget(_boardSelectors) is { } replacement)
+            {
+                void RestoreFocus(object sender, RoutedEventArgs args)
+                {
+                    replacement.Loaded -= RestoreFocus;
+                    replacement.Focus(FocusState.Keyboard);
+                }
+                replacement.Loaded += RestoreFocus;
+            }
+        }
         _ = LoadAsync(reset: true);
+    }
+
+    private static ComboBox RankingPicker(string title, double minimum = 0, double maximum = double.PositiveInfinity, string? tag = null)
+    {
+        var picker = new ComboBox
+        {
+            MinWidth = minimum,
+            MaxWidth = maximum,
+            MinHeight = 32,
+            Tag = tag,
+            VerticalAlignment = VerticalAlignment.Center,
+            ItemTemplate = ParkKit.WrappedTextTemplate,
+        };
+        AutomationProperties.SetName(picker, title);
+        picker.SelectionChanged += (_, _) => ToolTipService.SetToolTip(picker, picker.SelectedItem);
+        return picker;
+    }
+
+    private static FrameworkElement InlineField(string label, FrameworkElement control) => new FlowWrapPanel
+    {
+        HorizontalSpacing = 6,
+        VerticalSpacing = 4,
+        VerticalAlignment = VerticalAlignment.Center,
+        Children =
+        {
+            new TextBlock
+            {
+                Text = label,
+                FontFamily = ParkTheme.SansFont,
+                FontSize = 12.5,
+                Foreground = ParkTheme.Current.OnSurfaceVariant,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+            control,
+        },
+    };
+
+    private static Border SegmentedGroup<T>(IReadOnlyList<T> items, T active, Func<T, string> label, Func<T, string> focusTag, Action<T, string> onSelect)
+    {
+        var c = ParkTheme.Current;
+        var row = new FlowWrapPanel { HorizontalSpacing = 2, VerticalSpacing = 2 };
+        foreach (var item in items)
+        {
+            var current = EqualityComparer<T>.Default.Equals(item, active);
+            var tag = focusTag(item);
+            var btn = new Button
+            {
+                Style = ParkTheme.SharedStyle(current ? "ParkTonalSelectedButtonStyle" : "ParkTabButtonStyle"),
+                MinHeight = 28,
+                Padding = new Thickness(10, 4, 10, 4),
+                CornerRadius = new CornerRadius(6),
+                Tag = tag,
+                Content = new TextBlock
+                {
+                    Text = label(item),
+                    FontFamily = ParkTheme.SansFont,
+                    FontSize = 12.5,
+                    FontWeight = current ? FontWeights.SemiBold : FontWeights.Normal,
+                    Foreground = current ? c.OnSecondaryContainer : c.OnSurfaceVariant,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            var captured = item;
+            btn.Click += (_, _) => { if (!current) onSelect(captured, tag); };
+            row.Children.Add(btn);
+        }
+        return new Border
+        {
+            Background = c.ContainerHigh,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = row,
+        };
     }
 
     private void RebuildBoardSelectors()
@@ -237,61 +353,53 @@ internal sealed class RankingsView : UserControl
             _boardSelectors.Children.Clear();
             var board = _board;
 
-            var catBox = new ComboBox { Header = L.Tr("分类"), MinWidth = 140, MaxWidth = 240 };
-            foreach (var cat in _categories) catBox.Items.Add(L.DomainDisplayName(cat));
-            catBox.SelectedIndex = Math.Max(0, _categories.IndexOf(board.Category));
-            catBox.SelectionChanged += (_, _) =>
+            if (_categories.Count > 1)
             {
-                if (_suppressSelectors || catBox.SelectedIndex < 0) return;
-                var chosenCat = _categories[catBox.SelectedIndex];
-                if (chosenCat != _board?.Category)
-                    SelectBoard(ChooseBoard(AppSettings.Instance.GetRankingSelection(), chosenCat));
-            };
-            _boardSelectors.Children.Add(catBox);
+                var catBox = RankingPicker(L.Tr("分类"), 116, 200, "cat");
+                foreach (var cat in _categories) catBox.Items.Add(L.DomainDisplayName(cat));
+                catBox.SelectedIndex = Math.Max(0, _categories.IndexOf(board.Category));
+                catBox.SelectionChanged += (_, _) =>
+                {
+                    if (_suppressSelectors || catBox.SelectedIndex < 0) return;
+                    var chosenCat = _categories[catBox.SelectedIndex];
+                    if (chosenCat != _board?.Category)
+                        SelectBoard(ChooseBoard(AppSettings.Instance.GetRankingSelection(), chosenCat), catBox.FocusState == FocusState.Keyboard ? "cat" : null);
+                };
+                _boardSelectors.Children.Add(InlineField(L.Tr("分类"), catBox));
+            }
 
             var inCat = _allBoards.Where(b => b.Category == board.Category).ToList();
             var sections = SectionOrder.Where(s => inCat.Any(b => b.Section == s)).ToList();
-            var secBox = new ComboBox { Header = L.Tr("来源"), MinWidth = 140, MaxWidth = 220 };
-            foreach (var s in sections) secBox.Items.Add(SectionLabel(s));
-            secBox.SelectedIndex = Math.Max(0, sections.IndexOf(board.Section));
-            secBox.SelectionChanged += (_, _) =>
+            if (sections.Count > 1)
             {
-                if (_suppressSelectors || secBox.SelectedIndex < 0 || _board == null) return;
-                var chosenSec = sections[secBox.SelectedIndex];
-                if (chosenSec != _board.Section)
-                    SelectBoard(ChooseBoard(AppSettings.Instance.GetRankingSelection(), _board.Category, section: chosenSec));
-            };
-            _boardSelectors.Children.Add(secBox);
+                _boardSelectors.Children.Add(SegmentedGroup(sections, board.Section, SectionLabel, s => $"sec:{s}", (chosenSec, tag) =>
+                    SelectBoard(ChooseBoard(AppSettings.Instance.GetRankingSelection(), _board!.Category, section: chosenSec), tag)));
+            }
 
             var inSection = inCat.Where(b => b.Section == board.Section).ToList();
             var kinds = KindOrder.Where(k => inSection.Any(b => b.Kind == k)).ToList();
-            var kindBox = new ComboBox { Header = L.Tr("类型"), MinWidth = 130, MaxWidth = 200 };
-            foreach (var k in kinds) kindBox.Items.Add(KindLabel(k));
-            kindBox.SelectedIndex = Math.Max(0, kinds.IndexOf(board.Kind));
-            kindBox.SelectionChanged += (_, _) =>
+            if (kinds.Count > 1)
             {
-                if (_suppressSelectors || kindBox.SelectedIndex < 0 || _board == null) return;
-                var chosenKind = kinds[kindBox.SelectedIndex];
-                if (chosenKind != _board.Kind)
-                    SelectBoard(ChooseBoard(AppSettings.Instance.GetRankingSelection(), _board.Category, _board.Section, chosenKind));
-            };
-            _boardSelectors.Children.Add(kindBox);
+                _boardSelectors.Children.Add(SegmentedGroup(kinds, board.Kind, KindLabel, k => $"kind:{k}", (chosenKind, tag) =>
+                    SelectBoard(ChooseBoard(AppSettings.Instance.GetRankingSelection(), _board!.Category, _board.Section, chosenKind), tag)));
+            }
 
             var matching = inSection.Where(b => b.Kind == board.Kind).ToList();
-            var boardBox = new ComboBox { Header = L.Tr("榜单"), MinWidth = 200, MaxWidth = 340 };
+            var boardBox = RankingPicker(L.Tr("榜单"), 168, 300, "board");
             foreach (var item in matching) boardBox.Items.Add($"{item.Source.Name} · {TranslateBoard(item, item.Label)}");
             boardBox.SelectedIndex = Math.Max(0, matching.FindIndex(b => b.Id == board.Id));
             boardBox.SelectionChanged += (_, _) =>
             {
                 if (_suppressSelectors || boardBox.SelectedIndex < 0) return;
                 var chosen = matching[boardBox.SelectedIndex];
-                if (chosen.Id != _board?.Id) SelectBoard(chosen);
+                if (chosen.Id != _board?.Id) SelectBoard(chosen, boardBox.FocusState == FocusState.Keyboard ? "board" : null);
             };
-            _boardSelectors.Children.Add(boardBox);
+            _boardSelectors.Children.Add(InlineField(L.Tr("榜单"), boardBox));
+            _boardSelectors.Children.Add(_inlineOptionHost);
 
             var metric = TranslateBoard(board, board.Metric);
             _metricText.Text = metric;
-            _metricText.Visibility = string.IsNullOrWhiteSpace(metric) ? Visibility.Collapsed : Visibility.Visible;
+            _metricBanner.Visibility = string.IsNullOrWhiteSpace(metric) ? Visibility.Collapsed : Visibility.Visible;
         }
         finally
         {
@@ -303,14 +411,31 @@ internal sealed class RankingsView : UserControl
     {
         _optionReaders.Clear();
         _optionSelectors.Children.Clear();
+        _inlineOptionHost.Children.Clear();
+        _inlineOptionHost.Visibility = Visibility.Collapsed;
+        _optionBand.Visibility = Visibility.Collapsed;
         var savedAll = AppSettings.Instance.GetRankingSelection();
         var savedBoard = savedAll["options"] is JsonObject map ? map[board.Id] as JsonObject : null;
+        var validDefs = definitions.OfType<JsonObject>().Where(o => !string.IsNullOrWhiteSpace(o["key"]?.ToString())).ToList();
+        var inlineSingle = validDefs.Count == 1 &&
+            (validDefs[0]["type"]?.ToString() is null or "" or "select" or "single") &&
+            (validDefs[0]["values"] as JsonArray)?.Count > 0;
         var hasManualTrigger = false;
-
-        foreach (var option in definitions.OfType<JsonObject>())
+        Panel target = inlineSingle ? _inlineOptionHost : _optionSelectors;
+        if (inlineSingle)
         {
-            var key = option["key"]?.ToString();
-            if (string.IsNullOrWhiteSpace(key)) continue;
+            _inlineOptionHost.Children.Add(new Border
+            {
+                Width = 1, Height = 20,
+                Background = ParkTheme.Current.OutlineVariant,
+                Margin = new Thickness(2, 0, 4, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        foreach (var option in validDefs)
+        {
+            var key = option["key"]!.ToString();
             var label = TranslateBoard(board, option["label"]?.ToString() ?? key);
             var fallback = option["default"];
             var choices = (option["values"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
@@ -329,45 +454,45 @@ internal sealed class RankingsView : UserControl
                         ? sa
                         : fallback as JsonArray ?? new JsonArray();
                     var selectedFlags = choices.Select(c => initialMulti.Any(v => JsonNode.DeepEquals(v, c["value"]))).ToArray();
-                    var multiGroup = new StackPanel { Spacing = 6 };
+                    var multiGroup = new FlowWrapPanel { HorizontalSpacing = 8, VerticalSpacing = 4, VerticalAlignment = VerticalAlignment.Center };
                     multiGroup.Children.Add(new TextBlock
                     {
                         Text = label,
+                        TextWrapping = TextWrapping.Wrap,
                         FontFamily = ParkTheme.SansFont,
                         FontSize = 12,
                         Foreground = ParkTheme.Current.OnSurfaceVariant,
+                        VerticalAlignment = VerticalAlignment.Center,
                     });
-                    var chips = new FlowWrapPanel { HorizontalSpacing = 6, VerticalSpacing = 6 };
                     for (var i = 0; i < choices.Count; i++)
                     {
                         var idx = i;
-                        var chip = ParkKit.TonalButton(Choice(choices[idx]), selected: selectedFlags[idx]);
+                        var chip = new CheckBox { Content = Choice(choices[idx]), IsChecked = selectedFlags[idx], MinWidth = 0 };
                         chip.Click += (_, _) =>
                         {
-                            selectedFlags[idx] = !selectedFlags[idx];
-                            ParkKit.SetTonalButtonSelection(chip, selectedFlags[idx]);
+                            selectedFlags[idx] = chip.IsChecked == true;
                             _ = LoadAsync(reset: true);
                         };
-                        chips.Children.Add(chip);
+                        multiGroup.Children.Add(chip);
                     }
-                    multiGroup.Children.Add(chips);
-                    _optionSelectors.Children.Add(multiGroup);
+                    target.Children.Add(multiGroup);
                     _optionReaders[key] = () => new JsonArray(
                         choices.Where((_, i) => selectedFlags[i]).Select(c => c["value"]?.DeepClone()).ToArray());
                     break;
 
                 case "switch":
                     var initialFlag = savedVal?.GetValue<bool>() ?? fallback?.GetValue<bool>() ?? false;
-                    var toggle = new CheckBox { Content = label, IsChecked = initialFlag, VerticalAlignment = VerticalAlignment.Bottom };
+                    var toggle = new CheckBox { Content = label, IsChecked = initialFlag, MinWidth = 0, VerticalAlignment = VerticalAlignment.Center };
                     toggle.Checked += (_, _) => _ = LoadAsync(reset: true);
                     toggle.Unchecked += (_, _) => _ = LoadAsync(reset: true);
-                    _optionSelectors.Children.Add(toggle);
+                    target.Children.Add(toggle);
                     _optionReaders[key] = () => JsonValue.Create(toggle.IsChecked == true);
                     break;
 
                 case "text":
-                    var text = new TextBox { Header = label, Text = savedVal?.ToString() ?? fallback?.ToString() ?? "", MinWidth = 140 };
-                    _optionSelectors.Children.Add(text);
+                    var text = new TextBox { PlaceholderText = label, Text = savedVal?.ToString() ?? fallback?.ToString() ?? "", MinWidth = 140, VerticalAlignment = VerticalAlignment.Center };
+                    AutomationProperties.SetName(text, label);
+                    target.Children.Add(InlineField(label, text));
                     _optionReaders[key] = () => JsonValue.Create(text.Text);
                     hasManualTrigger = true;
                     break;
@@ -376,20 +501,21 @@ internal sealed class RankingsView : UserControl
                     var initialNum = savedVal?.GetValue<double>() ?? fallback?.GetValue<double>() ?? 0;
                     var number = new NumberBox
                     {
-                        Header = label,
                         Value = initialNum,
                         Minimum = option["min"]?.GetValue<double>() ?? double.MinValue,
                         Maximum = option["max"]?.GetValue<double>() ?? double.MaxValue,
                         SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+                        VerticalAlignment = VerticalAlignment.Center,
                     };
-                    _optionSelectors.Children.Add(number);
+                    AutomationProperties.SetName(number, label);
+                    target.Children.Add(InlineField(label, number));
                     _optionReaders[key] = () => double.IsFinite(number.Value) ? JsonValue.Create(number.Value) : fallback?.DeepClone();
                     hasManualTrigger = true;
                     break;
 
                 default:
                     if (choices.Count == 0) continue;
-                    var select = new ComboBox { Header = label, MinWidth = 140, MaxWidth = 280 };
+                    var select = RankingPicker(label, 116, 240);
                     foreach (var c in choices) select.Items.Add(Choice(c));
                     var savedIdx = savedVal is not null ? choices.FindIndex(c => JsonNode.DeepEquals(savedVal, c["value"])) : -1;
                     var defaultIdx = choices.FindIndex(c => JsonNode.DeepEquals(fallback, c["value"]));
@@ -398,7 +524,7 @@ internal sealed class RankingsView : UserControl
                     {
                         if (!_suppressSelectors) _ = LoadAsync(reset: true);
                     };
-                    _optionSelectors.Children.Add(select);
+                    target.Children.Add(InlineField(label, select));
                     _optionReaders[key] = () => choices[Math.Clamp(select.SelectedIndex, 0, choices.Count - 1)]["value"]?.DeepClone();
                     break;
             }
@@ -406,23 +532,23 @@ internal sealed class RankingsView : UserControl
         if (hasManualTrigger)
         {
             var apply = ParkKit.PrimaryButton(L.Tr("筛选"), onClick: () => _ = LoadAsync(reset: true));
-            apply.VerticalAlignment = VerticalAlignment.Bottom;
+            apply.VerticalAlignment = VerticalAlignment.Center;
             _optionSelectors.Children.Add(apply);
         }
-        _optionSelectors.Visibility = _optionSelectors.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (inlineSingle && _inlineOptionHost.Children.Count > 1)
+            _inlineOptionHost.Visibility = Visibility.Visible;
+        else if (!inlineSingle && _optionSelectors.Children.Count > 0)
+            _optionBand.Visibility = Visibility.Visible;
     }
 
     private void ToggleBlocked()
     {
         _showBlocked = !_showBlocked;
-        var tooltip = L.Tr(_showBlocked ? "隐藏已屏蔽内容" : "显示已屏蔽内容");
-        var c = ParkTheme.Current;
-        var fg = _showBlocked ? c.OnSecondaryContainer : c.OnSurfaceVariant;
-        _blockedButton.Content = new FontIcon { Glyph = _showBlocked ? "\uE7B3" : "\uED1A", FontSize = 14, Foreground = fg };
-        _blockedButton.Background = _showBlocked ? c.SecondaryContainer : new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
-        _blockedButton.Foreground = fg;
-        ToolTipService.SetToolTip(_blockedButton, tooltip);
-        AutomationProperties.SetName(_blockedButton, tooltip);
+        var label = L.Tr(_showBlocked ? "隐藏已屏蔽内容" : "显示已屏蔽内容");
+        ParkKit.SetTonalButtonLabel(_blockedButton, label);
+        ParkKit.SetTonalButtonSelection(_blockedButton, _showBlocked, _showBlocked ? "\uE7B3" : "\uED1A");
+        ToolTipService.SetToolTip(_blockedButton, label);
+        AutomationProperties.SetName(_blockedButton, label);
         RenderVisibleRows();
     }
 
@@ -587,18 +713,20 @@ internal sealed class RankingsView : UserControl
             : null;
 
         var outer = new StackPanel();
-        var rowGrid = new Grid { Padding = new Thickness(0, 12, 0, 12) };
-        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+        var rowGrid = new Grid { Padding = new Thickness(0, 12, 0, 12), ColumnSpacing = 8 };
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var rankBlock = new TextBlock
         {
             Text = rankStr,
-            FontFamily = ParkTheme.SansFont,
-            FontSize = 16,
+            FontFamily = ParkTheme.MonoFont,
+            FontSize = 15,
             FontWeight = FontWeights.SemiBold,
-            Foreground = c.OnSurface,
+            Foreground = c.OnSurfaceVariant,
+            MinWidth = 40,
             VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 0, 0),
         };
         if (!string.IsNullOrEmpty(rankStr))
             AutomationProperties.SetName(rankBlock, L.Tr("第 {rank} 名").Replace("{rank}", rankStr));
@@ -643,10 +771,10 @@ internal sealed class RankingsView : UserControl
             {
                 var coverButton = new Button
                 {
+                    Style = ParkTheme.SharedStyle("ParkCardButtonStyle"),
                     Content = slot,
                     Padding = new Thickness(0),
-                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
-                    BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(10),
                     VerticalAlignment = VerticalAlignment.Top,
                 };
                 AutomationProperties.SetName(coverButton, item.Title);
@@ -704,10 +832,9 @@ internal sealed class RankingsView : UserControl
 
         var expandBtn = new Button
         {
+            Style = ParkTheme.SharedStyle("ParkCardButtonStyle"),
             Content = textStack,
-            Padding = new Thickness(0),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
-            BorderThickness = new Thickness(0),
+            Padding = new Thickness(4, 2, 4, 2),
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
         };
@@ -717,13 +844,20 @@ internal sealed class RankingsView : UserControl
             titleText.MaxLines = expanded ? 0 : 3;
             if (subtitleText != null) subtitleText.MaxLines = expanded ? 0 : 2;
         };
-        if (itemKind is "work" or "genre") _titles.Bind(expandBtn, titleText);
-        infoTop.Children.Add(expandBtn);
+        if (itemKind is "work" or "genre")
+        {
+            _titles.Bind(expandBtn, titleText);
+            if (subtitleText != null) _titles.BindText(subtitleText);
+        }
+        infoStack.Children.Add(expandBtn);
 
+        var actionBar = new FlowWrapPanel { BalanceActions = true, HorizontalSpacing = 8, VerticalSpacing = 8 };
+        if (openDetail != null) actionBar.Children.Add(ParkKit.TonalButton(L.Tr("详情"), "\uE946", onClick: openDetail));
+        if (openSearch != null) actionBar.Children.Add(ParkKit.TonalButton(L.Tr("搜索"), "\uE721", onClick: openSearch));
         if (externalUri != null)
         {
             Button? openBtn = null;
-            openBtn = ParkKit.CompactIconButton("\uE8A7", L.Tr("打开原站"), async () =>
+            openBtn = ParkKit.TonalButton(L.Tr("打开原站"), "\uE8A7", onClick: async () =>
             {
                 if (_lifetime == null || openBtn == null || !openBtn.IsEnabled) return;
                 openBtn.IsEnabled = false;
@@ -740,54 +874,13 @@ internal sealed class RankingsView : UserControl
                 }
                 finally { openBtn.IsEnabled = true; }
             });
-            openBtn.VerticalAlignment = VerticalAlignment.Top;
-            Grid.SetColumn(openBtn, 1);
-            infoTop.Children.Add(openBtn);
+            actionBar.Children.Add(openBtn);
         }
-
-        infoStack.Children.Add(infoTop);
-
-        var actionDefs = new List<(string Label, Action Handler)>();
-        if (openDetail != null) actionDefs.Add((L.Tr("详情"), openDetail));
-        if (openSearch != null) actionDefs.Add((L.Tr("搜索"), openSearch));
-        if (actionDefs.Count > 0)
-        {
-            var inlineBar = BuildActionBar(actionDefs);
-            var belowBar = BuildActionBar(actionDefs);
-            belowBar.Visibility = Visibility.Collapsed;
-            infoStack.Children.Add(inlineBar);
-            contentStack.Children.Add(belowBar);
-            rowGrid.SizeChanged += (_, e) =>
-            {
-                var moveBelow = hasCover && actionDefs.Count > 1 && e.NewSize.Width < 460;
-                inlineBar.Visibility = moveBelow ? Visibility.Collapsed : Visibility.Visible;
-                belowBar.Visibility = moveBelow ? Visibility.Visible : Visibility.Collapsed;
-            };
-        }
+        if (actionBar.Children.Count > 0) infoStack.Children.Add(actionBar);
 
         outer.Children.Add(rowGrid);
         outer.Children.Add(new Border { Height = 1, Background = c.OutlineVariant });
         return outer;
-    }
-
-    private static Grid BuildActionBar(IReadOnlyList<(string Label, Action Handler)> actions)
-    {
-        var bar = new Grid
-        {
-            ColumnSpacing = 8,
-            MaxWidth = actions.Count == 1 ? 180 : 340,
-            HorizontalAlignment = HorizontalAlignment.Left,
-        };
-        for (var i = 0; i < actions.Count; i++)
-        {
-            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var btn = ParkKit.TonalButton(actions[i].Label, onClick: actions[i].Handler);
-            btn.HorizontalAlignment = HorizontalAlignment.Stretch;
-            btn.MinWidth = 88;
-            Grid.SetColumn(btn, i);
-            bar.Children.Add(btn);
-        }
-        return bar;
     }
 
     private void OpenSearch(RankingBoard board, WorkItem item)
@@ -805,6 +898,22 @@ internal sealed class RankingsView : UserControl
             _window.SearchAcrossSources(query, board.Category, returnView: this);
     }
 
+    private void OpenRankedWork(WorkItem item)
+    {
+        static WorkItem Resolve(WorkItem row)
+        {
+            var id = row.RawJson["workId"]?.ToString();
+            return string.IsNullOrWhiteSpace(id) ? row : row with { Id = id };
+        }
+        OpenFromResults(Resolve(item), _loadedItems.Select(Resolve), this);
+    }
+
+    private void OpenFromResults(WorkItem item, IEnumerable<WorkItem> results, FrameworkElement origin)
+    {
+        if (ShortVideoNavigation.Snapshot(item, results) is { } queue) _window.OpenQueuedWork(item, queue);
+        else _window.OpenWork(item, origin);
+    }
+
     private void OpenDetail(RankingBoard board, WorkItem item)
     {
         var preferred = AppSettings.Instance.RankingDetailDestination(board.Category);
@@ -813,8 +922,7 @@ internal sealed class RankingsView : UserControl
 
         if ((pinned == null || pinned == board.Source.Key) && board.OpensWork)
         {
-            var workId = item.RawJson["workId"]?.ToString();
-            _window.OpenWork(string.IsNullOrWhiteSpace(workId) ? item : item with { Id = workId }, this);
+            OpenRankedWork(item);
             return;
         }
         if ((pinned == null || pinned == board.Source.Key) && board.Source.Capabilities.MetadataDetail)
@@ -827,7 +935,8 @@ internal sealed class RankingsView : UserControl
 
     private FrameworkElement CreateDetailResolver(RankingBoard board, WorkItem item, List<InstalledSourceRecord> candidates, string? pinned)
     {
-        var host = new Grid { Padding = new Thickness(24, 18, 24, 32) };
+        var page = new WorkspacePage();
+        var host = new Grid();
         var ordered = candidates.OrderBy(s => s.Key == board.Source.Key ? 0 : 1).ToList();
         var choice = pinned ?? ordered.FirstOrDefault()?.Key;
         var keyword = item.RawJson["keyword"]?.ToString()?.Trim();
@@ -852,8 +961,7 @@ internal sealed class RankingsView : UserControl
             }
             if (site.Key == board.Source.Key && board.OpensWork)
             {
-                var workId = item.RawJson["workId"]?.ToString();
-                _window.OpenWork(string.IsNullOrWhiteSpace(workId) ? item : item with { Id = workId }, this);
+                OpenRankedWork(item);
                 return;
             }
             if (site.Key == board.Source.Key && site.Manifest.Capabilities.MetadataDetail)
@@ -867,7 +975,7 @@ internal sealed class RankingsView : UserControl
             try
             {
                 var isMeta = site.Manifest.Capabilities.MetadataDetail && site.Manifest.Capabilities.MetadataSearch;
-                var page = await AppHost.Instance.Sources.SearchSourceAsync(
+                var pageResult = await AppHost.Instance.Sources.SearchSourceAsync(
                     site.Key,
                     query,
                     page: 1,
@@ -880,7 +988,7 @@ internal sealed class RankingsView : UserControl
 
                 var titleKey = Normalize(item.Title);
                 var queryKey = Normalize(query);
-                var exact = page.Items.Where(w =>
+                var exact = pageResult.Items.Where(w =>
                     (!string.IsNullOrEmpty(titleKey) && Normalize(w.Title) == titleKey) ||
                     (!string.IsNullOrEmpty(queryKey) && (
                         Normalize(w.RawJson["code"]?.ToString() ?? "") == queryKey ||
@@ -895,11 +1003,11 @@ internal sealed class RankingsView : UserControl
                     }
                     else
                     {
-                        _window.OpenWork(match, this);
+                        OpenFromResults(match, pageResult.Items, this);
                     }
                     return;
                 }
-                if (page.Items.Count == 0 && pinned == null)
+                if (pageResult.Items.Count == 0 && pinned == null)
                 {
                     var idx = ordered.FindIndex(s => s.Key == site.Key);
                     if (idx >= 0 && idx + 1 < ordered.Count)
@@ -908,7 +1016,7 @@ internal sealed class RankingsView : UserControl
                         return;
                     }
                 }
-                RenderCandidates(site, isMeta, page.Items, null);
+                RenderCandidates(site, isMeta, pageResult.Items, null);
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
             catch (Exception error)
@@ -920,9 +1028,8 @@ internal sealed class RankingsView : UserControl
         void RenderCandidates(InstalledSourceRecord site, bool isMeta, IReadOnlyList<WorkItem> items, Exception? error)
         {
             host.Children.Clear();
-            var content = new StackPanel { Spacing = 14, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left };
-            content.Children.Add(ParkKit.SerifHeader(L.Tr("作品资料"), 24));
-            content.Children.Add(new TextBlock
+            var content = new StackPanel { Spacing = 14, Padding = new Thickness(0, 0, 0, 36) };
+            content.Children.Add(DiscoveryTitles.Remote(new TextBlock
             {
                 Text = item.Title,
                 FontFamily = ParkTheme.SansFont,
@@ -930,7 +1037,7 @@ internal sealed class RankingsView : UserControl
                 FontWeight = FontWeights.SemiBold,
                 Foreground = ParkTheme.Current.OnSurface,
                 TextWrapping = TextWrapping.Wrap,
-            });
+            }));
             if (error != null)
             {
                 var verify = VerificationView.Action(error, v => ResolveAsync(site.Key, v));
@@ -938,7 +1045,7 @@ internal sealed class RankingsView : UserControl
                     "\uE783",
                     error is SourceError se ? L.TranslatePlugin(site.Manifest.I18n, se.RawMessage, se.Params) : L.Tr("站点加载失败，请重试"),
                     site.Manifest.Name,
-                    verify ?? ParkKit.TonalButton(L.Tr("重试"), onClick: () => _ = ResolveAsync(site.Key))));
+                    verify ?? ParkKit.TonalButton(L.Tr("重试"), "\uE72C", onClick: () => _ = ResolveAsync(site.Key))));
             }
             else if (items.Count == 0)
             {
@@ -959,14 +1066,14 @@ internal sealed class RankingsView : UserControl
                     var code = candidate.RawJson["code"]?.ToString();
                     var sub = string.IsNullOrWhiteSpace(code) ? candidate.Id : code;
                     var rowStack = new StackPanel { Spacing = 2 };
-                    rowStack.Children.Add(new TextBlock
+                    rowStack.Children.Add(DiscoveryTitles.Remote(new TextBlock
                     {
                         Text = candidate.Title,
                         FontFamily = ParkTheme.SansFont,
                         FontWeight = FontWeights.Medium,
                         Foreground = ParkTheme.Current.OnSurface,
                         TextWrapping = TextWrapping.Wrap,
-                    });
+                    }));
                     if (!string.IsNullOrWhiteSpace(sub))
                     {
                         rowStack.Children.Add(new TextBlock
@@ -979,17 +1086,16 @@ internal sealed class RankingsView : UserControl
                     }
                     var btn = new Button
                     {
+                        Style = ParkTheme.SharedStyle("ParkCardButtonStyle"),
                         Content = rowStack,
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         HorizontalContentAlignment = HorizontalAlignment.Left,
-                        Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
-                        BorderThickness = new Thickness(0),
-                        Padding = new Thickness(0),
+                        Padding = new Thickness(4, 2, 4, 2),
                     };
                     btn.Click += (_, _) =>
                     {
-                        if (isMeta) _window.NavigatePrimary(() => WorkInformation.Create(candidate, site.Manifest, _window), true, host);
-                        else _window.OpenWork(candidate, host);
+                        if (isMeta) _window.NavigatePrimary(() => WorkInformation.Create(candidate, site.Manifest, _window), true, page);
+                        else OpenFromResults(candidate, items, page);
                     };
                     return (UIElement)btn;
                 });
@@ -1008,14 +1114,15 @@ internal sealed class RankingsView : UserControl
             host.Children.Add(new ScrollViewer { Content = content });
         }
 
-        host.Loaded += (_, _) => _ = ResolveAsync(choice);
-        host.Unloaded += (_, _) => { active?.Cancel(); active?.Dispose(); active = null; };
-        return host;
+        page.SetContentBody(ParkKit.SerifHeader(L.Tr("作品资料"), 26), null, host, maxWidth: 920);
+        page.Loaded += (_, _) => _ = ResolveAsync(choice);
+        page.Unloaded += (_, _) => { active?.Cancel(); active?.Dispose(); active = null; };
+        return page;
     }
 
     private List<InstalledSourceRecord> DetailSitesFor(string category, string? origin) =>
         AppHost.Instance.Sources.AllSources.Where(s =>
-            s.Enabled &&
+            s.Enabled && !AppSettings.Instance.HiddenDomains.Contains(s.Manifest.Category) &&
             (s.Manifest.Category == category || _allBoards.Any(b => b.Source.Key == s.Key && b.Category == category)) &&
             ((s.Manifest.Capabilities.MetadataDetail && (s.Manifest.Capabilities.MetadataSearch || s.Key == origin)) ||
              (!s.Manifest.Capabilities.RankingOnly && s.Manifest.Capabilities.Search && s.Manifest.Capabilities.Detail)))
@@ -1023,7 +1130,7 @@ internal sealed class RankingsView : UserControl
 
     private static List<InstalledSourceRecord> SearchSitesFor(string category) =>
         AppHost.Instance.Sources.AllSources.Where(s =>
-            s.Enabled &&
+            s.Enabled && !AppSettings.Instance.HiddenDomains.Contains(s.Manifest.Category) &&
             s.Manifest.Category == category &&
             s.Manifest.Capabilities is { Search: true, MetadataOnly: false, RankingOnly: false } &&
             !(s.Manifest.RawManifest["reverseSearchOnly"] is JsonValue rv && rv.TryGetValue<bool>(out var only) && only))
@@ -1035,7 +1142,7 @@ internal sealed class RankingsView : UserControl
         var saved = AppSettings.Instance.GetRankingSelection();
         var savedDetails = saved["detailSources"] as JsonObject;
         var savedSearches = saved["searchSources"] as JsonObject;
-        var groups = new StackPanel { Spacing = 16, MinWidth = 420 };
+        var groups = new StackPanel { Spacing = 16 };
 
         foreach (var category in _categories)
         {
@@ -1045,7 +1152,7 @@ internal sealed class RankingsView : UserControl
                 : null;
             var detailSites = DetailSitesFor(cat, originForCat);
             var detailKeys = new List<string> { "" };
-            var detailBox = new ComboBox { MinWidth = 220, HorizontalAlignment = HorizontalAlignment.Stretch };
+            var detailBox = RankingPicker(L.Tr("详情站点"));
             detailBox.Items.Add(L.Tr("源站优先"));
             foreach (var s in detailSites)
             {
@@ -1068,7 +1175,7 @@ internal sealed class RankingsView : UserControl
 
             var searchSites = SearchSitesFor(cat);
             var searchKeys = new List<string> { "", "preferred" };
-            var searchBox = new ComboBox { MinWidth = 220, HorizontalAlignment = HorizontalAlignment.Stretch };
+            var searchBox = RankingPicker(L.Tr("搜索站点"));
             searchBox.Items.Add(L.Tr("全部"));
             searchBox.Items.Add(L.Tr("域首选项"));
             foreach (var s in searchSites)
@@ -1088,26 +1195,9 @@ internal sealed class RankingsView : UserControl
                 });
             };
 
-            static Grid SettingRow(string title, ComboBox picker)
-            {
-                var g = new Grid { ColumnSpacing = 12 };
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
-                g.Children.Add(new TextBlock
-                {
-                    Text = title,
-                    FontFamily = ParkTheme.SansFont,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Foreground = ParkTheme.Current.OnSurface,
-                });
-                Grid.SetColumn(picker, 1);
-                g.Children.Add(picker);
-                return g;
-            }
-
             groups.Children.Add(ParkKit.RowGroupCard(
                 L.DomainDisplayName(cat),
-                [SettingRow(L.Tr("详情站点"), detailBox), SettingRow(L.Tr("搜索站点"), searchBox)]));
+                [detailBox, searchBox]));
         }
 
         var dialog = new ContentDialog

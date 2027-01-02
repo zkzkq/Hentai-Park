@@ -1,8 +1,9 @@
 Park.register({
-  key: 'avscan', name: 'AVScan', version: '0.0.4', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'avscan', name: 'AVScan', version: '0.0.5', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'jav', homepage: 'https://avscan.cc/',
   description: 'JAV 截图查番号；显示候选和相关图片，限个人非商业使用',
-  domains: ['avscan.cc'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['avscan.cc'], network: {endpoints: [{key: 'primary', origin: 'https://avscan.cc'}], vpnHint: true },
   i18n: {
     "zh-Hant": {
       "JAV 截图查番号；显示候选和相关图片，限个人非商业使用": "JAV 截圖查番號；顯示候選和相關圖片，限個人非商業使用"

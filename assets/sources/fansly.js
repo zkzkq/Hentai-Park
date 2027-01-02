@@ -106,10 +106,11 @@ Park.register({
       "此视频需要在 Fansly 订阅或购买后才能观看": "اشترك أو اشترِ على Fansly لمشاهدة هذا الفيديو"
     }
   },
-  key: 'fansly', name: 'Fansly', version: '0.0.16', minAppVersion: '0.13.6', type: 'video', category: 'shortvideo',
+  key: 'fansly', name: 'Fansly', version: '0.0.17', minAppVersion: '0.13.6', type: 'video', category: 'shortvideo',
   color: '#00AFF0', description: '匿名可看公开短视频；敏感内容需登录', language: 'en',
   homepage: 'https://fansly.com/explore/foryou', domains: ['fansly.com'],
-  network: {mode: 'native', vpnHint: true},
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://fansly.com'}], mode: 'native', vpnHint: true},
   media: {mode: 'native', scope: 'session', origin: 'https://fansly.com'},
   idPattern: '^[0-9]{15,21}$', defaultFeed: 'recommend',
   feeds: [{key: 'recommend', label: '推荐'}],

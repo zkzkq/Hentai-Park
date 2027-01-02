@@ -1,3 +1,5 @@
+import { PlaybackSession, useSessionSound } from '../playback-session.js';
+import { useVerticalPlayback } from '../vertical-playback.js';
 import { MediaSurface } from '../media-surface.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { mediaUrl, type MediaTokenRequest } from '../api.js';
@@ -11,10 +13,13 @@ export type LightboxMediaItem = {
   id: string;
   format?: string;
   caption?: string;
-} & ({ type: 'image' | 'video'; authorization: MediaTokenRequest } | { type: 'image'; url: string });
+} & ({ type: 'image' | 'video'; authorization: MediaTokenRequest } | { type: 'image'; url: string } | {type:'video';render:()=>React.ReactNode});
 
 function LightboxVideo({ authorization, format }: { authorization: MediaTokenRequest; format?: string }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const [media,setMedia] = useState<HTMLVideoElement|null>(null);
+  const attach = useCallback((video:HTMLVideoElement|null)=>{videoRef.current=video;setMedia(video);},[]);
+  useSessionSound(media,true);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const grant = useMediaGrant(authorization, attempt);
@@ -56,7 +61,7 @@ function LightboxVideo({ authorization, format }: { authorization: MediaTokenReq
           </button>
         </div>
       ) : null}
-      <MediaSurface><video ref={videoRef} controls autoPlay playsInline preload="metadata" aria-label={t('视频播放器')} /></MediaSurface>
+      <MediaSurface><video ref={attach} controls autoPlay playsInline preload="metadata" aria-label={t('视频播放器')} /></MediaSurface>
     </div>
   );
 }
@@ -82,12 +87,21 @@ export function MediaLightboxModal({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [zoom, setZoom] = useState(1);
+  const currentZoom = useRef(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const pinchRef = useRef<{ dist: number; zoom: number } | null>(null);
   const swipeRef = useRef<{ x: number; y: number } | null>(null);
   const lastTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
-  const stage = useRef<HTMLDivElement>(null);
+  const [auto, setAuto] = useState(false);
+  const current = items[Math.max(0, Math.min(items.length - 1, index))];
+  const video = open && items[index]?.type === 'video' && items.filter(item=>item.type==='video').length > 1;
+  const stage = useVerticalPlayback(video, direction => {
+    // Vertical gestures stay within videos. The gallery arrows retain document order.
+    for (let next=index+direction; next>=0 && next<items.length; next+=direction) {
+      if (items[next]?.type === 'video') { onIndexChange(next); return; }
+    }
+  }, !auto);
   const limitPan = useCallback((point: { x: number; y: number }, scale: number) => {
     const viewport = stage.current;
     const image = viewport?.querySelector('img');
@@ -96,11 +110,24 @@ export function MediaLightboxModal({
     const dy = Math.max(0, (image.clientHeight * scale - viewport.clientHeight) / 2);
     return { x: Math.max(-dx, Math.min(dx, point.x)), y: Math.max(-dy, Math.min(dy, point.y)) };
   }, []);
-  const changeZoom = (scale: number) => {
+  const changeZoom = useCallback((scale: number) => {
     const value = Math.max(1, Math.min(4, scale));
+    currentZoom.current = value;
     setZoom(value);
     setPan(point => limitPan(point, value));
-  };
+  }, [limitPan]);
+  useEffect(() => {
+    const viewport = stage.current;
+    if (!open || !viewport || current?.type !== 'image') return;
+    // React's passive wheel listener cannot suppress the browser's own Ctrl+wheel zoom.
+    const wheel = (event: WheelEvent) => {
+      if (!event.deltaY || (!event.ctrlKey && !event.metaKey && currentZoom.current <= 1)) return;
+      event.preventDefault();
+      changeZoom(currentZoom.current * (event.deltaY < 0 ? 1.15 : 0.87));
+    };
+    viewport.addEventListener('wheel', wheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', wheel);
+  }, [open, current?.type, stage, changeZoom]);
   useEffect(() => {
     const viewport = stage.current;
     if (!viewport || zoom <= 1) return;
@@ -114,9 +141,8 @@ export function MediaLightboxModal({
   const resetTransform = useCallback(() => {
     lastTapRef.current = null;
     pinchRef.current = dragRef.current = swipeRef.current = null;
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }, []);
+    changeZoom(1);
+  }, [changeZoom]);
 
   useEffect(() => {
     resetTransform();
@@ -153,11 +179,10 @@ export function MediaLightboxModal({
     step(dialog && getComputedStyle(dialog).direction === 'rtl' ? -direction : direction);
   };
 
-  if (!open || !items.length) return null;
-  const current = items[Math.max(0, Math.min(items.length - 1, index))]!;
+  if (!open || !current) return null;
 
   return (
-    <dialog
+    <PlaybackSession><dialog
       ref={dialogRef}
       className="media-lightbox"
       aria-label={title || t('图片预览')}
@@ -178,6 +203,8 @@ export function MediaLightboxModal({
         <strong title={title}>{title}</strong>
         <span className="lightbox-count" aria-live="polite"><bdi dir="ltr">{index + 1} / {items.length}</bdi></span>
         <div className="action-row" style={{ margin: 0 }}>
+          {video && items.filter(item=>item.type==='video').length > 1 &&
+            <label><input type="checkbox" checked={auto} onChange={event=>setAuto(event.target.checked)} />{t('自动连播')}</label>}
           {current.type === 'image' ? (
             <>
               <button
@@ -188,7 +215,7 @@ export function MediaLightboxModal({
               >
                 −
               </button>
-              <span>{Math.round(zoom * 100)}%</span>
+              <span role="status" aria-label={t('缩放比例')} dir="ltr">{Math.round(zoom * 100)}%</span>
               <button
                 type="button"
                 className="chip"
@@ -206,15 +233,7 @@ export function MediaLightboxModal({
       </header>
 
       <div
-        className="media-lightbox-stage" ref={stage}
-        onWheel={(e) => {
-          if (current.type !== 'image') return;
-          if (e.ctrlKey || zoom > 1) {
-            e.preventDefault();
-            const next = Math.max(1, Math.min(4, zoom * (e.deltaY < 0 ? 1.15 : 0.87)));
-            changeZoom(next);
-          }
-        }}
+        className="media-lightbox-stage" data-vertical-playback={video || undefined} ref={stage as React.RefObject<HTMLDivElement | null>}
         onPointerDown={(e) => {
           if (current.type !== 'image') return;
           if (!e.isPrimary || e.button !== 0) return;
@@ -292,7 +311,7 @@ export function MediaLightboxModal({
               : undefined
           }
         >
-          {'url' in current ? (
+          {'render' in current ? current.render() : 'url' in current ? (
             <img key={current.id} src={current.url} alt={current.caption ?? title ?? t('图片预览')} />
           ) : current.type === 'image' ? (
             <CoverImage
@@ -328,6 +347,6 @@ export function MediaLightboxModal({
           </button>
         )}
       </footer>
-    </dialog>
+    </dialog></PlaybackSession>
   );
 }

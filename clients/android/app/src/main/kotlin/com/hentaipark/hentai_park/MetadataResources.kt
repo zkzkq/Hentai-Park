@@ -48,8 +48,8 @@ internal fun MetadataActions(sourceKey:String,detail:JSONObject,site:JSONObject,
     if(code.isNotBlank()) Text(code,style=MaterialTheme.typography.titleMedium)
     FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
         TextButton(onClick={original=true}) { Text(prefs.tr("原站")) }
-        if(code.isNotBlank()) OutlinedButton(onClick={copyMetadata(context,prefs,code)}) { Text(prefs.tr(if(jav) "复制番号" else "复制编号")) }
-        if(keyword.isNotBlank()) OutlinedButton(onClick={
+        if(code.isNotBlank()) ParkSecondaryButton(onClick={copyMetadata(context,prefs,code)}) { Text(prefs.tr(if(jav) "复制番号" else "复制编号")) }
+        if(keyword.isNotBlank()) ParkSecondaryButton(onClick={
             val preferred=prefs.rankingSelection.optJSONObject("searchSources")?.optString(category)
             val choices=catalog.filter { it.optString("category")==category && it.optBoolean("search") && it.isOrdinarySite() }
             val source=if(preferred=="preferred") choices.firstOrNull() else choices.find { it.optString("key")==preferred }
@@ -64,11 +64,25 @@ internal fun MetadataActions(sourceKey:String,detail:JSONObject,site:JSONObject,
 @Composable
 internal fun MetadataTags(source: String, detail: JSONObject, prefs: ReaderPreferences, pageOverride: Boolean?) {
     var selected by remember(detail) { mutableStateOf<DetailTag?>(null) }
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
-        horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         for (name in detail.optJSONArray("tags").strings().distinct()) {
-            AssistChip(onClick = { selected = DetailTag(name, name, null, "") },
-                label = { Text(translatedTagName(source, name, "", true, pageOverride, prefs)) })
+            Surface(
+                onClick = { selected = DetailTag(name, name, null, "") },
+                shape = MaterialTheme.shapes.extraSmall,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ) {
+                Box(Modifier.defaultMinSize(minWidth = 32.dp, minHeight = 28.dp).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    Text(
+                        translatedTagName(source, name, "", true, pageOverride, prefs),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
         }
     }
     selected?.let { TagTranslationDialog(source, prefs, it) { selected = null } }
@@ -275,13 +289,24 @@ internal fun MetadataPage(store:ProgressStore,prefs:ReaderPreferences,initialSou
                 if (query.isEmpty() && selected != null) ParkTool(prefs.tr("清空"), R.drawable.close_action) { submit("") }
                 val options=sites.filter { r->r.optBoolean("metadataDetail") && (r.optString("key")==initialSource || r.optBoolean("metadataSearch")) &&
                     (r.optString("category")==category || category in r.optJSONArray("rankingCategories").strings())}
-                if(options.size>1) Box {
+                if (options.size > 1) Box {
                     ParkMenuChip(prefs.tr("资料来源"), source != initialSource, { menu = true })
-                    DropdownMenu(menu,{menu=false}) {for(row in options) DropdownMenuItem(text={Text(row.optString("name"))},onClick={
-                        menu=false
-                        val key=row.getString("key")
-                        if(key!=source){source=key;term=query.trim();id=initialId.takeIf {key==initialSource};results=null;attempt++}
-                    })}
+                    ParkDropdownMenu(menu, { menu = false }) {
+                        for (row in options) {
+                            val key = row.getString("key")
+                            ParkChoiceMenuItem(
+                                label = row.optString("name"),
+                                selected = key == source,
+                            ) {
+                                menu = false
+                                if (key != source) {
+                                    source = key; term = query.trim()
+                                    id = initialId.takeIf { key == initialSource }
+                                    results = null; attempt++
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

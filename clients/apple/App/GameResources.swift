@@ -121,12 +121,12 @@ import UIKit
     .alert(tr("以你的账号发帖？"), isPresented: Binding(get:{consent != nil}, set:{if !$0 { consent=nil }}), presenting: consent) { choice in
       Button(tr("取消"), role:.cancel) {}
       Button(tr("回复并获取链接")) { if let list { resolve(choice, list: list) } }
-      Button(tr("回复并获取链接") + " · " + tr("这个站点不再询问")) {
+      Button(tr("回复并允许今后免确认")) {
         if let list { resolve(choice, list: list, remember: true) }
       }
     } message: { choice in
       Text(tr("{site}要求回复后才显示下载链接。继续会用你的账号在下面的帖子里公开回复。")
-        .replacingOccurrences(of: "{site}", with: work.source) + "\n" + work.title + "\n" + choice.channel.replyText)
+        .replacingOccurrences(of: "{site}", with: work.source) + "\n" + work.title + "\n" + choice.channel.replyText + "\n\n" + tr("允许后，今后在此站点获取链接时将直接公开回复。"))
     }
   }
 

@@ -10,8 +10,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -20,26 +23,53 @@ import uniffi.park_ffi.*
 
 @Composable
 internal fun SiteFavorites(store: ProgressStore, prefs: ReaderPreferences, catalog: List<JSONObject>,
-                           back: () -> Unit, open: (String, JSONObject) -> Unit) {
+                           back: () -> Unit, open: (String, JSONObject, PlaybackSeed?) -> Unit) {
     val sites = catalog.filter { it.optBoolean("favorites") && it.optBoolean("enabled", true) }
+    val pickerScroll = rememberScrollState()
     var selected by rememberSaveable { mutableStateOf("") }
     val current = sites.firstOrNull { it.optString("key") == selected }
     LaunchedEffect(current, sites.isNotEmpty()) {
         if (current == null && sites.isNotEmpty()) selected = ""
     }
     BackHandler { if (current == null) back() else selected = "" }
-    Column(Modifier.fillMaxSize().padding(horizontal = ParkGap.page)) {
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = back) { Text(prefs.tr("本地收藏")) }
-            if (current != null) OutlinedButton(onClick = { selected = "" }) {
-                Text(current.optString("name", selected) + " · " + prefs.tr("切换站点"))
+    val frame = if (current == null) Modifier.fillMaxSize().wrapContentWidth().widthIn(max = 720.dp)
+        else Modifier.fillMaxSize()
+    Column(frame) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = ParkGap.iconEdge),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ParkBackButton(prefs, onClick = { if (current == null) back() else selected = "" })
+            ParkBarTitle(current?.optString("name", selected) ?: prefs.tr("原站收藏"))
+            if (current != null) {
+                ParkTool(prefs.tr("切换站点"), R.drawable.swap_vertical) { selected = "" }
             }
         }
         if (current == null) {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(prefs.tr(if (sites.isEmpty()) "暂无内容" else "选择站点"), style = MaterialTheme.typography.titleMedium)
-                for (site in sites) TextButton(onClick = { selected = site.getString("key") }) {
-                    Text(site.optString("name", site.getString("key")))
+            if (sites.isEmpty()) {
+                ParkEmptyState(R.drawable.nav_favorites, prefs.tr("暂无内容"), compact = true)
+            } else {
+                Column(Modifier.verticalScroll(pickerScroll)) {
+                    Text(
+                        prefs.tr("选择站点"),
+                        Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.s),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    for (site in sites) {
+                        val key = site.getString("key")
+                        ListItem(
+                            leadingContent = { SiteMark(key, site, prefs, 24.dp) },
+                            headlineContent = { Text(site.optString("name", key)) },
+                            trailingContent = {
+                                Icon(
+                                    painterResource(R.drawable.settings_next),
+                                    null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            modifier = Modifier.clickable(role = Role.Button) { selected = key },
+                        )
+                    }
                 }
             }
         }
@@ -49,7 +79,7 @@ internal fun SiteFavorites(store: ProgressStore, prefs: ReaderPreferences, catal
 
 @Composable
 private fun FavoritePages(store: ProgressStore, prefs: ReaderPreferences, site: JSONObject,
-                          open: (String, JSONObject) -> Unit) {
+                          open: (String, JSONObject, PlaybackSeed?) -> Unit) {
     val context = LocalContext.current
     val source = site.getString("key")
     val reader = rememberSiteReader(prefs)
@@ -57,16 +87,23 @@ private fun FavoritePages(store: ProgressStore, prefs: ReaderPreferences, site: 
     var query by rememberSaveable { mutableStateOf("") }
     var folder by rememberSaveable { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
-    Row {
-        OutlinedTextField(query, { query = it }, Modifier.weight(1f), singleLine = true,
-            label = { Text(prefs.tr("搜索已加载的收藏")) })
-        TextButton(onClick = { refresh++ }) { Text(prefs.tr("刷新")) }
+    Row(
+        Modifier.fillMaxWidth().pageSearchPadding(trailingAction = true),
+        horizontalArrangement = Arrangement.spacedBy(ParkGap.xs),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ParkSearchInput(query, { query = it }, prefs.tr("搜索已加载的收藏"), Modifier.weight(1f))
+        IconButton(onClick = { refresh++ }) {
+            Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新"))
+        }
     }
-    if (folders.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(folder.isEmpty(), { folder = "" }, { Text(prefs.tr("全部收藏")) })
-        for (group in folders) FilterChip(folder == group.optString("id"), { folder = group.getString("id") },
-            { Text(group.optString("name")) })
+    if (folders.isNotEmpty()) Row(
+        Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+    ) {
+        ParkFilterChip(folder.isEmpty(), { folder = "" }, { Text(prefs.tr("全部收藏")) }, multi = false)
+        for (group in folders) ParkFilterChip(folder == group.optString("id"), { folder = group.getString("id") },
+            { Text(group.optString("name")) }, multi = false)
     }
     var images by remember { mutableStateOf<SourceImages?>(null) }
     LaunchedEffect(source) {
@@ -117,16 +154,22 @@ private fun FavoritePages(store: ProgressStore, prefs: ReaderPreferences, site: 
             catch (e: Exception) { error = sourceMessage(e) }
             finally { busy = false }
         }
+        fun playback(visible: List<JSONObject>) = PlaybackSeed(visible, page, cursor, next,
+            favoriteFolder = folder, query = query.trim())
         val visible = remember(rows, query) { rows.filter { it.optString("title").contains(query.trim(), true) } }
-        LazyVerticalGrid(if (!prefs.favoritesGrid) GridCells.Fixed(1) else if (prefs.gridColumns > 0)
-            GridCells.Fixed(prefs.gridColumns) else GridCells.Adaptive(108.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyVerticalGrid(
+            if (!prefs.favoritesGrid) GridCells.Fixed(1) else if (prefs.gridColumns > 0)
+                GridCells.Fixed(prefs.gridColumns) else GridCells.Adaptive(108.dp),
+            contentPadding = PaddingValues(horizontal = ParkGap.page, vertical = ParkGap.s),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             items(visible, key = { it.getString("id") }) { row ->
-                BoxWithConstraints(Modifier.fillMaxWidth().clickable { open(source,row) }) {
+                BoxWithConstraints(Modifier.fillMaxWidth().clickable { open(source,row,playback(visible)) }) {
                     if (prefs.favoritesGrid) BrowseTileContent(source,row,site.optString("type"),site.optString("category"),
                         images,prefs,0.7f,maxWidth,prefs.autoTranslate,rememberCoverOrigin(source,row),false)
                     else RankingResultRow(row,site,prefs,images,site.optString("category"),"work",
-                        PageTranslation.Default,{ open(source,row) },null,rememberCoverOrigin(source,row))
+                        PageTranslation.Default,{ open(source,row,playback(visible)) },null,rememberCoverOrigin(source,row))
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }) {

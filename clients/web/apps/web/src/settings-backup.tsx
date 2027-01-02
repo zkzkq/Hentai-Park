@@ -187,7 +187,7 @@ export function BackupControls({draft, busy, setBusy, onImported}: {
     ['subscriptionEventTargets', t('更新关联目标')],
     ['accounts', t('站点账号（敏感）')],
     ['cookies', t('站点Cookie（敏感）')],
-    ['downloads', t('下载元数据')],
+    ['downloads', t('下载任务记录（不含文件）')],
   ];
   const backupLabels = Object.fromEntries(backupOptions);
   const backupGroups = [
@@ -199,6 +199,8 @@ export function BackupControls({draft, busy, setBusy, onImported}: {
   ];
   return (
     <>
+      <h2>{t('导出备份')}</h2>
+      <p className="muted">{t('书库备份不含离线章节和媒体缓存。')}</p>
       <div className="backup-groups">
         {backupGroups.map((group) => (
           <details className="backup-group" key={group.title}>
@@ -231,7 +233,7 @@ export function BackupControls({draft, busy, setBusy, onImported}: {
       </div>
       <p className="muted">{t('包含凭据时必须加密。请单独保管密码，遗失后无法恢复。')}</p>
       <label><input type="checkbox" checked={encrypt} disabled={sensitive || busy}
-        onChange={event => setProtectExport(event.target.checked)} />{t('加密备份')}</label>
+        onChange={event => setProtectExport(event.target.checked)} />{t('用密码加密备份')}</label>
       {encrypt && showPasswordError && (!backupPassword || backupPassword !== repeatPassword) &&
         <p role="alert">{t('请输入相同的非空备份密码。')}</p>}
       {encrypt && <div className="action-row">
@@ -248,6 +250,7 @@ export function BackupControls({draft, busy, setBusy, onImported}: {
           {t('导出 JSON 备份')}
         </button>
       </div>
+      <h2>{t('导入备份')}</h2>
       <div className="action-row">
         <label>{t('导入密码（自动备份和旧备份留空）')}
           <input type="password" autoComplete="off" value={restorePassword} disabled={busy || !!preview}

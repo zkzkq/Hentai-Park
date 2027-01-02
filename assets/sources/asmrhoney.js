@@ -24,10 +24,11 @@
   const cache = new Map();
 
   Park.register({
-    i18n: copy, key: 'asmrhoney', name: 'ASMRHoney', version: '0.0.5', minAppVersion: '0.13.6',
+    i18n: copy, key: 'asmrhoney', name: 'ASMRHoney', version: '0.0.6', minAppVersion: '0.13.6',
     type: 'voice', category: 'asmr', color: '#9A6572',
     description: '中文与多语 ASMR 音视频，支持创作者和标签筛选',
-    homepage: BASE, domains: ['asmrhoney.com'], network: {mode: 'auto', vpnHint: true},
+    diagnostics: {checks: {auto: true}},
+    homepage: BASE, domains: ['asmrhoney.com'], network: {endpoints: [{key: 'primary', origin: 'https://asmrhoney.com'}], mode: 'auto', vpnHint: true},
     media: {mode: 'native', scope: 'session', origin: BASE},
     imageHeaders: {Referer: BASE + '/'},
     defaultFeed: 'videos', feeds: [

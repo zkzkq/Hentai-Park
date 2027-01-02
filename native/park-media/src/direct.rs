@@ -117,6 +117,60 @@ struct Source {
     url: Url,
     headers: HeaderMap,
 }
+impl crate::VideoSource {
+    /// Read at most the initial response chunk, even when the server ignores Range.
+    pub async fn check_prefix(
+        self,
+        transport: Arc<Transport>,
+        session: Session,
+        token: &CancellationToken,
+    ) -> Result<(), Error> {
+        if self.hls {
+            return Err(Error::Unavailable);
+        }
+        let source = Source {
+            transport,
+            session,
+            domains: self.domains,
+            url: self.url,
+            headers: self.headers,
+            session_scope: self.session_scope,
+        };
+        let mut response = source.get(0, 4096, token).await.map_err(net_error)?;
+        if !matches!(
+            response.status,
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT
+        ) || (response.status == StatusCode::PARTIAL_CONTENT
+            && !matches!(content_range(&response.headers), Some((0, _, _))))
+        {
+            return Err(Error::Unavailable);
+        }
+        let mime = response
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("application/octet-stream"))
+        {
+            return Err(Error::Unavailable);
+        }
+        let chunk = response
+            .next_chunk()
+            .await
+            .map_err(net_error)?
+            .ok_or(Error::Unavailable)?;
+        if chunk.is_empty()
+            || chunk.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'<')
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 impl Source {
     async fn get(
         &self,

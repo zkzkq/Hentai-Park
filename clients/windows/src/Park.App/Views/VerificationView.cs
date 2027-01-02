@@ -5,7 +5,6 @@ using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
-// 取当前窗口句柄，为独立浏览器控制器提供正确的父窗口。
 using Park.App.Interop;
 // 获取站点注册信息、会话仓库及共享 WebView2 环境。
 using Park.App.Services;
@@ -41,7 +40,7 @@ internal static class VerificationView
             var current = AppHost.Instance.Sources.GetSource(verification.Source);
             if (current == null || !verification.CanOpen(current.Key, current.ScriptSha256, current.Enabled, AppSettings.Instance.AdultConfirmed))
             {
-                button.Content = L.Tr("无法打开原站，请稍后重试");
+                ParkKit.SetTonalButtonLabel(button, L.Tr("无法打开原站，请稍后重试"));
                 return;
             }
             button.IsEnabled = false;
@@ -61,7 +60,7 @@ internal static class VerificationView
                 else
                 {
                     verifiedHome = true;
-                    button.Content = L.Tr("重试");
+                    ParkKit.SetTonalButtonLabel(button, L.Tr("重试"));
                 }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -99,16 +98,34 @@ internal static class VerificationView
         if (window.Content is not Grid root || source is not { Enabled: true }) return false;
         var token = lifetime.Token;
         var page = verification.Page;
-        var panel = new Grid { Background = ParkTheme.Current.Workspace, Padding = new Thickness(16), RowSpacing = 8 };
+        var panel = new Grid { Background = ParkTheme.Current.Workspace, Padding = new Thickness(24, 14, 24, 18), RowSpacing = 8 };
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new RowDefinition());
-        var heading = new TextBlock { Text = source.Manifest.Name + " · " + page.IdnHost, TextWrapping = TextWrapping.Wrap };
-        var notice = new TextBlock { Text = L.Tr("正在加载"), TextWrapping = TextWrapping.Wrap };
+        var heading = new TextBlock
+        {
+            Text = source.Manifest.Name + " · " + page.IdnHost,
+            FontFamily = ParkTheme.SansFont,
+            FontSize = 16,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = ParkTheme.Current.OnSurface,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var notice = new TextBlock
+        {
+            Text = L.Tr("正在加载"),
+            FontFamily = ParkTheme.SansFont,
+            FontSize = 12.5,
+            Foreground = ParkTheme.Current.OnSurfaceVariant,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        notice.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            notice.Visibility = string.IsNullOrWhiteSpace(notice.Text) ? Visibility.Collapsed : Visibility.Visible);
         var finish = ParkKit.PrimaryButton(verification.CanResume ? L.Tr("完成并重试") : L.Tr("完成"));
         finish.IsEnabled = false;
         var cancel = ParkKit.TonalButton(L.Tr(browseOnly ? "关闭" : "取消"));
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
         if (!browseOnly) buttons.Children.Add(finish);
         buttons.Children.Add(cancel);
         var bar = new Grid { ColumnSpacing = 12 };
@@ -127,13 +144,14 @@ internal static class VerificationView
         root.Children.Add(panel);
         cancel.Focus(FocusState.Programmatic);
 
+        WebViewHost? host = null;
         CoreWebView2Controller? controller = null;
         var completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         void Stop()
         {
             // 原生窗口和 XAML 分别隐藏，避免锁屏时仍在等待异步清理的面板遮挡解锁页。
             panel.Visibility = Visibility.Collapsed;
-            if (controller != null) controller.IsVisible = false;
+            host?.Hide();
             lifetime.Cancel();
         }
         void CheckSource()
@@ -149,18 +167,21 @@ internal static class VerificationView
         }
         void Layout(object? sender, object e)
         {
-            if (controller == null || viewport.XamlRoot == null || token.IsCancellationRequested) return;
+            if (host == null || controller == null || token.IsCancellationRequested) return;
+            if (window.IsGated || viewport.XamlRoot == null || viewport.ActualWidth <= 0 || viewport.ActualHeight <= 0)
+            {
+                host.Hide();
+                return;
+            }
             var rect = viewport.TransformToVisual(root).TransformBounds(
                 new Windows.Foundation.Rect(0, 0, viewport.ActualWidth, viewport.ActualHeight));
             var scale = viewport.XamlRoot.RasterizationScale;
-            controller.Bounds = new System.Drawing.Rectangle((int)(rect.X * scale), (int)(rect.Y * scale),
-                (int)(rect.Width * scale), (int)(rect.Height * scale));
-            controller.IsVisible = rect.Width > 0 && rect.Height > 0 && !window.IsGated;
+            int Pixels(double value) => (int)Math.Round(value * scale);
+            host.Show(controller, new(Pixels(rect.X), Pixels(rect.Y), Pixels(rect.Width), Pixels(rect.Height)));
         }
         cancel.Click += (_, _) => Stop();
         window.StopVerification += Stop;
         app.Sources.SourcesChanged += CheckSource;
-        viewport.LayoutUpdated += Layout;
         using var registration = token.Register(() => completed.TrySetCanceled(token));
         try
         {
@@ -178,7 +199,8 @@ internal static class VerificationView
             var options = env.CreateCoreWebView2ControllerOptions();
             options.ProfileName = "verify_" + Guid.NewGuid().ToString("N");
             options.IsInPrivateModeEnabled = true;
-            controller = await PrivateBrowser.CreateAsync(env, NativeWindowHelper.GetHwnd(window), options, token);
+            host = new WebViewHost(window);
+            controller = await PrivateBrowser.CreateAsync(env, host.Handle, options, token);
             controller.IsVisible = false;
             token.ThrowIfCancellationRequested();
             var web = controller.CoreWebView2;
@@ -278,6 +300,7 @@ internal static class VerificationView
                     token.ThrowIfCancellationRequested();
                     if (!Current() || current != navigation || address != web.Source) return;
                     await app.Cookies.CompleteVerificationAsync(source.Key, page, manifest.Domains, initial, after, token);
+                    DiscoveryFeed.InvalidateSource(source.Key);
                     completed.TrySetResult(true);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -290,6 +313,7 @@ internal static class VerificationView
                 }
             };
             Layout(null, EventArgs.Empty);
+            viewport.LayoutUpdated += Layout;
             web.Navigate(page.AbsoluteUri);
             return await completed.Task;
         }
@@ -307,6 +331,7 @@ internal static class VerificationView
             app.Sources.SourcesChanged -= CheckSource;
             viewport.LayoutUpdated -= Layout;
             controller?.Close();
+            host?.Dispose();
             root.Children.Remove(panel);
         }
     }

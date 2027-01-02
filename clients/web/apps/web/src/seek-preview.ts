@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type PointerEvent } from 'react';
 
 /** Only pointer drags preview. Keyboard and assistive inputs commit each change. */
 export function useSeekPreview(owner: unknown, commit: (value: number) => void) {
-  const drag = useRef<{ id: number; value?: number } | null>(null);
+  const drag = useRef<{ id: number; value?: number; cancelled?: boolean } | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
   const cancel = () => {
-    drag.current = null;
+    const ended = drag.current;
+    if (ended?.cancelled) {
+      // Firefox may send one last range input on mouseup, after lostpointercapture.
+      window.setTimeout(() => { if (drag.current === ended) drag.current = null; }, 0);
+    } else drag.current = null;
     setPreview(null);
   };
   useEffect(() => {
@@ -22,7 +26,15 @@ export function useSeekPreview(owner: unknown, commit: (value: number) => void) 
 
   return {
     preview,
+    cancelDrag() {
+      // Consume the rest of this pointer stream so it cannot look like a keyboard seek.
+      if (drag.current) drag.current = { id: drag.current.id, cancelled: true };
+      setPreview(null);
+    },
     handlers: {
+      onKeyDown() {
+        if (drag.current?.cancelled) drag.current = null;
+      },
       onPointerDown(event: PointerEvent<HTMLInputElement>) {
         if (!event.isPrimary || event.button !== 0) return;
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -31,6 +43,7 @@ export function useSeekPreview(owner: unknown, commit: (value: number) => void) 
       onChange(event: ChangeEvent<HTMLInputElement>) {
         const value = event.currentTarget.valueAsNumber;
         if (!drag.current) return commit(value);
+        if (drag.current.cancelled) return;
         drag.current.value = value;
         setPreview(value);
       },
@@ -45,4 +58,17 @@ export function useSeekPreview(owner: unknown, commit: (value: number) => void) 
       onBlur: cancel,
     },
   };
+}
+
+export function timelineStyle(position: number, duration: number): CSSProperties {
+  const fraction = duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0;
+  return { '--played': fraction * 100 + '%' } as CSSProperties;
+}
+
+export function playbackTime(value: number): string {
+  const seconds = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  const minutes = Math.floor(seconds / 60);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const prefix = minutes >= 60 ? Math.floor(minutes / 60) + ':' + pad(minutes % 60) : String(minutes);
+  return prefix + ':' + pad(seconds % 60);
 }

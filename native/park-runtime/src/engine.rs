@@ -305,6 +305,9 @@ impl SourceRuntime {
             let timers:Function = ctx.eval(include_str!("host.js"))?;
             ctx.eval::<(),_>(browser_apis)?;
             ctx.eval::<(),_>(include_str!("../../../assets/runtime/park_runtime.js"))?;
+            // 仅已接入作者浏览和混合站点小说阅读的宿主在插件注册前声明能力。
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ctx.eval::<(),_>("Park.__native.authorSearch = true; Park.__native.mixedNovel = true;")?;
             ctx.eval::<(),_>(script)?;
             let value=if let Some(wait)=install {
                 let setup:Function=ctx.eval("(key,state,install) => { if (Park.__pending?.key !== key) throw Error(); return Park.setup(key, JSON.parse(state), {waitForInit:install}).then(JSON.stringify) }")?;
@@ -418,6 +421,129 @@ impl SourceRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_check_required_sessions_before_reading_pages() {
+        struct Offline;
+        impl Capabilities for Offline {
+            fn call(&self, _: &str, op: &str, _: Value, _: &Invocation) -> Result<Value, Error> {
+                panic!("unexpected host call: {op}");
+            }
+        }
+        let script = r#"Park.register({
+            key:'sample', name:'Sample', homepage:'https://example.com', domains:['example.com'],
+            feeds:[{key:'home'}], defaultFeed:'home', diagnostics:{checks:{auto:true}},
+            account:{required:true, async status() {
+                if (this.config.mode==='offline') throw Park.error('NETWORK','');
+                return {configured:this.config.mode!=='missing', verified:this.config.mode!=='unverified',
+                        loggedIn:['active','expired'].includes(this.config.mode)};
+            }},
+            async feed() {
+                if (this.config.mode==='expired') throw Park.error('LOGIN_REQUIRED','');
+                return {items:[{id:'1',title:'Sample'}]};
+            }
+        });"#;
+        let call = || Invocation::new(Duration::from_secs(5));
+        let polyfills =
+            std::fs::read_to_string("../../clients/web/assets/runtime/polyfills.js").unwrap();
+        for (mode, code) in [
+            ("missing", "NO_CREDENTIALS"),
+            ("invalid", "INVALID_CREDENTIALS"),
+            ("unverified", "AUTH_UNVERIFIED"),
+            ("offline", "NETWORK"),
+            ("active", "OK"),
+            ("expired", "INVALID_CREDENTIALS"),
+        ] {
+            let mut engine = SourceRuntime::open(
+                "sample",
+                script,
+                &polyfills,
+                &json!({"settings":{"mode":mode},"data":{}}),
+                Rc::new(Offline),
+                call(),
+                false,
+            )
+            .unwrap();
+            for options in [json!({"speed":true}), json!({"pages":true,"full":true})] {
+                let reply = engine.invoke("diagnose", &[options], call()).unwrap();
+                let steps = reply["value"][0]["steps"].as_array().unwrap();
+                assert_eq!(steps[0]["code"], code, "{mode}: {reply}");
+                if !matches!(mode, "active" | "expired") {
+                    assert_eq!(steps.len(), 1);
+                    assert_eq!(steps[0]["name"], "account");
+                    assert!(steps[0].get("ms").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagnoses_selected_routes_without_persisting_samples_or_retrying_writes() {
+        struct Offline;
+        impl Capabilities for Offline {
+            fn call(&self, _: &str, op: &str, args: Value, _: &Invocation) -> Result<Value, Error> {
+                if op == "persist" && args == json!({"data":{},"flush":true}) {
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected host call: {op}");
+            }
+        }
+        let script = r#"Park.register({
+            key:'sample', name:'Sample', homepage:'https://example.com', domains:['example.com'],
+            feeds:[{key:'home'}, {key:'fast'}], defaultFeed:'home',
+            network:{fallback:'readonly',endpoints:[
+              {key:'main',origin:'https://example.com'},
+              {key:'second',origin:'https://second.example.com'}
+            ]},
+            diagnostics:{checks:{auto:true},speed:{method:'feed',feed:'fast'}},
+            async feed(key) {
+                if (!this.network.pinned || this.network.allowFallback) throw Error();
+                this.store.set('seen',key);
+                if (this.network.origin==='https://example.com')
+                    return this.http.post(this.network.origin+'/write',{body:'example'});
+                return {items:[{id:key,title:'Sample',cover:'https://example.com/hidden'}]};
+            },
+            async detail(id) { return {id,title:id==='home'?'Sample':''}; }
+        });"#;
+        let call = || Invocation::new(Duration::from_secs(5));
+        let polyfills =
+            std::fs::read_to_string("../../clients/web/assets/runtime/polyfills.js").unwrap();
+        let mut engine = SourceRuntime::open(
+            "sample",
+            script,
+            &polyfills,
+            &json!({"settings":{"siteEndpointOrder":"removed,second,second"},"data":{}}),
+            Rc::new(Offline),
+            call(),
+            false,
+        )
+        .unwrap();
+        for (speed, pages) in [(true, true), (true, false), (false, true)] {
+            let opts = json!({"speed":speed,"pages":pages,"checks":["detail","cover"]});
+            let reply = engine.invoke("diagnose", &[opts], call()).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let routes = reply["value"].as_array().unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0]["key"], "second");
+            let steps = routes[0]["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), usize::from(speed) + 3 * usize::from(pages));
+            assert!(steps.iter().all(|s| s["ms"].is_number() == speed));
+            assert!(steps
+                .iter()
+                .all(|s| s["code"] == "OK" || s["code"] == "RESOLVED"));
+            assert!(!reply.to_string().contains("hidden"));
+        }
+        let reply = engine
+            .invoke("diagnose", &[json!({"all":true,"pages":true})], call())
+            .unwrap();
+        assert_eq!(reply["value"][1]["steps"][0]["code"], "UNSUPPORTED");
+        let invalid = json!({"endpoint":"unknown","speed":true});
+        assert_eq!(
+            engine.invoke("diagnose", &[invalid], call()).unwrap()["ok"],
+            false
+        );
+        engine.flush(call()).unwrap();
+    }
 
     #[test]
     fn parses_dense_html_without_oom() {

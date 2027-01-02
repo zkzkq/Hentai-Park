@@ -84,6 +84,14 @@ public static class PublicAddressValidator
 
     public static async Task<IPAddress[]> ResolveValidatedAddressesAsync(string host, bool allowFakeIp, CancellationToken ct)
     {
+        var addresses = await ResolveSystemAddressesAsync(host, ct).ConfigureAwait(false);
+        return FilterAddresses(host, addresses, allowFakeIp);
+    }
+
+    // Keep the full DNS answer until the connection policy has been selected.
+    // Callers must filter these addresses before connecting to an IP.
+    internal static async Task<IPAddress[]> ResolveSystemAddressesAsync(string host, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
         if (IPAddress.TryParse(host, out var literal))
         {
@@ -97,19 +105,20 @@ public static class PublicAddressValidator
             throw CreateNetworkError(host, "PRIVATE_ADDRESS", "不允许访问私网或保留地址");
         }
 
-        IPAddress[] addresses;
         try
         {
-            addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            return await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception)
         {
             throw CreateNetworkError(host, "DNS", "无法解析站点域名");
         }
-
-        return FilterAddresses(host, addresses, allowFakeIp);
     }
+
+    internal static bool OnlyFakeIps(IPAddress[] addresses) =>
+        addresses.Length > 0 && addresses.All(ip =>
+            !IsAllowedRemoteAddress(ip) && IsAllowedRemoteAddress(ip, allowProxyFakeIp: true));
 
     internal static bool IsRemoteDomain(string host)
     {

@@ -31,11 +31,17 @@ internal fun SearchVisibilityOptions(
             },
             onClick = { open = true },
         )
-        DropdownMenu(expanded=open,onDismissRequest={ open=false }) {
-            DropdownMenuItem(text={ Text(prefs.tr(if (showBlocked) "隐藏被过滤内容" else "显示被过滤内容")) },
-                onClick={ blocked(!showBlocked);open=false })
-            if (previews != null) DropdownMenuItem(text={ Text(prefs.tr(if (hidePreviews) "显示预览内容" else "隐藏预览内容")) },
-                onClick={ previews(!hidePreviews);open=false })
+        ParkDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            ParkMenuItem(
+                prefs.tr(if (showBlocked) "隐藏被过滤内容" else "显示被过滤内容"),
+                if (showBlocked) R.drawable.visibility_off else R.drawable.visibility,
+            ) { blocked(!showBlocked); open = false }
+            if (previews != null) {
+                ParkMenuItem(
+                    prefs.tr(if (hidePreviews) "显示预览内容" else "隐藏预览内容"),
+                    R.drawable.locked_media,
+                ) { previews(!hidePreviews); open = false }
+            }
         }
     }
 }
@@ -63,15 +69,12 @@ private fun SearchScopeChoice(
             active = selected != default,
             onClick = { open = true },
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        ParkDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             for ((key, label) in options) {
-                DropdownMenuItem(
-                    text = { Text(label) },
-                    trailingIcon = if (key == selected) {
-                        { Icon(androidx.compose.ui.res.painterResource(R.drawable.check_action), null) }
-                    } else null,
-                    onClick = { open = false; change(key) },
-                )
+                ParkChoiceMenuItem(
+                    label = label,
+                    selected = key == selected,
+                ) { open = false; change(key) }
             }
         }
     }

@@ -30,6 +30,7 @@ type CatalogPending = { item?: Row; section?: CatalogSection };
 type CatalogPage = { items: Row[]; sections?: Array<CatalogSection & { items: Row[] }>; page: { limit: number; nextCursor: string | null } };
 type MediaCandidate={url:string;format?:string;hls?:InlineHls;mediaContext?:string};
 export interface CatalogHost {
+  restriction?(manifest: PluginManifest): import('@hentai-park/source-host').PluginRestriction | undefined;
   registry: { list(): Array<{ source: string; manifest: PluginManifest; enabled: boolean; packagePath: string }>; get(source: string): { manifest: PluginManifest; enabled: boolean; packagePath: string } | undefined };
   invoke(manifest: PluginManifest, path: string, method: string, params?: unknown, options?: { signal?: AbortSignal; timeoutMs?: number; searchDeadlineAt?: number }): Promise<unknown>;
   fetchResource?(source: string, url: string, options?: {signal?: AbortSignal; range?: string; method?: 'GET'|'HEAD'; mediaContext?:string;image?:boolean}): Promise<Response>;
@@ -166,7 +167,7 @@ export class SourceCatalog {
   private readonly albumResources:AlbumResources;
   readonly webPlayers?:ControlledWebPlayers;
   constructor(private readonly db: AppDatabase, readonly host: CatalogHost,private readonly browser?:BrowserWorker,private readonly sourceOrder:ReadonlyMap<string,number>=new Map()) {const baseDir=db.path===':memory:'?(process.env.DATA_DIR??'test/album-resources'):dirname(db.path);this.albumResources=new AlbumResources(join(baseDir,'album-cache'),()=>{const row=db.db.prepare('SELECT value_json FROM app_settings WHERE key=?').get('cacheLimitMb');return (row?Number(JSON.parse(String(row.value_json))):1024)*1024*1024;});if(browser)this.webPlayers=new ControlledWebPlayers(browser,host);}
-  private registered(source: string) { const record = this.host.registry.get(source); const persisted=this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(source); if (!record || !record.enabled || persisted?.enabled===0) throw fail('CONFIG', 409); return record; }
+  private registered(source: string) { const record = this.host.registry.get(source); const persisted=this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(source); if (!record || !record.enabled || this.host.restriction?.(record.manifest) || persisted?.enabled===0) throw fail('CONFIG', 409); return record; }
   manifest(source: string) { return this.registered(source).manifest; }
   async invoke(source: string, method: string, params?: unknown, signal?: AbortSignal, deadlineAt?: number) {
     const record = this.registered(source);
@@ -175,7 +176,7 @@ export class SourceCatalog {
     active.throwIfAborted();
     const capability=operationCapability(method);if(!capability||record.manifest.capabilities?.[capability] !== true) throw fail('UNSUPPORTED', 422);
     const searchDeadlineAt = method === 'search' || method === 'metadataSearch' ? deadlineAt : undefined;
-    const operationTimeout = method === 'reverseSearch' || method === 'reverseSearchMore' ? 120_000 : 30_000;
+    const operationTimeout = method === 'diagnose' ? 180_000 : method === 'reverseSearch' || method === 'reverseSearchMore' ? 120_000 : 30_000;
     const timeoutMs = deadlineAt === undefined || searchDeadlineAt !== undefined ? operationTimeout : Math.max(1, deadlineAt - Date.now());
     try { const result=await this.host.invoke(record.manifest, record.packagePath, method, params, { signal:active, timeoutMs, searchDeadlineAt });active.throwIfAborted();if(this.registered(source).packagePath!==record.packagePath)throw fail('CONFIG',409);return result; }
     catch (error) {
@@ -469,7 +470,7 @@ export class SourceCatalog {
     const base = {source,workId,chapterId,title:chapter.title,workTitle:work.title,category:work.category,mediaKind:chapter.node_type==='video'?'video':chapter.node_type==='audio'?'voice':!chapter.node_type&&work.mediaKind==='voice'&&work.voiceMediaForm==='videoOnly'?'video':work.mediaKind,version:chapter.version,pageProgress:chapter.page_progress,videoPosition:chapter.video_position,duration:chapter.duration,textOffset:chapter.text_offset??0,...(completedDownload?{offlineTaskId:String(completedDownload.task_id)}:{}),...(partialDownload?{partialOfflineTaskId:String(partialDownload.task_id)}:{})};
     // The browser reads the existing authenticated offline endpoint before requesting any upstream resources.
     if (preferOffline && completedDownload && work.category !== 'live') {
-      return {...base, offlineCandidate: true};
+      return {...base, ...((work.mediaKind==='voice' && (base.mediaKind==='video'||base.mediaKind==='voice')) ? {mediaKind:'voice',nodeType:base.mediaKind==='video'?'video':'audio'} : {}), offlineCandidate: true};
     }
     const manifest = this.manifest(source);
     if (manifest.metadataOnly) throw fail('UNSUPPORTED',422);
@@ -484,7 +485,7 @@ export class SourceCatalog {
       if(!manifest.capabilities?.videos&&manifest.capabilities?.webVideo)return web();
       let native;try{native=await this.nativeMedia(source,identity,resourceKey,sessionId,signal);}
       catch(error){if((error as {code?:string}).code==='UNSUPPORTED'&&manifest.capabilities?.videos&&manifest.capabilities?.webVideo&&!signal?.aborted)return web();throw error;}
-      return {...base,...native,subtitles:await this.subtitles(source,workId,chapterId,sessionId,signal)};
+      return {...base,...(work.mediaKind==='voice' ? {mediaKind:'voice',nodeType:base.mediaKind==='video'?'video':'audio'} : {}),...native,subtitles:await this.subtitles(source,workId,chapterId,sessionId,signal)};
     }
     if (work.mediaKind === 'novel') { const document=normalizeNovel(await this.invoke(source,'textChapter',identity,signal));const metadata=JSON.parse(String(chapter.node_metadata_json??'{}'));this.db.db.prepare('UPDATE chapters SET node_metadata_json=? WHERE source=? AND work_id=? AND chapter_id=?').run(JSON.stringify({...metadata,textLength:document.length}),source,workId,chapterId);return {...base,title:document.title??base.title,paragraphs:document.paragraphs,content:document.text,textLength:document.length,textOffset:Math.min(Number(base.textOffset),document.length)}; }
     const raw=await this.getChapter(source,workId,chapterId,signal);if(!Array.isArray(raw.pages)||raw.pages.length>10000)throw fail('PARSE');
@@ -585,6 +586,46 @@ export class SourceCatalog {
     const requestKey = JSON.stringify(['browse',fingerprint,input.cursor,this.sourceEpochs.get(input.source)]);
     return this.browseRequests.run(requestKey,active=>load(active),signal);
   }
+  /** 作者目录不写作品库。头像只向当前会话发放授权，主页和分类只允许本站 HTTPS 链接。 */
+  async searchAuthors(source: string, input: {keyword?: string; url?: string; page: number}, sessionId: string, signal?: AbortSignal) {
+    const manifest = this.manifest(source);
+    const siteUrl = (value: unknown) => {
+      const url = new URL(contentUrl(value));
+      if (!manifest.domains.some(d => url.hostname === d || url.hostname.endsWith('.' + d))) {
+        throw fail('BLOCKED', 403);
+      }
+      return url.href;
+    };
+    if (input.url) siteUrl(input.url);
+    const result = object(await this.invoke(source, 'searchAuthors', input, signal));
+    if (!Array.isArray(result.items) || result.items.length > 100 || typeof result.hasNext !== 'boolean') {
+      throw fail('PARSE', 502);
+    }
+    const items = result.items.map(raw => {
+      const author = object(raw);
+      const id = contentText(author.id, 128);
+      const avatar = author.avatar ? contentUrl(author.avatar) : undefined;
+      return {
+        id, name: contentText(author.name, 512), url: siteUrl(author.url),
+        ...(avatar ? {coverAuthorization: this.coverAuthorization(source, 'author:' + id, avatar, sessionId)} : {}),
+      };
+    });
+    if (!input.url) {
+      const total = typeof result.total === 'number' && Number.isSafeInteger(result.total) && result.total >= 0
+        ? result.total : undefined;
+      return {items, hasNext: result.hasNext, total};
+    }
+    if (items.length !== 1 || !Array.isArray(result.tabs) || !result.tabs.length || result.tabs.length > 32) {
+      throw fail('PARSE', 502);
+    }
+    const tabs = result.tabs.map(raw => {
+      const tab = object(raw);
+      return {label: contentText(tab.label, 128), url: siteUrl(tab.url)};
+    });
+    const selected = siteUrl(result.selected);
+    if (!tabs.some(tab => tab.url === selected)) throw fail('PARSE', 502);
+    return {items, tabs, selected, hasNext: false};
+  }
   private rankingBoard(source:string,board:string){const manifest=this.manifest(source);const declaration=manifest.rankings?.find(value=>value.key===board);if(!manifest.capabilities?.rankings||!declaration)throw fail('UNSUPPORTED',422);return {manifest,declaration};}
   async rankingOptions(source:string,board:string,signal?:AbortSignal){const {declaration}=this.rankingBoard(source,board);const declared=Array.isArray(declaration.options)?declaration.options:[];const raw=declared.some(o=>object(o).dynamic===true)?await this.invoke(source,'rankings',{board,queryOptions:true},signal):declared;if(!Array.isArray(raw)||raw.length>128)throw fail('PARSE');return {items:raw.flatMap(value=>{const item=object(value);const key=text(item.key,'key',128),label=text(item.label,'label',256);const optType=typeof item.type==='string'?item.type:'select';if(optType!=='select'&&optType!=='multi')return [];if(!Array.isArray(item.values)||item.values.length>500)throw fail('PARSE');const values=item.values.map(v=>{const option=object(v);if(typeof option.value!=='string'&&typeof option.value!=='number')throw fail('PARSE');return {value:option.value,label:text(option.label,'label',256)};});return [{key,label,type:optType,default:item.default,values}];})};}
   async rankings(input:{source:string;board:string;options?:Record<string,unknown>;cursor?:string;limit:number},signal?:AbortSignal){const {manifest,declaration}=this.rankingBoard(input.source,input.board);const fingerprint=createHash('sha256').update(JSON.stringify(['rankings',input.source,manifest.version,this.registered(input.source).packagePath,input.board,input.options,input.limit])).digest('hex');const timeout=AbortSignal.timeout(20000);const active=signal?AbortSignal.any([signal,timeout]):timeout;
@@ -600,14 +641,28 @@ export class SourceCatalog {
       return {...next,coverAuthorization:this.coverAuthorization(source,`ranking:${JSON.stringify([source,item.workId??item.title,cover])}`,cover,sessionId)};
     });
   }
-  private searchRecords(input: {scope: string; source?: string; sources?: string[]; category?: string}) {
+  private visibleCategory() {
+    const read = this.db.db.prepare('SELECT value_json FROM app_settings WHERE key=?');
+    const hidden = new Set<string>(JSON.parse(String(read.get('hiddenDomains')?.value_json ?? '[]')));
+    const groups: Record<string, string> = JSON.parse(String(read.get('homeSourceDomains')?.value_json ?? '{}'));
+    return (source: string, category: string) => {
+      const id = Object.hasOwn(groups, source) ? groups[source]! : category;
+      return hidden.has(id) ? undefined : id;
+    };
+  }
+
+  private searchRecords(input: {scope: string; source?: string; sources?: string[]; category?: string; aggregate?: boolean}) {
+    // Aggregate pages also request one source at a time. A deliberate in-site search stays available.
+    const aggregate = !input.source || input.aggregate;
+    const visible = this.visibleCategory();
     const excludedRow=this.db.db.prepare('SELECT value_json FROM app_settings WHERE key=?').get('aggregateExcluded'),excluded:string[]=excludedRow?JSON.parse(String(excludedRow.value_json)):[];
     return this.host.registry.list().filter(record => {
       const manifest = record.manifest, caps = manifest.capabilities;
-      if (!record.enabled || (!input.source && excluded.includes(record.source))) return false;
+      const category = aggregate ? visible(record.source, manifest.category) : manifest.category;
+      if (!record.enabled || this.host.restriction?.(record.manifest) || category === undefined || (aggregate && excluded.includes(record.source))) return false;
       if (input.source && record.source !== input.source) return false;
       if (!input.source && input.sources?.length && !input.sources.includes(record.source)) return false;
-      if (input.category && manifest.category !== input.category) return false;
+      if (input.category && category !== input.category) return false;
       if (input.scope === 'metadata') {
         if ((!input.source || input.category) && (!manifest.metadataOnly || manifest.rankingOnly)) return false;
         if (!(manifest.metadataOnly && caps?.search || caps?.metadataSearch)) return false;
@@ -622,10 +677,10 @@ export class SourceCatalog {
       source, online: manifest.capabilities?.searchSuggestions === true,
     }));
   }
-  async search(input: {query:string;scope:string;source?:string;sources?:string[];mediaKind?:string;category?:string;cursor?:string;limit:number;filters?:Record<string,unknown>},signal?:AbortSignal) {
+  async search(input: {query:string;scope:string;source?:string;sources?:string[];aggregate?:boolean;mediaKind?:string;category?:string;cursor?:string;limit:number;filters?:Record<string,unknown>},signal?:AbortSignal) {
     return this.searchKeywords(input,[input.query],signal);
   }
-  async searchKeywords(input: {query:string;scope:string;source?:string;sources?:string[];mediaKind?:string;category?:string;cursor?:string;limit:number;filters?:Record<string,unknown>},keywords:string[],signal?:AbortSignal) {
+  async searchKeywords(input: {query:string;scope:string;source?:string;sources?:string[];aggregate?:boolean;mediaKind?:string;category?:string;cursor?:string;limit:number;filters?:Record<string,unknown>},keywords:string[],signal?:AbortSignal) {
     if(input.sources!==undefined&&(!Array.isArray(input.sources)||input.sources.length>100||input.sources.some(source=>!isSourceKey(source))))throw fail('BAD_REQUEST',400);if(input.mediaKind&&!sourceContract.mediaKinds.includes(input.mediaKind as never))throw fail('BAD_REQUEST',400);if(input.category)contentText(input.category,100);if(!Array.isArray(keywords)||!keywords.length||keywords.length>8)throw fail('BAD_REQUEST',400);keywords=[...new Set(keywords.map(keyword=>contentText(keyword,512,Boolean(input.source&&input.filters&&Object.keys(input.filters).length))))];
     const sources = this.searchRecords(input);
     if(input.source&&!sources.length)throw fail('UNSUPPORTED',422);
@@ -748,7 +803,13 @@ export class SourceCatalog {
     const result={items,page:{limit:input.limit,nextCursor},sources:statuses};if(prior)prior.result=result;return result;
   }
   async discovery(source?:string,signal?:AbortSignal,category?:string,categories?:string[],forceRefresh=false){
-    const records=this.host.registry.list().filter(value=>value.enabled&&value.manifest.capabilities?.feed&&(!source||value.source===source)&&(!category||value.manifest.category===category)&&(categories===undefined||categories.includes(value.manifest.category))&&this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(value.source)?.enabled!==0);
+    const visible = this.visibleCategory();
+    const records = this.host.registry.list().filter(value => {
+      const id = visible(value.source, value.manifest.category);
+      return id !== undefined && value.enabled && !this.host.restriction?.(value.manifest) && value.manifest.capabilities?.feed && (!source || value.source === source)
+        && (!category || id === category) && (!categories || categories.includes(id))
+        && this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(value.source)?.enabled !== 0;
+    });
     const reusable = () => {
       const pref = this.db.db.prepare('SELECT value_json FROM app_settings WHERE key=?').get('incognito');
       return !pref || JSON.parse(String(pref.value_json)) !== true;
@@ -937,9 +998,13 @@ export class SourceCatalog {
     const workId=manifest.capabilities?.resolveLink ? contentText(await this.invoke(source,'resolveLink',{id},signal),4096) : id;
     return {source,workId,href:'/work/'+[source,workId].map(encodeURIComponent).join('/')};
   }
-  readingNavigation(source:string,workId:string,chapterId:string,cursor?:string){
-    this.manifest(source);
-    const current=this.db.db.prepare(`SELECT c.sort,c.node_type,w.media_kind,json_extract(c.node_metadata_json,'$.directoryId') AS parent
+  readingNavigation(source:string,workId:string,chapterId:string,cursor?:string,offline=false){
+    if (!offline) this.manifest(source);
+    else if (!this.db.db.prepare(`SELECT 1 FROM download_tasks
+      WHERE source=? AND work_id=? AND chapter_id=? AND status='completed' LIMIT 1`).get(source,workId,chapterId)) {
+      throw fail('NOT_FOUND',404);
+    }
+    const current=this.db.db.prepare(`SELECT c.sort,c.node_type,c.title,w.media_kind,w.category,w.title AS work_title,json_extract(c.node_metadata_json,'$.directoryId') AS parent
       FROM chapters c JOIN works w USING(source,work_id) WHERE c.source=? AND c.work_id=? AND c.chapter_id=?`).get(source,workId,chapterId);
     if(!current)throw fail('NOT_FOUND',404);
     const offset=cursor===undefined?0:Number(cursor);
@@ -951,15 +1016,24 @@ export class SourceCatalog {
       if(typeof current.parent==='string' && current.parent.length){scope+=" AND json_extract(node_metadata_json,'$.directoryId')=?";args.push(current.parent);}
       else {scope+=" AND chapter_id=?";args.push(chapterId);}
     }
-    const fields='SELECT chapter_id,title,node_type,duration FROM chapters WHERE '+scope;
+    // Direct downloads stay within completed local tasks, even for a disabled or removed source.
+    const task = `(SELECT task_id FROM download_tasks d WHERE d.source=chapters.source AND d.work_id=chapters.work_id
+      AND d.chapter_id=chapters.chapter_id AND d.status='completed' ORDER BY d.updated_at DESC,d.task_id LIMIT 1)`;
+    if (offline) scope += ' AND '+task+' IS NOT NULL';
+    const fields='SELECT chapter_id,title,node_type,duration'+(offline?', '+task+' AS task_id':'')+' FROM chapters WHERE '+scope;
     const rows=this.db.db.prepare(fields+' ORDER BY sort,chapter_id LIMIT 201 OFFSET ?').all(...args,offset);
-    const publicRow=(row:Row|undefined)=>row?{chapterId:row.chapter_id,title:row.title,nodeType:row.node_type,...(current.media_kind==='voice'?{duration:row.duration}:{})}:null;
+    const publicRow=(row:Row|undefined)=>row?{chapterId:row.chapter_id,title:row.title,nodeType:row.node_type,...(offline?{taskId:row.task_id}:{}),...(current.media_kind==='voice'?{duration:row.duration}:{})}:null;
+    // A direct link can point beyond the first directory page. Supply the
+    // local neighbours without forcing the player to download every page.
+    const playing = current.media_kind === 'voice'
+      ? this.db.db.prepare(fields+' AND chapter_id=?').get(...args,chapterId) : undefined;
     const prior=this.db.db.prepare(fields+' AND (sort<? OR sort=? AND chapter_id<?) ORDER BY sort DESC,chapter_id DESC LIMIT 1').get(...args,current.sort,current.sort,chapterId);
     const following=this.db.db.prepare(fields+' AND (sort>? OR sort=? AND chapter_id>?) ORDER BY sort,chapter_id LIMIT 1').get(...args,current.sort,current.sort,chapterId);
-    return {previous:publicRow(prior),next:publicRow(following),items:rows.slice(0,200).map(publicRow),page:{nextCursor:rows.length>200?String(offset+200):null}};
+    return {...(playing?{current:publicRow(playing)}:{}),...(offline?{category:current.category,workTitle:current.work_title,title:current.title,nodeType:current.node_type,mediaKind:current.media_kind}:{}),previous:publicRow(prior),next:publicRow(following),items:rows.slice(0,200).map(publicRow),page:{nextCursor:rows.length>200?String(offset+200):null}};
   }
   async resolveInput(input:string,source?:string,signal?:AbortSignal,eligible?: (site: string) => boolean){
-    contentText(input,4096);const candidates:Row[]=[];const records=this.host.registry.list().filter(r=>r.enabled&&(!source||source===r.source)&&(!eligible || eligible(r.source))&&this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(r.source)?.enabled!==0);
+    const visible = this.visibleCategory();
+    contentText(input,4096);const candidates:Row[]=[];const records=this.host.registry.list().filter(r=>r.enabled&&!this.host.restriction?.(r.manifest)&&(source||visible(r.source, r.manifest.category))&&(!source||source===r.source)&&(!eligible || eligible(r.source))&&this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(r.source)?.enabled!==0);
     const matches = await matchLinks(input, records.map(({ manifest }) => ({
       linkPatterns: manifest.linkPatterns, idPattern: manifest.idPattern,
     })), signal);

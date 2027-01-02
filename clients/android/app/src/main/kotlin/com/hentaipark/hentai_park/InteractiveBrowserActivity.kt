@@ -23,9 +23,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
-import androidx.webkit.ProcessGlobalConfig
 import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import uniffi.park_ffi.CopyCatalog
@@ -38,7 +36,14 @@ private const val DOCUMENT = OPEN + 1
 private const val FRAME = OPEN + 2
 private const val RESOURCE = OPEN + 3
 private const val POSITION = OPEN + 4
+private const val VERIFY_ACTIVE = POSITION + 1
+private const val VERIFY_ALLOWED = POSITION + 2
+private const val VERIFY_SEED = POSITION + 3
+private const val VERIFY_READY = POSITION + 4
+private const val VERIFY_FINISH = POSITION + 5
 private const val VIDEO_PREFIX = "park_video_session_"
+
+internal class VerificationRequest(val address: String, val action: String, val grant: VerificationGrant?)
 
 // 进程间只传显示所需的数据。导航、子框架和资源仍逐次交给主进程的原生对象授权。
 private class BrowserSession(
@@ -47,6 +52,7 @@ private class BrowserSession(
     val game: OnlineGameInterface?,
     val video: WebPlaybackInterface?,
     val position: (Double, Boolean) -> Unit,
+    val verification: VerificationRequest?,
 ) : Binder() {
     private val main = Handler(Looper.getMainLooper())
     private var child: Messenger? = null
@@ -59,8 +65,32 @@ private class BrowserSession(
     }
 
     @Synchronized override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-        if (code !in OPEN..POSITION) return super.onTransact(code, data, reply, flags)
+        if (code !in OPEN..VERIFY_FINISH) return super.onTransact(code, data, reply, flags)
         if (closed || getCallingUid() != android.os.Process.myUid() || reply == null) return false
+        if (code >= VERIFY_ACTIVE) {
+            val grant = verification?.grant ?: return false
+            if (child == null) return false
+            return runCatching {
+                when (code) {
+                    VERIFY_ACTIVE -> reply.writeInt(if (grant.active()) 1 else 0)
+                    VERIFY_ALLOWED -> reply.writeInt(if (grant.allows(requireNotNull(data.readString()))) 1 else 0)
+                    VERIFY_SEED -> {
+                        val seed = grant.seed()
+                        reply.writeString(seed.agent)
+                        reply.writeString(seed.script)
+                        reply.writeStringList(seed.cookies.flatMap { listOf(it.address, it.header) })
+                        reply.writeStringList(seed.headers.flatMap { listOf(it.key, it.value) })
+                    }
+                    else -> {
+                        val url = requireNotNull(data.readString())
+                        val cookies = requireNotNull(data.createStringArrayList())
+                        if (code == VERIFY_READY) reply.writeInt(if (grant.ready(url, cookies)) 1 else 0)
+                        else grant.commit(url, cookies, requireNotNull(data.readString()))
+                    }
+                }
+                true
+            }.getOrDefault(false)
+        }
         when (code) {
             OPEN -> {
                 if (child != null) return false
@@ -99,15 +129,21 @@ internal fun InteractiveBrowser(
     prefs: ReaderPreferences, source: String, game: OnlineGameInterface? = null, title: String = "",
     video: WebPlaybackInterface? = null, savedPosition: Double? = null, savedPaused: Boolean = true,
     manifest: suspend () -> JSONObject? = { null }, onPosition: (Double, Boolean) -> Unit = { _, _ -> },
-    done: () -> Unit, failed: (String) -> Unit,
+    verification: VerificationRequest? = null, done: () -> Unit, failed: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val locked = LocalAppLocked.current
-    val unsupported = if (game != null) "请更新 Android System WebView 后重试在线游戏" else "请更新 Android System WebView 后重试网页播放"
+    val unsupported = when {
+        verification != null -> "当前设备无法隔离此站点的浏览器会话"
+        game != null -> "请更新 Android System WebView 后重试在线游戏"
+        else -> "请更新 Android System WebView 后重试网页播放"
+    }
     val result = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) done() else failed(it.data?.getStringExtra("failure") ?: unsupported)
     }
-    val session = remember(game, video) { BrowserSession(context.applicationContext, Bundle(), game, video, onPosition) }
+    val session = remember(game, video, verification) {
+        BrowserSession(context.applicationContext, Bundle(), game, video, onPosition, verification)
+    }
     DisposableEffect(session) { onDispose { session.close() } }
     var started by remember(session) { mutableStateOf(false) }
     LaunchedEffect(session, locked) {
@@ -120,7 +156,12 @@ internal fun InteractiveBrowser(
             config.putInt("accent", prefs.accent.toArgb())
             config.putString("locale", prefs.locale)
             config.putBoolean("rtl", prefs.layoutDirection == LayoutDirection.Rtl)
-            if (game != null) {
+            if (verification != null) {
+                config.putString("temporary", VIDEO_PREFIX + UUID.randomUUID())
+                config.putString("url", verification.address)
+                config.putString("action", verification.action)
+                config.putBoolean("verifySession", verification.grant != null)
+            } else if (game != null) {
                 config.putString("source", source)
                 config.putString("title", title)
                 config.putString("profile", game.profileName())
@@ -167,6 +208,23 @@ private fun IBinder.allows(code: Int, url: String) = runCatching {
     request(code, { writeString(url) }, { readInt() == 1 })
 }.getOrDefault(false)
 
+// 只带回当前确认窗口的结果。Cookie 不经 Intent、界面保存状态或磁盘文件中转。
+private class RemoteVerification(private val host: IBinder) : VerificationGrant {
+    override fun active() = runCatching { host.request(VERIFY_ACTIVE, {}, { readInt() == 1 }) }.getOrDefault(false)
+    override fun allows(url: String) = host.allows(VERIFY_ALLOWED, url)
+    override fun seed() = host.request(VERIFY_SEED, {}, {
+        val agent = readString()
+        val script = requireNotNull(readString())
+        val cookies = requireNotNull(createStringArrayList()).chunked(2) { uniffi.park_ffi.SiteCookie(it[0], it[1]) }
+        val headers = requireNotNull(createStringArrayList()).chunked(2).associate { it[0] to it[1] }
+        VerificationSeed(agent, script, cookies, headers)
+    })
+    override fun ready(url: String, cookies: List<String>) =
+        host.request(VERIFY_READY, { writeString(url); writeStringList(cookies) }, { readInt() == 1 })
+    override fun commit(url: String, cookies: List<String>, agent: String) =
+        host.request(VERIFY_FINISH, { writeString(url); writeStringList(cookies); writeString(agent) }, { Unit })
+}
+
 private class RemoteGame(val host: IBinder, val data: Bundle) : OnlineGameInterface {
     override fun allowsDocument(address: String) = host.allows(DOCUMENT, address)
     override fun allowsResource(address: String) = host.allows(RESOURCE, address)
@@ -209,13 +267,9 @@ class InteractiveBrowserActivity : ComponentActivity() {
             val suffix = profile ?: requireNotNull(config.getString("temporary")).also {
                 require(it == VIDEO_PREFIX + UUID.fromString(it.removePrefix(VIDEO_PREFIX)))
             }
-            if (Build.VERSION.SDK_INT >= 28) WebView.setDataDirectorySuffix(suffix)
-            else {
-                check(WebViewFeature.isStartupFeatureSupported(this, WebViewFeature.STARTUP_FEATURE_SET_DATA_DIRECTORY_SUFFIX))
-                ProcessGlobalConfig.apply(ProcessGlobalConfig().setDataDirectorySuffix(this, suffix))
-            }
+            isolateBrowserDirectory(suffix)
             owner = true
-            // 上次主进程也异常退出时没有 Binder 死亡通知。只回收本进程的随机播放目录。
+            // 上次主进程也异常退出时没有 Binder 死亡通知。只回收本进程的随机播放和验证目录。
             Thread {
                 profileDirs(VIDEO_PREFIX).zip(profileDirs(suffix)).forEach { (prefix, current) ->
                     prefix.parentFile?.listFiles().orEmpty().filter { dir ->
@@ -232,8 +286,13 @@ class InteractiveBrowserActivity : ComponentActivity() {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         try {
-                            setResult(RESULT_OK)
-                            if (profile == null) showVideo(host, config) else showGame(host, config)
+                            if (config.containsKey("action")) {
+                                setResult(RESULT_CANCELED)
+                                showVerification(host, config)
+                            } else {
+                                setResult(RESULT_OK)
+                                if (profile == null) showVideo(host, config) else showGame(host, config)
+                            }
                         } catch (_: Exception) {
                             setResult(RESULT_CANCELED)
                             finish()
@@ -250,6 +309,22 @@ class InteractiveBrowserActivity : ComponentActivity() {
     private fun fail(reason: String) {
         setResult(RESULT_CANCELED, Intent().putExtra("failure", reason))
         finish()
+    }
+
+    private fun showVerification(host: IBinder, config: Bundle) {
+        val copy = CopyCatalog(requireNotNull(config.getString("locale")), null)
+        val rtl = if (config.getBoolean("rtl")) LayoutDirection.Rtl else LayoutDirection.Ltr
+        val grant = if (config.getBoolean("verifySession")) RemoteVerification(host) else null
+        setContent {
+            DisposableEffect(copy) { onDispose { copy.close() } }
+            CompositionLocalProvider(LocalLayoutDirection provides rtl) {
+                MaterialTheme(colorScheme = parkColors(true, Color(config.getInt("accent"))), shapes = parkShapes) {
+                    VerificationPage(requireNotNull(config.getString("url")), requireNotNull(config.getString("action")),
+                        { copy.text(it, emptyMap()) }, grant, single = true, cancel = ::finish,
+                        finish = { setResult(RESULT_OK); finish() })
+                }
+            }
+        }
     }
 
     private fun showVideo(host: IBinder, config: Bundle) {

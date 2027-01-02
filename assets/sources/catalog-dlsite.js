@@ -1,8 +1,9 @@
 Park.register({
-  key: 'catalog-dlsite', name: 'DLsite', version: '0.0.8', minAppVersion: '0.11.0',
+  key: 'catalog-dlsite', name: 'DLsite', version: '0.0.9', minAppVersion: '0.11.0',
   type: 'comic', category: 'doujin', metadataOnly: true,
   description: '排行榜与作品资料', homepage: 'https://www.dlsite.com/',
-  domains: ['dlsite.com', 'dlsite.jp'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['dlsite.com', 'dlsite.jp'], network: {endpoints: [{key: 'primary', origin: 'https://www.dlsite.com'}], vpnHint: true },
   imageHeaders: { Referer: 'https://www.dlsite.com/' },
   defaultFeed: 'maniax',
   feeds: [['maniax', '同人漫画'], ['books', '成年漫画']].map(([key,label]) => ({key, label, options: [

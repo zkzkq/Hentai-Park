@@ -94,37 +94,30 @@ extension ProgressSession {
   }
 }
 
-/// 同一作品的初始预览、远端页号与自动加载开关。重复页保留手动继续入口。
+/// 先展示已取回的预览，再由用户请求下一页。重复页保留手动继续入口。
 public struct PreviewPager: Sendable {
   private enum Identity: Hashable {
     case index(Int)
     case sprite(String, Double?, Double?)
   }
 
-  public private(set) var items: [SiteThumbnail]
-  public private(set) var hasNext: Bool
-  public private(set) var automatic = false
+  private var cached: [SiteThumbnail]
+  private var visibleCount: Int
+  private var remoteMore: Bool
+  public var items: ArraySlice<SiteThumbnail> { cached.prefix(visibleCount) }
+  public var hasNext: Bool { visibleCount < cached.count || remoteMore }
+  public private(set) var lastPageEmpty = false
   public private(set) var nextRemotePage = 1
-  private let local: [SiteThumbnail]
-  private let remote: Bool
-  private let total: Int?
 
   public init(local: [SiteThumbnail] = [], remote: Bool = false, total: Int? = nil) {
-    self.local = local
-    self.remote = remote
-    self.total = total
-    let initial = Array(local.prefix(20))
-    items = initial
-    hasNext = local.count > initial.count || (remote && (total.map { $0 > initial.count } ?? true))
+    cached = local
+    visibleCount = min(8, local.count)
+    remoteMore = remote && (total.map { $0 > local.count } ?? true)
   }
 
-  public mutating func startManually() { automatic = true }
-  public mutating func stopAutomatic() { automatic = false }
-
   public mutating func appendLocal() -> Bool {
-    guard items.count < local.count else { return false }
-    items = Array(local.prefix(items.count + 40))
-    hasNext = items.count < local.count || (remote && (total.map { $0 > items.count } ?? true))
+    guard visibleCount < cached.count else { return false }
+    visibleCount = min(cached.count, visibleCount + 20)
     return true
   }
 
@@ -133,11 +126,12 @@ public struct PreviewPager: Sendable {
       if let index = item.index { return .index(index) }
       return .sprite(item.url, item.offsetX, item.offsetY)
     }
-    var seen = Set(items.map(identity))
+    var seen = Set(cached.map(identity))
     let additions = page.thumbnails.filter { seen.insert(identity($0)).inserted }
-    if additions.isEmpty { automatic = false }
-    items.append(contentsOf: additions)
+    lastPageEmpty = additions.isEmpty
+    cached.append(contentsOf: additions)
+    _ = appendLocal()
     nextRemotePage += 1
-    hasNext = page.hasNext == true
+    remoteMore = page.hasNext == true
   }
 }

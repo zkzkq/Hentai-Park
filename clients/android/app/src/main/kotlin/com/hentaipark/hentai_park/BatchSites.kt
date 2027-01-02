@@ -78,11 +78,15 @@ internal fun SiteBatchBar(
                 ParkTool(prefs.tr("置底"), enabled = editable) { batchApply("last") }
                 Box {
                     ParkTool(prefs.tr("选择分类"), R.drawable.category_action, editable) { categoriesMenu = true }
-                    DropdownMenu(expanded = categoriesMenu, onDismissRequest = { categoriesMenu = false }) {
-                        DropdownMenuItem(text = { Text(prefs.tr("默认")) }, onClick = { categoriesMenu = false; batchApply("category") })
+                    ParkDropdownMenu(expanded = categoriesMenu, onDismissRequest = { categoriesMenu = false }) {
+                        ParkMenuItem(prefs.tr("默认"), R.drawable.restore_order) {
+                            categoriesMenu = false; batchApply("category")
+                        }
+                        ParkMenuSection(showDivider = true)
                         for (domain in domains) {
-                            DropdownMenuItem(text = { Text(prefs.tr(domainNames[domain] ?: domain)) },
-                                onClick = { categoriesMenu = false; batchApply("category", domain) })
+                            ParkMenuItem(prefs.tr(domainNames[domain] ?: domain), R.drawable.category_action) {
+                                categoriesMenu = false; batchApply("category", domain)
+                            }
                         }
                     }
                 }
@@ -101,5 +105,5 @@ internal fun SiteBatchBar(
             }
         },
         dismissButton = { TextButton(onClick = { batchConfirm = false }) { Text(prefs.tr("取消")) } },
-        confirmButton = { TextButton(onClick = { batchConfirm = false; batchApply("remove") }) { Text(prefs.tr("卸载")) } })
+        confirmButton = { TextButton(onClick = { batchConfirm = false; batchApply("remove") }) { Text(prefs.tr("卸载"), color = MaterialTheme.colorScheme.error) } })
 }

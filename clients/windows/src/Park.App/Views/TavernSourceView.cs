@@ -17,8 +17,9 @@ internal static class TavernSourceView
 {
     internal static Button Entry(WorkItem item, MainWindow window)
     {
-        var label = item.RawJson["tavernKind"]?.ToString() == "lorebook" ? "查看世界书" : "角色卡";
-        var button = ParkKit.PrimaryButton(L.Tr(label));
+        var isBook = item.RawJson["tavernKind"]?.ToString() == "lorebook";
+        var label = isBook ? "查看世界书" : "角色卡";
+        var button = ParkKit.PrimaryButton(L.Tr(label), isBook ? "\uE736" : "\uE8BD");
         button.Click += async (_, _) =>
         {
             if (!button.IsEnabled || button.XamlRoot is not { } root) return;
@@ -40,8 +41,7 @@ internal static class TavernSourceView
             catch
             {
                 if (window.OwnsActivePage(button))
-                    await new ContentDialog { XamlRoot = root, RequestedTheme = ParkTheme.DialogTheme, Title = L.Tr("酒馆资源加载失败"),
-                        CloseButtonText = L.Tr("确定") }.ShowAsync();
+                    await ParkKit.CreateDialog(root, L.Tr("酒馆资源加载失败"), "", close: L.Tr("确定")).ShowAsync();
             }
             finally
             {
@@ -55,6 +55,7 @@ internal static class TavernSourceView
     private static async Task Preview(SourceTavernResource asset, string title,
         MainWindow window, XamlRoot root, CancellationToken ct)
     {
+        var colors = ParkTheme.Current;
         var db = AppHost.Instance.Library.Database;
         bool character = asset.Kind() == "character";
         using var doc = await Task.Run(() => JsonDocument.Parse(asset.Content()), ct);
@@ -62,10 +63,12 @@ internal static class TavernSourceView
         var fields = doc.RootElement;
         if (fields.TryGetProperty("data", out var inner) && inner.ValueKind == JsonValueKind.Object) fields = inner;
         var pane = new StackPanel { Spacing = 10 };
-        var actions = new FlowWrapPanel { HorizontalSpacing = 8, VerticalSpacing = 8 };
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var actions = new FlowWrapPanel { BalanceActions = true, HorizontalSpacing = 8, VerticalSpacing = 8 };
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12.5, Foreground = colors.OnSurfaceVariant, Visibility = Visibility.Collapsed };
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            status.Visibility = string.IsNullOrEmpty(status.Text) ? Visibility.Collapsed : Visibility.Visible);
         var saved = asset.Saved();
-        var save = ParkKit.TonalButton(L.Tr(saved ? "已保存" : "保存"));
+        var save = ParkKit.TonalButton(L.Tr(saved ? "已保存" : "保存"), saved ? "\uE73E" : "\uE74E");
         save.IsEnabled = !saved;
         actions.Children.Add(save);
         pane.Children.Add(actions);
@@ -81,9 +84,11 @@ internal static class TavernSourceView
                 await db.SaveTavernAssetAsync(asset, bookTitle, ct);
                 save.IsEnabled = source.IsEnabled = false;
                 ParkKit.SetTonalButtonLabel(save, L.Tr("已保存"));
+                ParkKit.SetButtonGlyph(save, "\uE73E");
+                status.Foreground = colors.OnSurfaceVariant;
                 status.Text = L.Tr(bookTitle == null ? "已保存" : "已导入关联资源");
             }
-            catch { source.IsEnabled = true; status.Text = L.Tr("保存失败，请重试"); }
+            catch { source.IsEnabled = true; status.Foreground = colors.Error; status.Text = L.Tr("保存失败，请重试"); }
             finally { busy = false; }
         }
         save.Click += async (_, _) => await Save(save, null);
@@ -101,7 +106,7 @@ internal static class TavernSourceView
             if (fields.TryGetProperty("character_book", out var book) && book.ValueKind == JsonValueKind.Object &&
                 TavernBookLine.Read(book.GetRawText()).Length > 0)
             {
-                var related = ParkKit.TonalButton(L.Tr("导入世界书词条"));
+                var related = ParkKit.TonalButton(L.Tr("导入世界书词条"), "\uE8E5");
                 related.Click += async (_, _) => await Save(related, L.Tr("世界书"));
                 actions.Children.Add(related);
             }
@@ -110,24 +115,23 @@ internal static class TavernSourceView
         else
         {
             var rows = TavernBookLine.Read(fields.GetRawText());
-            var list = new ListView { ItemsSource = rows, DisplayMemberPath = nameof(TavernBookLine.Label), MaxHeight = 180 };
+            var list = new ListView { ItemsSource = rows, DisplayMemberPath = nameof(TavernBookLine.Label), MaxHeight = 200 };
             var body = new TextBlock { IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
             list.SelectionChanged += (_, _) => body.Text = (list.SelectedItem as TavernBookLine)?.Text ?? "";
             if (rows.Length > 0) list.SelectedIndex = 0;
             pane.Children.Add(list);
             pane.Children.Add(body);
         }
-        var dialog = new ContentDialog
-        {
-            XamlRoot = root, RequestedTheme = ParkTheme.DialogTheme, Title = title, Content = new ScrollViewer { Content = pane, MaxHeight = 400 },
-            PrimaryButtonText = character ? L.Tr("新建会话") : "", CloseButtonText = L.Tr("完成"),
-        };
+        var dialog = ParkKit.CreateDialog(root, title,
+            new ScrollViewer { Content = pane, MaxHeight = 440 },
+            primary: character ? L.Tr("新建会话") : "",
+            close: L.Tr("完成"));
         dialog.Closing += (_, args) => args.Cancel = busy && !ct.IsCancellationRequested;
         using var registration = ct.Register(() => dialog.DispatcherQueue.TryEnqueue(dialog.Hide));
         if (await dialog.ShowAsync() != ContentDialogResult.Primary || !character) return;
         ct.ThrowIfCancellationRequested();
-        using var chat = await db.StartChatAsync(asset, (uint)Math.Max(0, greeting.SelectedIndex), ct);
-        ct.ThrowIfCancellationRequested();
-        await TavernSessionView.ShowAsync(db, chat, title, window, root, ct);
+        var chat = await db.StartChatAsync(asset, (uint)Math.Max(0, greeting.SelectedIndex), ct);
+        if (ct.IsCancellationRequested) { chat.Dispose(); return; }
+        TavernSessionView.OpenNew(window, db, chat, title);
     }
 }

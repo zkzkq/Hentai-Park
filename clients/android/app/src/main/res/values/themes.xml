@@ -1,0 +1,3 @@
+<resources>
+    <style name="ParkTheme" parent="@android:style/Theme.Material.Light.NoActionBar" />
+</resources>

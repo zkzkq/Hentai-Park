@@ -58,10 +58,12 @@ internal fun JSONObject.hasMetadataFor(domain: String): Boolean {
     return (0 until categories.length()).any { categories.optString(it) == domain }
 }
 
+internal const val ADDRESS_REJECTED_MESSAGE = "解析地址被安全策略拒绝，请检查 DNS 或代理"
+
 internal fun sourceMessage(e: Exception) = when (e) {
     is SourceFailure.ConfirmationRequired -> "站点需要在浏览器中确认后访问"
     is SourceFailure.FirewallBlocked -> "站点拒绝了当前网络的访问，请更换网络或代理后重试"
-    is SourceFailure.AddressRejected -> "解析地址被安全策略拒绝，请检查 DNS 或代理"
+    is SourceFailure.AddressRejected -> ADDRESS_REJECTED_MESSAGE
     is SourceFailure.Proxy -> "代理连接失败，请检查代理设置"
     is SourceFailure.AccessDenied -> "访问受限，请在原站检查权限"
     is SourceFailure.NotFound -> "内容不存在或已被删除"
@@ -111,7 +113,7 @@ internal fun DetailBarActions(title: String? = null, content: @Composable () -> 
 }
 
 @Composable
-internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSource: String?, initialId: String?, initialEpisode:String?=null, initialAggregate:Boolean=false, searchDomain:String="", initialPreview:JSONObject?=null, initialSpecial:String="", initialCatalog: List<JSONObject> = emptyList(), manageSites:()->Unit, enterDomain:(String)->Unit, leave: () -> Unit) {
+internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSource: String?, initialId: String?, initialEpisode:String?=null, initialAggregate:Boolean=false, searchDomain:String="", initialPreview:JSONObject?=null, initialSpecial:String="", initialSeed:PlaybackSeed?=null, initialCatalog: List<JSONObject> = emptyList(), manageSites:()->Unit, enterDomain:(String)->Unit, leave: () -> Unit) {
     val context = LocalContext.current
     var sources by remember { mutableStateOf<List<JSONObject>?>(null) }
     var failed by remember { mutableStateOf(false) }
@@ -129,7 +131,7 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
     var dedicatedSearch by rememberSaveable { mutableStateOf(false) }
     var randomSite by rememberSaveable { mutableStateOf<String?>(null) }
     var randomResult by rememberSaveable { mutableStateOf(false) }
-    val domain = searchDomain
+    val domain = searchDomain.takeUnless { it in prefs.hiddenDomains }.orEmpty()
     var aggregate by rememberSaveable {mutableStateOf(initialAggregate)}
     var reverse by rememberSaveable {mutableStateOf(initialSpecial=="图片反搜")}
     var special by rememberSaveable {mutableStateOf(initialSpecial.takeIf { it=="排行榜" || it=="搜索作品资料" }.orEmpty())}
@@ -137,8 +139,8 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
         mutableStateOf(androidx.compose.ui.text.input.TextFieldValue())
     }
     var metadataSearch by rememberSaveable { mutableStateOf<String?>(null) }
-    val domains = remember(prefs.domainOrder) {
-        discoveryDomains(prefs.domainOrder,"all","all")
+    val domains = remember(prefs.domainOrder, prefs.hiddenDomains) {
+        discoveryDomains(prefs.domainOrder,"all","all").filterNot { it in prefs.hiddenDomains }
     }
     fun up() {
         if (optionsSite != null) optionsSite=null
@@ -194,7 +196,10 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
             ParkBackButton(prefs) { if (dispatcher != null) dispatcher.onBackPressed() else up() }
             val toolbar = toolbarActions.value
             if (toolbar?.title != null) ParkBarTitle(toolbar.title)
-            else if (source == null) ParkBarTitle(prefs.tr(if(reverse)"图片反搜" else if(aggregate)"搜索" else special.ifEmpty{"全部站点"}))
+            else if (source == null) ParkBarTitle(
+                prefs.tr(if (reverse) "图片反搜" else if (aggregate) "搜索" else special.ifEmpty { "全部站点" }),
+                maxLines = if (reverse || special == "排行榜") 2 else 1,
+            )
             if(toolbar?.title==null && source==null && !reverse && !aggregate && special.isEmpty())
                 ParkTool(prefs.tr("站点管理"), onClick = manageSites)
             if (toolbar != null) {
@@ -205,11 +210,14 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
         val key = source
         if (key != null) {
             key(key) { SiteBrowser(store, prefs, key, id, preview,initialEpisode,catalog=sources ?: initialCatalog,
-                initialFeed=initialFeed,dedicatedSearch=dedicatedSearch) { item -> preview = item; id = item.getString("id") } }
+                initialFeed=initialFeed,dedicatedSearch=dedicatedSearch, playbackSeed=initialSeed?.takeIf { id==initialId && key==initialSource }) { item -> preview = item; id = item.getString("id") } }
             return@Column
         }
         if (failed) { Failure("站点加载失败，请重试",prefs::tr) { attempt++ }; return@Column }
-        val baseline = sources ?: run { PageLoading(); return@Column }
+        val loaded = sources ?: run { PageLoading(); return@Column }
+        val baseline = remember(loaded, prefs.hiddenDomains) {
+            loaded.filterNot { it.optString("category", "other") in prefs.hiddenDomains }
+        }
         val catalog = remember(baseline,prefs.displayOrder.results) { prefs.displayOrder.apply(baseline) }
         randomSite?.let { selected ->
             val row=catalog.find { it.optString("key")==selected }
@@ -333,14 +341,20 @@ private fun DirectorySiteRow(site:JSONObject,prefs:ReaderPreferences,accounts:Mu
     val context=LocalContext.current
     val key=site.getString("key")
     val name=(site.opt("name") as? String)?.takeIf(String::isNotBlank) ?: key
-    var menu by remember { mutableStateOf(false) }
     val account=accounts[key]
+    val needsAccount=site.optBoolean("accountRequired") && account?.loggedIn!=true
+    val canSearch = site.optBoolean("search")
+    val allowFeed = prefs.dataSavingMode != "super"
+    val rankFeed = (site.opt("rankFeed") as? String)?.takeIf { allowFeed && it.isNotBlank() }
+    val canRandom = allowFeed && site.optBoolean("random")
+    val hasDiscover = canSearch || rankFeed != null || canRandom
+    val hasMenu = hasDiscover || needsAccount
+    var menu by remember(key, hasMenu) { mutableStateOf(false) }
     LaunchedEffect(menu,key) {
         if((menu || account==null) && site.optBoolean("accountStatus")) try {
             accounts[key]=sourceCall(context){s,r->s.siteAccount(key,r)}
         } catch(e:CancellationException){throw e} catch(_:Exception){ /* 保留最近一次确认的状态。 */ }
     }
-    val needsAccount=site.optBoolean("accountRequired") && account?.loggedIn!=true
     val status=when {
         site.optBoolean("unavailable")->prefs.tr("站点加载失败，请重试")
         account?.loggedIn==true->account.name.takeIf(String::isNotBlank)?.let{prefs.tr("已登录：{name}",mapOf("name" to it))} ?: prefs.tr("已登录")
@@ -352,15 +366,29 @@ private fun DirectorySiteRow(site:JSONObject,prefs:ReaderPreferences,accounts:Mu
         supportingContent=description.takeIf(String::isNotEmpty)?.let { {Text(it,maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)} },
         modifier=Modifier.combinedClickable(onClick=open,onLongClick={settings(false)}),
         trailingContent={Box {
-            IconButton(onClick={menu=true}){Icon(painterResource(R.drawable.more_action),prefs.tr("更多"))}
-            DropdownMenu(expanded=menu,onDismissRequest={menu=false}) {
-                if(site.optBoolean("search"))DropdownMenuItem({Text(prefs.tr("在此站点搜索"))},{menu=false;search()})
-                if(prefs.dataSavingMode!="super") {
-                    (site.opt("rankFeed") as? String)?.let {feed->DropdownMenuItem({Text(prefs.tr("排行"))},{menu=false;ranking(feed)})}
-                    if(site.optBoolean("random"))DropdownMenuItem({Text(prefs.tr("随机一部"))},{menu=false;random()})
+            if (!hasMenu) {
+                IconButton(onClick = { settings(false) }) {
+                    Icon(painterResource(R.drawable.tune), prefs.tr("站点设置"))
                 }
-                if(needsAccount)DropdownMenuItem({Text(prefs.tr("登录或配置账号"))},{menu=false;settings(true)})
-                DropdownMenuItem({Text(prefs.tr("站点设置"))},{menu=false;settings(false)})
+                return@Box
+            }
+            IconButton(onClick={menu=true}){Icon(painterResource(R.drawable.more_action),prefs.tr("更多"))}
+            ParkDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                if (hasDiscover) ParkMenuSection(prefs.tr("发现"))
+                if (canSearch) {
+                    ParkMenuItem(prefs.tr("在此站点搜索"), R.drawable.search_action) { menu = false; search() }
+                }
+                if (rankFeed != null) {
+                    ParkMenuItem(prefs.tr("排行"), R.drawable.ranking_action) { menu = false; ranking(rankFeed) }
+                }
+                if (canRandom) {
+                    ParkMenuItem(prefs.tr("随机一部"), R.drawable.replay_action) { menu = false; random() }
+                }
+                ParkMenuSection(prefs.tr("设置"), showDivider = hasDiscover)
+                if (needsAccount) {
+                    ParkMenuItem(prefs.tr("登录或配置账号"), R.drawable.nav_account) { menu = false; settings(true) }
+                }
+                ParkMenuItem(prefs.tr("站点设置"), R.drawable.tune) { menu = false; settings(false) }
             }
         }})
 }
@@ -438,7 +466,7 @@ private fun SiteSettingsDialog(source: String, prefs: ReaderPreferences, closeDi
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:String, id:String?, preview:JSONObject?, initialEpisode:String?=null,catalog:List<JSONObject> = emptyList(), initialSearch:String="", chart:RankingBoard?=null, chartOptions:String="{}", openChartSearch:((String)->Unit)?=null, chartDetails:((JSONObject)->Unit)?=null, chartHeader:(@Composable () -> Unit)?=null, chartTranslation:PageTranslation=PageTranslation.Default, metadataView:Boolean=false, metadataContext:JSONObject?=null, initialFilters:String="{}", searchLink:String?=null, initialFeed:String?=null, dedicatedSearch:Boolean=false, initialResults:SearchFirstPage?=null, initialShowBlocked:Boolean=false, initialHidePreviews:Boolean=false, chartShowBlocked:Boolean=false, postTarget:String?=null, linkHeader:(@Composable () -> Unit)?=null, linkTranslation:Boolean=false, select:(JSONObject)->Unit) {
+internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:String, id:String?, preview:JSONObject?, initialEpisode:String?=null,catalog:List<JSONObject> = emptyList(), initialSearch:String="", chart:RankingBoard?=null, chartOptions:String="{}", openChartSearch:((String)->Unit)?=null, chartDetails:((JSONObject)->Unit)?=null, chartHeader:(@Composable () -> Unit)?=null, chartTranslation:PageTranslation=PageTranslation.Default, metadataView:Boolean=false, metadataContext:JSONObject?=null, initialFilters:String="{}", searchLink:String?=null, initialFeed:String?=null, dedicatedSearch:Boolean=false, initialResults:SearchFirstPage?=null, initialShowBlocked:Boolean=false, initialHidePreviews:Boolean=false, chartShowBlocked:Boolean=false, postTarget:String?=null, linkHeader:(@Composable () -> Unit)?=null, linkTranslation:Boolean=false, playbackSeed:PlaybackSeed?=null, select:(JSONObject)->Unit) {
     val context=LocalContext.current
     val siteReader = rememberSiteReader(prefs)
     var manifest by remember(source, chart) { mutableStateOf<JSONObject?>(null) }
@@ -695,6 +723,19 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         (site.optString("browseLayout") != "grid" && site.optString("type") == "novel")
     var listMode by rememberSaveable(source) { mutableStateOf(defaultList) }
     val short=!metadata && site.optString("category")=="shortvideo"
+    fun playbackItem(item: JSONObject): JSONObject {
+        val target = if (ranking) item.optString("workId") else ""
+        return if (target.isBlank() || target == item.optString("id")) item
+            else JSONObject(item.toString()).put("id", target)
+    }
+    val playbackRows = remember(view, playbackSeed, ranking, id) {
+        when {
+            id == null -> emptyList()
+            playbackSeed != null -> playbackSeed.rows
+            ranking -> view.map(::playbackItem)
+            else -> view
+        }
+    }
     var albumScope by rememberSaveable(source) { mutableStateOf<String?>(null) }
     albumScope?.let { snapshot ->
         UseReaderToolbar()
@@ -711,8 +752,18 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                 detailStates.remove(work)
                 history.removeState(work)
             }
+            val relatedLists = remember { mutableMapOf<String, List<JSONObject>>() }
+            var playingRelated by remember { mutableStateOf<String?>(null) }
             val related = remember(path) { path.lastOrNull()?.let(::JSONObject) }
-            val current = related?.getString("id") ?: id
+            var switched by remember { mutableStateOf<JSONObject?>(null) }
+            val current = related?.getString("id") ?: switched?.getString("id") ?: id
+            val siblings = remember(view, playbackSeed, filter, related) {
+                if (site.optString("category") != "aiDrama") emptyList()
+                else (if (related == null) playbackRows else relatedLists[current].orEmpty()).filter { row ->
+                    row.optString("id").isNotBlank() && filter?.matchItem(source, row) == null
+                }.distinctBy { it.optString("id") }
+            }
+            val position = siblings.indexOfFirst { it.optString("id") == current }
             BackHandler(path.isNotEmpty()) {
                 discard(current)
                 path = ArrayList(path.dropLast(1))
@@ -727,10 +778,29 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                     return@SaveableStateProvider
                 }
                 TranslationPage(current) {
-                    OnlineDetail(store, source, current, related ?: preview, metadata && related == null,
-                        site, images, prefs, catalog, initialEpisode.takeIf { related == null }, metadataContext,
+                    OnlineDetail(store, source, current, related ?: switched ?: preview, metadata && related == null,
+                        site, images, prefs, catalog, initialEpisode.takeIf { related == null && switched == null }, metadataContext,
                         detailStates.getOrPut(current) { OnlineDetailState() },
-                        { detailStates.remove(current); sourcePage=true }) { row ->
+                        { detailStates.remove(current); sourcePage=true },
+                        startVertical = switched != null && related == null || playingRelated == current,
+                        openGroup = if (site.optString("category") != "aiDrama") null else { row, rows ->
+                            val next = row.getString("id")
+                            if (next != current && next != id && path.none { JSONObject(it).getString("id") == next }) {
+                                relatedLists[next] = rows
+                                path = ArrayList(path + row.toString())
+                            }
+                        },
+                        moveWork = if (position < 0 || siblings.size < 2) null else { delta ->
+                            siblings.getOrNull(position + delta)?.let { next ->
+                                discard(current)
+                                if (related == null) switched = next else {
+                                    val target = next.getString("id")
+                                    relatedLists[target] = siblings
+                                    playingRelated = target
+                                    path = ArrayList(path.dropLast(1) + next.toString())
+                                }
+                            }
+                        }) { row ->
                         val next = row.getString("id")
                         if (next != current) {
                             val index = path.indexOfFirst { JSONObject(it).getString("id") == next }
@@ -825,18 +895,61 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         }
         finally { busy = problem == null && jumpTarget != null && delivered?.first != page }
     }
+    val videoKeywords = remember(keywordPages, playbackSeed, id) {
+        (playbackSeed?.search?.paging ?: keywordPages).fork()
+    }
+    var playbackOffset by remember(playbackSeed) { mutableIntStateOf(playbackSeed?.offset ?: 0) }
     suspend fun moviePage(number:Int,token:String?,post:Boolean):JSONObject {
         if(!post && prefs.dataSavingMode=="super") return JSONObject().put("items",JSONArray())
+        if (!post && playbackSeed?.favoriteFolder != null) {
+            val options = JSONObject().put("page", number).put("cursor",token)
+            if (playbackSeed.favoriteFolder.isNotEmpty()) options.put("folder",playbackSeed.favoriteFolder)
+            val result = JSONObject(siteReader.read(context) { service,r ->
+                service.browse(source, BrowseMethod.FAVORITES, JSONArray().put(options).toString(), r)
+            })
+            val matches = result.optJSONArray("items").objects().filter {
+                it.optString("title").contains(playbackSeed.query, true)
+            }
+            return result.put("items", JSONArray(matches))
+        }
+        if (!post && playbackSeed?.arguments != null) {
+            val args = JSONArray(playbackSeed.arguments)
+            val offset = if (number == 1) 0 else playbackOffset
+            args.getJSONObject(1).put("page", number).put("cursor", token).put("offset", offset)
+            val result = JSONObject(siteReader.read(context) { service,r ->
+                service.browse(source, BrowseMethod.FEED, args.toString(), r)
+            })
+            playbackOffset = offset + result.optJSONArray("items").objects().size +
+                result.optJSONArray("sections").objects().sumOf { it.optJSONArray("items").objects().size }
+            return result
+        }
         val chosen=selection.optJSONObject("options") ?: JSONObject()
         val params=JSONObject().put("page",number).put("cursor",token).put("options",chosen)
             .put("common",selection.optJSONObject("common") ?: JSONObject())
-        val route=when { postTarget!=null->BrowseMethod.SUBSCRIPTION_POSTS;searching->BrowseMethod.SEARCH;else->BrowseMethod.FEED }
+        if (!post && (playbackSeed?.search != null || searching && (initialResults != null || keywords.size > 1))) {
+            if (number == 1) videoKeywords.reset()
+            return videoKeywords.next { word, n, t ->
+                val options = JSONObject(params.toString()).put("page", n).put("cursor",t).put("filters",chosen).put("keyword",word)
+                JSONObject(siteReader.read(context) { service,r ->
+                    service.browse(source, BrowseMethod.SEARCH, JSONArray().put(options).toString(), r)
+                })
+            }
+        }
+        val route=when { postTarget!=null->BrowseMethod.SUBSCRIPTION_POSTS;searchLink!=null->BrowseMethod.SEARCH_LINK
+            chart!=null->BrowseMethod.RANKING; searching->BrowseMethod.SEARCH;else->BrowseMethod.FEED }
         val args=when(route) {
             BrowseMethod.SUBSCRIPTION_POSTS -> JSONArray().put(postTarget).put(JSONObject().put("cursor",token ?: JSONObject.NULL))
+            BrowseMethod.SEARCH_LINK -> JSONArray().put(searchLink).put(params)
+            BrowseMethod.RANKING -> JSONArray().put(feed).put(params.put("offset",offset+playbackOffset))
             BrowseMethod.SEARCH -> JSONArray().put(params.put("filters",chosen).put("keyword",query))
             else -> JSONArray().put(feed).put(params)
         }
         val raw = JSONObject(siteReader.read(context){service,r->service.browse(source,route,args.toString(),r)})
+        if (route == BrowseMethod.RANKING) {
+            val items = raw.optJSONArray("items").objects()
+            playbackOffset += items.size
+            raw.put("items", JSONArray(items.map(::playbackItem)))
+        }
         if (postTarget != null) {
             val items = raw.optJSONArray("items")
             if (items != null) {
@@ -857,7 +970,7 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         val dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
         if (id != null) {
             key(id) {
-                var seed by remember { mutableStateOf(preview ?: allRows.find { it.optString("id") == id }) }
+                var seed by remember { mutableStateOf(preview ?: playbackRows.find { it.optString("id") == id }) }
                 var problemSeed by remember { mutableStateOf<String?>(null) }
                 var fetchSeed by remember { mutableIntStateOf(0) }
                 LaunchedEffect(id, fetchSeed) {
@@ -875,10 +988,10 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                     store = store,
                     prefs = prefs,
                     source = source,
-                    initialRows = allRows,
-                    initialPage = delivered?.first ?: 0,
-                    initialCursor = cursor,
-                    initialMore = delivered == null || more,
+                    initialRows = playbackRows,
+                    initialPage = playbackSeed?.page ?: delivered?.first ?: 0,
+                    initialCursor = if (playbackSeed == null) cursor else playbackSeed.cursor,
+                    initialMore = playbackSeed?.more ?: (delivered == null || more),
                     post = false,
                     initialItem = selected,
                     requiresCursor = false,
@@ -1040,6 +1153,7 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
     val editing = (inDirectory || canSearch) && compactSearchIme()
     if (!editing && (tabs.isNotEmpty() || hasFilters || hasJoined || hasAlbum || hasShortVideos)) {
         SiteNavigation(tabs, feed.takeUnless { searching }, ranking, { copy.text(it, emptyMap()) },
+            activeFilter = filterCount > 0 && !inDirectory && restoreIssue == null,
             select = { rank, key ->
                 if (feed != key || ranking != rank) {
                     parentFeed = feed
@@ -1070,9 +1184,9 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
             }
             if (hasFilters && !inDirectory && restoreIssue == null) {
                 val label = prefs.tr("筛选") + if (filterCount > 0) " · $filterCount" else ""
-                ParkTool(label, R.drawable.tune, optionsReady) { filtering = true }
-                if (filterCount > 0) {
-                    IconButton(enabled = optionsReady, onClick = {
+                ParkClearableTool(
+                    label, R.drawable.tune, filterCount > 0, prefs.tr("清除筛选"), optionsReady,
+                    onClear = {
                         // 只清除当前查询，保留用户显式保存的筛选预设。
                         resetVoice()
                         if (siteCount > 0) {
@@ -1080,8 +1194,8 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                             localFilter = if (retained.length() == 0) "{}" else JSONObject().put("options", retained).toString()
                             submittedFilter = !searchOnly || query.isNotBlank()
                         }
-                    }) { Icon(painterResource(R.drawable.close_action), prefs.tr("清除筛选")) }
-                }
+                    },
+                ) { filtering = true }
             }
             if (hasAlbum && !inDirectory && optionsReady) ParkTool(prefs.tr("相册"), R.drawable.album_action) {
                 val values = selection.optJSONObject("options") ?: JSONObject()
@@ -1128,7 +1242,7 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         Column(Modifier.fillMaxWidth().padding(ParkGap.page), verticalArrangement = Arrangement.spacedBy(ParkGap.s)) {
             Text(prefs.tr(if (issue.failed) "站点加载失败，请重试" else "已失效的选项"), color = MaterialTheme.colorScheme.error)
             if (issue.failed) TextButton(onClick = { checkAttempt++ }) { Text(prefs.tr("重试")) }
-            Button(onClick = { filtering = true }) { Text(prefs.tr("筛选")) }
+            ParkButton(onClick = { filtering = true }) { Text(prefs.tr("筛选")) }
         }
         return
     }

@@ -6,7 +6,7 @@ import { resolve, join, relative, isAbsolute, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { serverOrigin, SessionConfigError, validateCredential } from '../apps/api/dist/session.js';
+import { serverOrigins, SessionConfigError } from '../apps/api/dist/session.js';
 import { prepareWebVolume } from '../apps/api/dist/web-volume.js';
 import { AppDatabase } from '../apps/api/dist/database.js';
 import { buildApp, DiagnosticsLogger, diagnosticCode } from '../apps/api/dist/index.js';
@@ -16,8 +16,6 @@ import {
   SourceHost,
   SourceRegistry,
   InstallationJournal,
-  configureFakeIpAllowed,
-  configureHttpProxy,
 } from '../packages/source-host/dist/index.js';
 import {
   BrowserWorker,
@@ -38,25 +36,13 @@ export async function createRuntime(config = {}) {
   const mode = config.mode ?? process.env.WEB_SESSION_MODE ?? 'local';
   if (!['local', 'server'].includes(mode)) throw new SessionConfigError('INVALID_SESSION_MODE');
 
-  configureFakeIpAllowed(mode === 'local' || process.env.WEB_ALLOW_FAKE_IP === 'true');
-
-  const envProxy =
-    process.env.WEB_HTTP_PROXY ??
-    (mode === 'local'
-      ? (process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY ?? process.env.https_proxy ?? process.env.http_proxy)
-      : undefined);
-  configureHttpProxy(envProxy, {
-    allowLocal: mode === 'local' || process.env.WEB_HTTP_PROXY_ALLOW_LOCAL === 'true',
-  });
-
   const hostAddress = config.host ?? process.env.HOST ?? (mode === 'local' ? '127.0.0.1' : '');
   if (!hostAddress || (mode === 'local' && !['127.0.0.1', 'localhost', '::1'].includes(hostAddress))) {
     throw new SessionConfigError('INVALID_HOST');
   }
   const origin = config.origin ?? process.env.WEB_ALLOWED_ORIGIN;
   const credential = config.authToken ?? process.env.AUTH_TOKEN;
-  if (mode === 'server') validateCredential(credential);
-  const external = mode === 'server' && origin ? serverOrigin(origin) : undefined;
+  const origins = mode === 'server' ? serverOrigins(origin) : [];
 
   const data = resolve(config.dataDir ?? process.env.DATA_DIR ?? join(root, 'data'));
   const downloads = resolve(config.downloadDir ?? process.env.DOWNLOAD_DIR ?? join(data, 'downloads'));
@@ -80,8 +66,8 @@ export async function createRuntime(config = {}) {
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
   }
-  const secret = credential ?? (await readFile(keyFile, 'utf8')).trim();
-  if (secret.length < 16) throw new SessionConfigError('INVALID_AUTH_TOKEN');
+  const secret = mode === 'server' ? credential : credential ?? (await readFile(keyFile, 'utf8')).trim();
+  if (mode === 'local' && secret.length < 16) throw new SessionConfigError('INVALID_AUTH_TOKEN');
 
   const diagnosticsLogger = new DiagnosticsLogger(join(data, 'logs/app.log'));
   const registry = new SourceRegistry(join(data, 'source-registry.json'), join(data, 'plugins'));
@@ -132,9 +118,6 @@ export async function createRuntime(config = {}) {
 
   try {
     await host.recover();
-    browser = new BrowserWorker(() =>
-      playwrightFactory({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH, headless: true }),
-    );
     let browserState = 'ready';
     try {
       await checkPlaywrightEnvironment({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH });
@@ -157,10 +140,15 @@ export async function createRuntime(config = {}) {
       return row ? JSON.parse(String(row.value_json)) : fallback;
     };
 
+    const adultConfirmed = () => readSetting('ageConfirmed', false) === true;
+    browser = new BrowserWorker(
+      () => playwrightFactory({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH, headless: true }),
+      24, { adultConfirmed },
+    );
     host.setBrowserExecutor(
       new BrowserNetworkExecutor({
         executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH,
-        adultConfirmed: () => readSetting('ageConfirmed', false) === true,
+        adultConfirmed,
       }),
     );
 
@@ -253,7 +241,7 @@ export async function createRuntime(config = {}) {
       downloadDir: downloads,
       sessionMode: mode,
       authToken: secret,
-      allowedOrigin: external?.origin ?? origin,
+      allowedOrigin: origin,
       notifyControl: (id) => scheduler.notifyControl(id),
       requestSubscriptionCheck: (id, version) => scheduler.requestSubscriptionCheck(id, version),
       subscriptionIntervalMs: () => scheduler.subscriptionIntervalMs,
@@ -346,7 +334,8 @@ export async function createRuntime(config = {}) {
       downloads,
       hostAddress,
       mode,
-      external,
+      external: origins[0],
+      origins,
       async listen(port = config.port ?? Number(process.env.PORT ?? 8787)) {
         return app.listen({ host: hostAddress, port });
       },

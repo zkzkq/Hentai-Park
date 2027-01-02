@@ -14,7 +14,7 @@ namespace Park.App.Views;
 
 internal static class FavoriteUpdatesView
 {
-    private sealed record Row(ChapterKey Key, string Title, string Label);
+    private sealed record Row(ChapterKey Key, string Title, string Label, string Mark, string Date);
 
     internal static void Open(MainWindow window, string? category) =>
         window.NavigatePrimary(() => Create(window, category));
@@ -23,19 +23,28 @@ internal static class FavoriteUpdatesView
     {
         var app = AppHost.Instance;
         var library = app.Library;
-        var grid = new Grid { Padding = new Thickness(24), RowSpacing = 12 };
+        var page = new WorkspacePage();
+        var grid = new Grid { RowSpacing = 12, Padding = new Thickness(0, 0, 0, 24) };
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition());
         var header = new StackPanel { Spacing = 8 };
-        header.Children.Add(ParkKit.SerifHeader(L.Tr("书库更新"), 24));
         var choices = new FlowWrapPanel { HorizontalSpacing = 8, VerticalSpacing = 6 };
-        var categories = new ComboBox { Header = L.Tr("分类"), MinWidth = 128 };
-        var refresh = ParkKit.TonalButton(L.Tr("刷新"));
-        var open = ParkKit.PrimaryButton(L.Tr("打开"));
-        var download = ParkKit.TonalButton(L.Tr("下载"));
+        var categories = new ComboBox { Header = L.Tr("分类"), MinWidth = 148 };
+        var refresh = ParkKit.TonalButton(L.Tr("刷新"), "\uE72C");
+        var open = ParkKit.PrimaryButton(L.Tr("打开"), "\uE8A7");
+        var download = ParkKit.TonalButton(L.Tr("下载"), "\uE896");
+        refresh.VerticalAlignment = open.VerticalAlignment = download.VerticalAlignment = VerticalAlignment.Bottom;
         foreach (var action in new UIElement[] { categories, refresh, open, download }) choices.Children.Add(action);
         header.Children.Add(choices);
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var status = new TextBlock
+        {
+            FontFamily = ParkTheme.SansFont,
+            Foreground = ParkTheme.Current.OnSurfaceVariant,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            status.Visibility = string.IsNullOrWhiteSpace(status.Text) ? Visibility.Collapsed : Visibility.Visible);
         header.Children.Add(status);
         grid.Children.Add(header);
         var list = new ListView { SelectionMode = ListViewSelectionMode.Multiple };
@@ -44,14 +53,28 @@ internal static class FavoriteUpdatesView
             if (args.InRecycleQueue || args.Item is not Row row) return;
             args.ItemContainer.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             args.ItemContainer.ContentTemplate = null;
-            args.ItemContainer.Content = new TextBlock
+            var label = new TextBlock
             {
-                Text = row.Label, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 6),
+                Text = row.Mark + row.Label,
+                FontFamily = ParkTheme.SansFont,
+                Foreground = row.Mark.Length > 0 ? ParkTheme.Current.OnSurfaceVariant : ParkTheme.Current.OnSurface,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 6, 0, 6),
+            };
+            DiscoveryTitles.Shared.SetText(label, row.Label, row.Mark);
+            args.ItemContainer.Content = new StackPanel
+            {
+                Children = { label, new TextBlock { Text = row.Date, FontSize = 12, Foreground = ParkTheme.Current.OnSurfaceVariant } },
             };
             args.Handled = true;
         };
         Grid.SetRow(list, 1);
         grid.Children.Add(list);
+        var empty = ParkKit.EmptyState("\uE895", L.Tr("暂无更新"));
+        empty.Visibility = Visibility.Collapsed;
+        Grid.SetRow(empty, 1);
+        grid.Children.Add(empty);
+        page.SetContentBody(ParkKit.SerifHeader(L.Tr("书库更新"), 26), null, grid, maxWidth: 1080);
         CancellationTokenSource? lifetime = null;
         bool busy = false;
         void Update()
@@ -76,6 +99,7 @@ internal static class FavoriteUpdatesView
 
         async Task Refresh(CancellationToken token)
         {
+            empty.Visibility = Visibility.Collapsed;
             if (categories.Items.Count == 0)
             {
                 var all = await library.GetCategoriesAsync(token);
@@ -97,26 +121,34 @@ internal static class FavoriteUpdatesView
                 string title = row["label"]!.ToString();
                 var when = DateTimeOffset.FromUnixTimeMilliseconds(row["fetched"]!.GetValue<long>()).ToLocalTime().ToString("g");
                 var read = (bool?)row["read"] == true ? "✓ " : "";
-                return new Row(key, title, $"{read}{title} · {row["title"]} · {when}");
+                return new Row(key, title, $"{title} · {row["title"]}", read, when);
             }).ToArray();
-            if (entries.Count == 0) status.Text = L.Tr("没有结果");
+            list.Visibility = entries.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            empty.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
-        categories.SelectionChanged += (_, _) => _ = Run(Refresh);
-        refresh.Click += (_, _) => _ = Run(Refresh);
-        list.SelectionChanged += (_, _) => Update();
-        open.Click += (_, _) => _ = Run(async token =>
+        async Task OpenRowAsync(Row row, CancellationToken token)
         {
-            if (list.SelectedItems.SingleOrDefault() is not Row row) return;
             var key = row.Key;
             var work = await library.StoredWorkAsync(key.Source, key.WorkId, token);
             var progress = await library.GetChapterProgressAsync(key.Source, key.WorkId, token);
-            if (!window.OwnsActivePage(grid) || token.IsCancellationRequested) return;
+            if (!window.OwnsActivePage(page) || token.IsCancellationRequested) return;
             var chapters = ChapterInfo.ReadDirectory(work.RawJson) ?? [new ChapterInfo(key.ChapterId, row.Title)];
             var detail = new WorkDetail(work, "", "", [], chapters, "", [], [], [], []);
             if (!detail.HasChapterConsumption) { window.OpenWork(work); return; }
             var saved = progress.GetValueOrDefault(key.ChapterId);
             WorkDestination.OpenConsumptionView(detail, key.ChapterId, row.Title,
                 saved?.LastPage ?? 0, saved?.Position ?? 0, window);
+        }
+        categories.SelectionChanged += (_, _) => _ = Run(Refresh);
+        refresh.Click += (_, _) => _ = Run(Refresh);
+        list.SelectionChanged += (_, _) => Update();
+        list.DoubleTapped += (_, _) =>
+        {
+            if (list.SelectedItems.SingleOrDefault() is Row row) _ = Run(token => OpenRowAsync(row, token));
+        };
+        open.Click += (_, _) => _ = Run(async token =>
+        {
+            if (list.SelectedItems.SingleOrDefault() is Row row) await OpenRowAsync(row, token);
         });
         download.Click += (_, _) => _ = Run(async token =>
         {
@@ -136,8 +168,8 @@ internal static class FavoriteUpdatesView
                 await app.Downloads.AdoptFavoriteChaptersAsync(work, chapters, types[work.Source]);
             status.Text = L.Tr("已加入下载队列");
         });
-        grid.Loaded += (_, _) => { lifetime = new CancellationTokenSource(); _ = Run(Refresh); };
-        grid.Unloaded += (_, _) => { lifetime?.Cancel(); lifetime?.Dispose(); lifetime = null; };
-        return grid;
+        page.Loaded += (_, _) => { lifetime = new CancellationTokenSource(); _ = Run(Refresh); };
+        page.Unloaded += (_, _) => { lifetime?.Cancel(); lifetime?.Dispose(); lifetime = null; };
+        return page;
     }
 }

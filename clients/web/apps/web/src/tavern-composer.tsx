@@ -3,6 +3,7 @@ import { useConversationInput } from './conversation-input.js';
 import { t } from './i18n.js';
 
 export type ComposerHandle = Pick<ReturnType<typeof useConversationInput>, 'flush' | 'afterSave'> & {
+  hasText: () => boolean;
   discard: () => void;
 };
 
@@ -26,6 +27,7 @@ export const TavernComposer = forwardRef<ComposerHandle, Props>(function TavernC
   const input = useConversationInput(asset, conversation);
   const draft = input.value;
   useImperativeHandle(ref, () => ({
+    hasText: () => draft.length > 0,
     flush: input.flush,
     discard: () => input.change('', true),
     afterSave: input.afterSave,
@@ -64,7 +66,7 @@ export const TavernComposer = forwardRef<ComposerHandle, Props>(function TavernC
       {input.failed && <p role="alert">{t('操作失败，请重试')} <button className="chip" onClick={() => input.flush()}>{t('重试保存')}</button></p>}
       <div className="action-row">
         {!busy && <button
-          className="primary-link"
+          className="primary-link compose-action compose-send"
           disabled={busy || !draft.trim() || !connected}
           onClick={send}
         >
@@ -87,9 +89,12 @@ export const TavernComposer = forwardRef<ComposerHandle, Props>(function TavernC
           </button>
         </>}
         {busy ? (
-          <button className="primary-link" onClick={onCancel}>
+          <>
+          <button className="chip compose-action compose-stop" onClick={onCancel}>
             {t('取消生成')}
           </button>
+          <span role="status">{t('正在生成')}</span>
+          </>
         ) : null}
       </div>
       {note ? <p role="status">{note}</p> : null}

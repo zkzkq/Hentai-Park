@@ -255,6 +255,9 @@ export async function generateIndex({ root = defaultRoot, commit, previousIndex,
     if (apiVersion !== runtimeApi || manifest.apiVersion !== runtimeApi) {
       throw new Error(`${key} 的脚本 apiVersion ${manifest.apiVersion} 与运行时 API ${runtimeApi} 不一致`);
     }
+    if (!manifest.diagnostics?.declared || !manifest.diagnostics.explicitEndpoints || !manifest.diagnostics.entry || !manifest.network?.endpoints?.length) {
+      throw new Error(key + ' 缺少入口或站点诊断声明');
+    }
     const digest = sha256(code);
     const sourceChannel = manifest.metadataOnly ? 'metadata' : manifest.reverseSearchOnly ? 'reverse-search' : 'sources';
     if (channel !== sourceChannel) continue;

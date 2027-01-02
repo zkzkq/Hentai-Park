@@ -59,11 +59,7 @@ public static class CoverLayoutHelper
         return DefaultAspect(item.MediaKind, string.IsNullOrEmpty(item.Category) ? fallbackCategory : item.Category);
     }
 
-    public static double TextScaleFactor()
-    {
-        try { return Math.Clamp(new UISettings().TextScaleFactor, 1.0, 1.5); }
-        catch { return 1.0; }
-    }
+    public static double TextScaleFactor() => ParkTheme.TextScaleFactor;
 
     public static int ComputeGridColumns(double availableWidth, double aspectRatio, int? fixedColumns = null)
     {
@@ -239,10 +235,15 @@ public static class CoverLayoutHelper
         {
             gridView.DispatcherQueue.TryEnqueue(UpdateLayoutSizing);
         };
-        gridView.LayoutUpdated += (_, _) =>
+        void OnLayoutUpdated(object? sender, object e)
         {
-            if (gridView.ItemsPanelRoot is ItemsWrapGrid wrap && double.IsNaN(wrap.ItemWidth))
-                UpdateLayoutSizing();
-        };
+            if (gridView.ItemsPanelRoot is ItemsWrapGrid wrap)
+            {
+                if (double.IsNaN(wrap.ItemWidth)) UpdateLayoutSizing();
+                if (!double.IsNaN(wrap.ItemWidth)) gridView.LayoutUpdated -= OnLayoutUpdated;
+            }
+        }
+        gridView.LayoutUpdated += OnLayoutUpdated;
+        gridView.Unloaded += (_, _) => gridView.LayoutUpdated -= OnLayoutUpdated;
     }
 }

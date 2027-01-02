@@ -70,9 +70,10 @@ Park.register({
       "百度识图拒绝了图片上传，请稍后重试或更换图片": "رفض Baidu رفع الصورة. أعد المحاولة لاحقًا أو اختر صورة أخرى"
     }
   },
-  key: 'baidu', name: '百度', version: '0.0.9', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'baidu', name: '百度', version: '0.0.10', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'general',
-  homepage: 'https://graph.baidu.com/',
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://graph.baidu.com'}]}, homepage: 'https://graph.baidu.com/',
   description: '通用图片反搜；结果覆盖取决于百度识图索引',
   domains: ['baidu.com'],
   parseResults(data) {

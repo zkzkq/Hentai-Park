@@ -1,13 +1,6 @@
 package com.hentaipark.hentai_park
 
 import android.content.Intent
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathMeasure
-import androidx.compose.ui.graphics.drawscope.Stroke
 import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,6 +18,8 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -101,54 +96,15 @@ internal fun DownloadRowInfo.fraction(): Double? =
     if (total == 0uL) null else (done.toDouble() / total.toDouble()).coerceIn(0.0, 1.0)
 
 @Composable
-internal fun DownloadCoverProgress(state: Int?, fraction: Double?) {
-    val color = when (state) {
-        1 -> Color(0xFF3989F8)
-        2 -> Color.Gray
-        3 -> Color(0xFFFFB300)
-        4 -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.outline
-    }
-    val phase = if (state == 1) rememberInfiniteTransition(label = "download").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(1900, easing = LinearEasing)), label = "position"
-    ) else null
-    Canvas(Modifier.fillMaxSize()) {
-        val width = 1.5.dp.toPx()
-        val inset = width / 2
-        val radius = (ParkRadii.small.toPx() - inset).coerceAtLeast(0f)
-        val rect = Rect(inset, inset, size.width - inset, size.height - inset)
-        val path = Path().apply {
-            moveTo(size.width / 2, inset)
-            lineTo(rect.right - radius, inset)
-            arcTo(Rect(rect.right - radius*2, inset, rect.right, inset + radius*2), -90f, 90f, false)
-            lineTo(rect.right, rect.bottom - radius)
-            arcTo(Rect(rect.right - radius*2, rect.bottom - radius*2, rect.right, rect.bottom), 0f, 90f, false)
-            lineTo(inset + radius, rect.bottom)
-            arcTo(Rect(inset, rect.bottom - radius*2, inset + radius*2, rect.bottom), 90f, 90f, false)
-            lineTo(inset, inset + radius)
-            arcTo(Rect(inset, inset, inset + radius*2, inset + radius*2), 180f, 90f, false)
-            close()
-        }
-        val style = Stroke(width)
-        if (state != 1 && state != 2) {
-            drawPath(path, color, style = style)
-        } else {
-            drawPath(path, color.copy(alpha = 0.3f), style = style)
-            val measure = PathMeasure().apply { setPath(path, true) }
-            val length = measure.length * (fraction?.toFloat() ?: 1f)
-            fun segment(start: Float, end: Float, tint: Color) {
-                val part = Path()
-                if (measure.getSegment(start, end, part)) drawPath(part, tint, style = style)
-            }
-            if (fraction != null) segment(0f, length, color)
-            if (phase != null) {
-                val start = phase.value * length
-                val end = start + length * 0.16f
-                val tint = if (fraction == null) color else Color(0xFF95CAFF)
-                segment(start, minOf(end, length), tint)
-                if (end > length) segment(0f, end - length, tint)
-            }
-        }
+internal fun BoxScope.DownloadCoverProgress(state: Int?, fraction: Double?) {
+    val track = Modifier.align(androidx.compose.ui.Alignment.BottomCenter).fillMaxWidth().height(4.dp)
+    when {
+        state == 1 && fraction == null -> LinearProgressIndicator(track)
+        (state == 1 || state == 2) && fraction != null -> LinearProgressIndicator(
+            progress = { fraction.toFloat() }, modifier = track,
+            color = if (state == 2) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+            gapSize = 0.dp, drawStopIndicator = {},
+        )
     }
 }
 
@@ -162,10 +118,10 @@ internal fun DownloadTaskStatus(row: LibraryWork, info: DownloadRowInfo?, online
         !known -> null
         row.media == "video" -> "${(fraction * 100).toInt()}%"
         row.media == "novel" -> prefs.tr("{value0}/{value1} 章",
-            mapOf("value0" to info!!.done.toString(), "value1" to info.total.toString()))
-        row.media == "comic" && info!!.transferActive -> prefs.tr("{value0}/{value1} 页",
             mapOf("value0" to info.done.toString(), "value1" to info.total.toString()))
-        else -> "${info!!.done}/${info.total}"
+        row.media == "comic" && info.transferActive -> prefs.tr("{value0}/{value1} 页",
+            mapOf("value0" to info.done.toString(), "value1" to info.total.toString()))
+        else -> "${info.done}/${info.total}"
     }
     val bytes = info?.bytes?.takeIf { it > 0uL }?.let { Formatter.formatShortFileSize(context,it.toLong()) }
     val state = info?.status ?: row.downloadStatus
@@ -199,7 +155,7 @@ internal fun DownloadTaskAction(store: ProgressStore, row: LibraryWork, state: I
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var saving by remember(row) { mutableStateOf(false) }
-    FilledTonalIconButton(enabled=!saving,onClick={
+    FilledTonalIconButton(shape = MaterialTheme.shapes.small, enabled=!saving,onClick={
             saving=true
             scope.launch {
                 try {
@@ -304,51 +260,84 @@ internal fun DownloadTaskMenu(store: ProgressStore, row: LibraryWork, info: Down
             catch(_:StorageException) { loadFailed=true }
         }
     }
-    ModalBottomSheet(onDismissRequest={menu=false},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
+    AdaptiveSheet(
+        onDismiss = { menu = false },
+        prefs = prefs,
+    ) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()) {
-            ListItem(headlineContent={Text(row.title,style=MaterialTheme.typography.titleMedium)})
-            val task=loaded
-            if(task==null) {
-                if(loadFailed) Failure("加载失败",prefs::tr) { attempt++ } else LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text(
+                text = row.title,
+                modifier = Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val task = loaded
+            if (task == null) {
+                if (loadFailed) Failure("加载失败", prefs::tr) { attempt++ } else LinearProgressIndicator(Modifier.fillMaxWidth())
                 return@Column
             }
-            if(task.chapters.size>1) ListItem(headlineContent={Text(prefs.tr(if(row.media=="video") "管理分集" else "管理章节"))},
-                modifier=Modifier.clickable { menu=false;chapters() })
-            ListItem(headlineContent={Text(prefs.tr("分类"))},modifier=Modifier.clickable { menu=false;categories=true })
-            if(row.media=="comic" && task.completed.isNotEmpty()) ComicExports(row,prefs) { menu=false }
-            if(row.media=="video") {
-                val missing=task.chapters.filter { it.id !in task.completed }
-                if(missing.isNotEmpty()) {
-                    val book=DownloadBook(row.source,row.workId,row.title,row.media,row.contentDomain ?: row.media,null,null)
-                    WorkDownload(store,book,missing,prefs,selectedOnly=true,buttonLabel="选择下载线路") { menu=false;changed() }
+            ParkSheetSection(prefs.tr("管理"))
+            if (task.chapters.size > 1) {
+                ParkSheetAction(
+                    prefs.tr(if (row.media == "video") "管理分集" else "管理章节"),
+                    R.drawable.list_action,
+                ) { menu = false; chapters() }
+            }
+            ParkSheetAction(prefs.tr("分类"), R.drawable.category_action) { menu = false; categories = true }
+
+            if (row.media == "comic" && task.completed.isNotEmpty()) {
+                ParkSheetSection(prefs.tr("导出"), showDivider = true)
+                ComicExports(row, prefs) { menu = false }
+            }
+            if (row.media == "video") {
+                val missing = task.chapters.filter { it.id !in task.completed }
+                val chapter = task.chapters.singleOrNull()?.takeIf { it.id in task.completed }
+                if (missing.isNotEmpty() || chapter != null) {
+                    ParkSheetSection(prefs.tr(if (chapter != null) "导出" else "下载"), showDivider = true)
                 }
-                val chapter=task.chapters.singleOrNull()?.takeIf { it.id in task.completed }
-                if(chapter!=null) {
-                    ListItem(headlineContent={Text(prefs.tr("导出视频文件"))},modifier=Modifier.clickable(enabled=!videoBusy) {
-                        videoError=false
-                        video=VideoExport(chapter.id,task.videoQuality?.toInt() ?: 0)
-                    })
-                    ListItem(headlineContent={Text(prefs.tr("分享"))},modifier=Modifier.clickable(enabled=!videoBusy) {
-                        videoError=false;sharing=true
+                if (missing.isNotEmpty()) {
+                    val book = DownloadBook(row.source, row.workId, row.title, row.media, row.contentDomain ?: row.media, null, null)
+                    WorkDownload(
+                        store, book, missing, prefs,
+                        selectedOnly = true,
+                        buttonLabel = "选择下载线路",
+                        triggerStyle = WorkDownloadTrigger.Sheet,
+                    ) { menu = false; changed() }
+                }
+                if (chapter != null) {
+                    ParkSheetAction(prefs.tr("导出视频文件"), R.drawable.save_action, enabled = !videoBusy) {
+                        videoError = false
+                        video = VideoExport(chapter.id, task.videoQuality?.toInt() ?: 0)
+                    }
+                    ParkSheetAction(prefs.tr("分享"), R.drawable.share_action, enabled = !videoBusy) {
+                        videoError = false; sharing = true
                         scope.launch {
                             try {
-                                val uri=withContext(Dispatchers.IO) {
-                                    ExportFileProvider.grantVideo(context,store,ChapterKey(row.source,row.workId,chapter.id))
+                                val uri = withContext(Dispatchers.IO) {
+                                    ExportFileProvider.grantVideo(context, store, ChapterKey(row.source, row.workId, chapter.id))
                                 }
-                                val share=Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri))
-                                    .putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                context.startActivity(Intent.createChooser(share,prefs.tr("分享")))
-                                menu=false
-                            } catch(e:CancellationException) { throw e }
-                            catch(_:Exception) { videoError=true }
-                            finally { sharing=false }
+                                val share = Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri))
+                                    .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                context.startActivity(Intent.createChooser(share, prefs.tr("分享")))
+                                menu = false
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { videoError = true }
+                            finally { sharing = false }
                         }
-                    })
-                    if(videoBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if(videoError) Text(prefs.tr("导出失败，请重试"))
+                    }
+                    if (videoBusy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = ParkGap.page))
+                    if (videoError) Text(
+                        prefs.tr("导出失败，请重试"),
+                        Modifier.padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
             }
-            ListItem(headlineContent={Text(prefs.tr("删除"))},modifier=Modifier.clickable { menu=false;delete() })
+            ParkSheetSection(showDivider = true)
+            ParkSheetAction(prefs.tr("删除"), R.drawable.delete_action, destructive = true) { menu = false; delete() }
+            Spacer(Modifier.height(ParkGap.s))
         }
     }
 }

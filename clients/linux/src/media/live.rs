@@ -76,6 +76,8 @@ pub(super) fn install(
         message.set_ellipsize(gtk::pango::EllipsizeMode::End);
         message.set_hexpand(true);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.set_hexpand(true);
+        bar.set_valign(gtk::Align::Center);
         bar.append(&button);
         bar.append(&message);
         root.append(&bar);
@@ -158,6 +160,7 @@ fn record(
     title: String,
 ) {
     let b = gtk::Button::with_label(&app.tr("开始录制"));
+    b.set_valign(gtk::Align::Center);
     root.append(&b);
     let current = Rc::new(RefCell::new(None::<Arc<Request>>));
     let cancel = current.clone();
@@ -237,7 +240,7 @@ pub(super) fn library(w: &gtk::ApplicationWindow, app: &Rc<App>, root: &gtk::Box
     exp.set_child(Some(
         &gtk::ScrolledWindow::builder()
             .child(&list)
-            .max_content_height(200)
+            .max_content_height((w.height() * 2 / 3).clamp(280, 680))
             .propagate_natural_height(true)
             .build(),
     ));
@@ -282,6 +285,7 @@ pub(super) fn library(w: &gtk::ApplicationWindow, app: &Rc<App>, root: &gtk::Box
                         chapter_id: format!("recording:{id}:{volume}"),
                     };
                     let (w, a, id, title) = (w.clone(), a.clone(), id.clone(), title.clone());
+                    let resume = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     b.connect_clicked(move |_| {
                         if let Some(w) = w.upgrade() {
                             super::player::open(
@@ -289,7 +293,11 @@ pub(super) fn library(w: &gtk::ApplicationWindow, app: &Rc<App>, root: &gtk::Box
                                 a.clone(),
                                 key.clone(),
                                 title.clone(),
-                                super::player::Origin::Recording(id.clone(), volume),
+                                super::player::Origin::Recording(
+                                    id.clone(),
+                                    volume,
+                                    resume.clone(),
+                                ),
                                 vec![],
                             );
                         }
@@ -302,6 +310,9 @@ pub(super) fn library(w: &gtk::ApplicationWindow, app: &Rc<App>, root: &gtk::Box
                 } else {
                     "删除录制"
                 }));
+                if active.is_none() {
+                    b.add_css_class("park-danger");
+                }
                 group.append(&b);
                 let (w, a, group) = (w.clone(), a.clone(), group.downgrade());
                 b.connect_clicked(move |b| {

@@ -122,19 +122,35 @@ impl Thread {
         );
     }
     fn comment(self: &Rc<Self>, parent: &gtk::Box, c: &Value, pictures: &Covers, depth: u8) {
-        let item = column(4);
+        let item = column(6);
+        let group = column(6);
+        if depth == 0 {
+            let frame = gtk::Frame::new(None);
+            margins(&group, 12);
+            frame.set_child(Some(&group));
+            parent.append(&frame);
+        } else {
+            group.set_margin_start(12);
+            group.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            parent.append(&group);
+        }
         if c["spoiler"] == true {
             let hidden = gtk::Expander::new(Some(&self.shell.tr("显示剧透评论")));
             hidden.set_child(Some(&item));
-            parent.append(&hidden);
+            group.append(&hidden);
         } else {
-            parent.append(&item);
+            group.append(&item);
         }
-        for text in [string(&c["author"], "name"), string(c, "date")]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-        {
-            item.append(&label(&text));
+        let name = string(&c["author"], "name");
+        if !name.is_empty() {
+            let author = label(&name);
+            author.add_css_class("heading");
+            author.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            item.append(&author);
+        }
+        let date = string(c, "date");
+        if !date.is_empty() {
+            item.append(&dim_label(&date));
         }
         for part in rows(&c["body"]) {
             let address = string(part, "url");

@@ -11,10 +11,41 @@ using Park.Core.Models;
 namespace Park.Engine.Sources;
 
 public sealed record RepositoryItem(string Key, string Name, string Version, Uri RepositoryUrl, Uri Url, string? Sha256,
-    string? Category = null, string? Type = null, string? Description = null);
+    string? Category = null, string? Type = null, string? Description = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public PluginRestriction? Restriction { get; init; }
+}
+
+public sealed record PluginRestriction(string Kind, string Version);
+public sealed class PluginVersionException(PluginRestriction reason) : Exception
+{
+    public PluginRestriction Reason { get; } = reason;
+}
 
 public sealed partial class SourceManager
 {
+    private readonly ConcurrentDictionary<string, RepositoryItem> _paused = new(StringComparer.Ordinal);
+    public IReadOnlyCollection<RepositoryItem> PausedPlugins => _paused.Values.ToList();
+
+    private static Version Release(string value)
+    {
+        if (!Version.TryParse(value, out var result) || result.Build < 0 || result.Revision >= 0 || result.ToString() != value)
+            throw new InvalidDataException();
+        return result;
+    }
+
+    private static PluginRestriction? Restriction(int api, string min, string? max)
+    {
+        var current = Version.Parse(PublicContract.AppVersion);
+        var minimum = Release(min);
+        if (api <= 0 || max != null && Release(max) <= minimum) throw new InvalidDataException();
+        if (api != PublicContract.ApiVersion) return new("api", "");
+        if (current < minimum) return new("minimum", min);
+        if (max != null && current >= Release(max)) return new("maximum", max);
+        return null;
+    }
+
     private sealed record Registration(RepositoryItem Item, string Digest, bool Removed, JsonObject? Manifest = null);
     private readonly SemaphoreSlim _installation = new(1, 1);
     private bool _registryDamaged;
@@ -26,10 +57,45 @@ public sealed partial class SourceManager
     private static bool ValidUrl(Uri uri) => uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps &&
         uri.Port == 443 && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0 && uri.HostNameType == UriHostNameType.Dns;
 
-    internal static IReadOnlyList<RepositoryItem> ParseRepository(Uri index, byte[] data)
+    private static readonly Uri[] OfficialIndexes = PublicContract.OfficialChannels
+        .Select(channel => new Uri($"{PublicContract.OfficialRepositoryBase}/{channel}/index.json")).ToArray();
+
+    private static bool Official(RepositoryItem item)
+    {
+        if (!OfficialIndexes.Contains(item.RepositoryUrl) ||
+            item.Sha256 is not { Length: 64 } digest || !digest.All(Uri.IsHexDigit)) return false;
+        var prefix = PublicContract.OfficialRepositoryBase + "/";
+        var url = item.Url.AbsoluteUri;
+        return url.StartsWith(prefix, StringComparison.Ordinal) &&
+            url.Length >= prefix.Length + 40 && url.Substring(prefix.Length, 40).All(Uri.IsHexDigit) &&
+            url[(prefix.Length + 40)..] == $"/assets/sources/{item.Key}.js";
+    }
+
+    public async Task<(List<RepositoryItem> Items, bool Incomplete)> OfficialUpdatesAsync(CancellationToken ct)
+    {
+        var entries = new List<RepositoryItem>();
+        var incomplete = false;
+        foreach (var index in OfficialIndexes)
+        {
+            try
+            {
+                var rows = await CheckRepositoryAsync(index, ct, includeRestricted: true);
+                entries.AddRange(rows.Where(item => GetSource(item.Key)?.IsBuiltIn == true || _paused.ContainsKey(item.Key)));
+            }
+            catch when (!ct.IsCancellationRequested) { incomplete = true; }
+        }
+        var groups = entries.GroupBy(e => e.Key).ToArray();
+        return (groups.Where(g => g.Count() == 1).Select(g => g.Single()).ToList(),
+            incomplete || groups.Any(g => g.Count() > 1));
+    }
+
+    internal static IReadOnlyList<RepositoryItem> ParseRepository(Uri index, byte[] data, bool includeRestricted = false)
     {
         if (!ValidUrl(index)) throw new InvalidDataException();
         using var doc = JsonDocument.Parse(data);
+        var official = OfficialIndexes.Contains(index);
+        if (official && doc.RootElement.GetProperty("apiVersion").GetInt32() != PublicContract.ApiVersion)
+            throw new InvalidDataException();
         var rows = doc.RootElement.GetProperty("sources");
         if (rows.GetArrayLength() > 512) throw new InvalidDataException();
         var results = new List<RepositoryItem>();
@@ -46,25 +112,35 @@ public sealed partial class SourceManager
             var type = row.TryGetProperty("type", out var kind) && kind.ValueKind == JsonValueKind.String ? kind.GetString() : null;
             var summary = row.TryGetProperty("description", out var desc) && desc.ValueKind == JsonValueKind.String ? desc.GetString() : null;
             var href = row.TryGetProperty("file", out var file) ? file.GetString() : row.GetProperty("url").GetString();
+            if (official && href != null && href.StartsWith(PublicContract.LegacyOfficialRepositoryBase + "/", StringComparison.Ordinal))
+                href = PublicContract.OfficialRepositoryBase + href[PublicContract.LegacyOfficialRepositoryBase.Length..];
             if (!Regex.IsMatch(key, @"\A[A-Za-z0-9_-]{1,64}\z") || !keys.Add(key) ||
                 !Version.TryParse(version, out _) || minApp is null || !Version.TryParse(minApp, out var minimum) ||
                 (maxApp is not null && (!Version.TryParse(maxApp, out var maximum) || maximum <= minimum)) ||
-                minimum > Version.Parse(PublicContract.AppVersion) ||
-                (maxApp is not null && Version.Parse(PublicContract.AppVersion) >= Version.Parse(maxApp)) ||
                 string.IsNullOrWhiteSpace(href) ||
                 !Uri.TryCreate(index, href, out var url) || !ValidUrl(url) ||
                 !string.Equals(index.IdnHost, url.IdnHost, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException();
-            results.Add(new(key, name ?? key, version, index, url, digest, category, type, summary));
+            var protocol = row.TryGetProperty("apiVersion", out var api) ? api.GetInt32()
+                : official ? throw new InvalidDataException() : PublicContract.ApiVersion;
+            var item = new RepositoryItem(key, name ?? key, version, index, url, digest, category, type, summary)
+            { Restriction = Restriction(protocol, minApp, maxApp) };
+            static bool Flag(JsonElement row, string key) => row.TryGetProperty(key, out var flag) && flag.GetBoolean();
+            if (official && (!Official(item) ||
+                Flag(row, "rankingOnly") || Flag(row, "metadataOnly") != index.AbsolutePath.EndsWith("/metadata/index.json") ||
+                Flag(row, "reverseSearchOnly") != index.AbsolutePath.EndsWith("/reverse-search/index.json")))
+                throw new InvalidDataException();
+            if (!includeRestricted && item.Restriction != null) continue;
+            results.Add(item);
         }
         return results;
     }
 
-    public async Task<IReadOnlyList<RepositoryItem>> CheckRepositoryAsync(Uri index, CancellationToken ct)
+    public async Task<IReadOnlyList<RepositoryItem>> CheckRepositoryAsync(Uri index, CancellationToken ct, bool includeRestricted = false)
     {
         if (!ValidUrl(index)) throw new InvalidDataException();
         var bytes = await _http.DownloadBytesValidatedAsync(index, null, 2 << 20, ct, followRedirects: false);
-        return ParseRepository(index, bytes).Where(CanInstall).ToList();
+        return ParseRepository(index, bytes, includeRestricted).Where(CanInstall).ToList();
     }
 
     // Cookie files share a case-insensitive namespace, even for removed registrations.
@@ -76,14 +152,20 @@ public sealed partial class SourceManager
     private bool CanInstall(RepositoryItem item)
     {
         if (HasKeyAlias(item.Key)) return false;
-        if (_records.TryGetValue(item.Key, out var rec) && rec.IsBuiltIn) return false;
+        if (_paused.TryGetValue(item.Key, out var paused) &&
+            (paused.RepositoryUrl != item.RepositoryUrl || Version.Parse(item.Version) <= Version.Parse(paused.Version)))
+            return false;
+        if (_records.TryGetValue(item.Key, out var rec) && rec.IsBuiltIn)
+            return Official(item) && Version.TryParse(rec.Manifest.Version, out var current) &&
+                Version.Parse(item.Version) > current;
         if (!_installed.TryGetValue(item.Key, out var previous)) return true;
+        if (Official(previous.Item) != Official(item)) return false;
         return previous.Item.RepositoryUrl == item.RepositoryUrl &&
             (Version.Parse(item.Version) > Version.Parse(previous.Item.Version) ||
                 item.Version == previous.Item.Version && (previous.Removed || !_records.ContainsKey(item.Key)));
     }
 
-    public IReadOnlyList<Uri> RepositoryUrls => _installed.Values.Where(x => !x.Removed)
+    public IReadOnlyList<Uri> RepositoryUrls => _installed.Values.Where(x => !x.Removed && !Official(x.Item))
         .Select(x => x.Item.RepositoryUrl).Distinct().ToList();
 
     public bool IsRegistered(string key) => _installed.TryGetValue(key, out var entry) && !entry.Removed;
@@ -118,7 +200,9 @@ public sealed partial class SourceManager
                 _conflictingRegistrations.Add(entry);
                 continue;
             }
-            if (_records.ContainsKey(item.Key)) continue;
+            // Bundled scripts stay authoritative unless the overlay is a newer pinned official asset.
+            if (_records.ContainsKey(item.Key) && !CanInstall(item)) continue;
+            if (Official(item) && !entry.Digest.Equals(item.Sha256, StringComparison.OrdinalIgnoreCase)) continue;
             _installed[item.Key] = entry;
             if (entry.Removed) continue;
             var path = ScriptFile(entry.Digest);
@@ -138,6 +222,11 @@ public sealed partial class SourceManager
                 else manifest = SourceManifest.FromJson(entry.Manifest);
                 ValidateInstalledManifest(item, manifest);
             }
+            catch (PluginVersionException error)
+            {
+                _paused[item.Key] = item with { Restriction = error.Reason };
+                continue;
+            }
             catch (Exception) when (!ct.IsCancellationRequested)
             {
                 // Preserve ownership; the same repository can offer a compatible replacement.
@@ -151,7 +240,8 @@ public sealed partial class SourceManager
             }
             _records[item.Key] = new InstalledSourceRecord {
                 Key=item.Key, ScriptPath=path, ScriptSha256=entry.Digest, Enabled=GetSavedEnabledState(item.Key),
-                Manifest=manifest
+                Manifest=manifest, IsBuiltIn=Official(item),
+                ReverseSearchCategory=GetSource(item.Key)?.ReverseSearchCategory ?? "general"
             };
         }
         if (migrated && !_registryDamaged)
@@ -162,12 +252,10 @@ public sealed partial class SourceManager
     {
         if (manifest.Key != item.Key || manifest.Version != item.Version ||
             manifest.RawManifest["apiVersion"] is not JsonValue api || !api.TryGetValue<int>(out var version) ||
-            version != PublicContract.ApiVersion || !Version.TryParse(manifest.MinAppVersion, out var minimum) ||
-            minimum > Version.Parse(PublicContract.AppVersion) ||
-            manifest.MaxAppVersion is not null &&
-            (!Version.TryParse(manifest.MaxAppVersion, out var maximum) || maximum <= minimum ||
-             Version.Parse(PublicContract.AppVersion) >= maximum))
+            manifest.MinAppVersion is null)
             throw new InvalidDataException();
+        if (Restriction(version, manifest.MinAppVersion, manifest.MaxAppVersion) is { } reason)
+            throw new PluginVersionException(reason);
     }
 
     private async Task RegisterAsync(Registration entry)
@@ -184,6 +272,7 @@ public sealed partial class SourceManager
         await _installation.WaitAsync(ct);
         try
         {
+            if (item.Restriction is { } restriction) throw new PluginVersionException(restriction);
             if (_registryDamaged || !CanInstall(item) || !ValidUrl(item.RepositoryUrl) || !ValidUrl(item.Url) ||
                 !string.Equals(item.RepositoryUrl.IdnHost, item.Url.IdnHost, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException();
@@ -200,8 +289,10 @@ public sealed partial class SourceManager
             await AppPaths.WriteTextAtomicAsync(path, code, ct);
             await _js.DisposeRuntimeAsync(item.Key);
             await RegisterAsync(new(item, digest, false, probe.Manifest.RawManifest));
+            _paused.TryRemove(item.Key, out _);
             _records[item.Key] = new InstalledSourceRecord {
-                Key=item.Key, ScriptPath=path, ScriptSha256=digest, Enabled=GetSavedEnabledState(item.Key), Manifest=probe.Manifest
+                Key=item.Key, ScriptPath=path, ScriptSha256=digest, Enabled=GetSavedEnabledState(item.Key), Manifest=probe.Manifest,
+                IsBuiltIn=Official(item), ReverseSearchCategory=GetSource(item.Key)?.ReverseSearchCategory ?? "general"
             };
             ApplyCategory(_records[item.Key]);
             if (previous != null) DeleteUnusedScript(previous.Digest);

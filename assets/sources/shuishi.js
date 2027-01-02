@@ -43,14 +43,15 @@
     ['该资源不属于游戏资源区', '該資源不屬於遊戲資源區', 'このリソースはゲームではありません', '이 자료는 게임 자료가 아닙니다', 'This resource is not a game', 'Este recurso no es un juego', 'Этот ресурс не является игрой', 'هذا المورد ليس لعبة'],
   ];
   Park.register({
-    key: 'shuishi', name: '睡时游戏站', version: '0.0.3', minAppVersion: '0.13.6',
+    key: 'shuishi', name: '睡时游戏站', version: '0.0.4', minAppVersion: '0.13.6',
     type: 'game', category: 'game', color: '#527966', language: 'chinese',
     description: '游戏资源推荐、更新与搜索；下载需在原站完成验证',
     homepage: BASE, domains: ['shuangkan.top'],
     imageHeaders: {Referer: BASE + '/'},
     // Same-origin public GETs can use the existing isolated browser fallback
     // for Cloudflare; no age/login automation or CAPTCHA solving is performed.
-    network: {mode: 'auto', origin: BASE, vpnHint: true},
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://game.shuangkan.top'}], mode: 'auto', origin: BASE, vpnHint: true},
     linkPatterns: ['https?://game\\.shuangkan\\.top/game/([1-9][0-9]*)(?:[/?#]|$)'],
     idPattern: '^([1-9][0-9]{0,14})$', idExample: '1',
     i18n: Object.fromEntries(['zh-Hant', 'ja', 'ko', 'en', 'es', 'ru', 'ar'].map((locale, index) =>

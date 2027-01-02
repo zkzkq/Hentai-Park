@@ -1,4 +1,4 @@
-use gtk::{gdk, gio, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 
 thread_local! {
@@ -6,27 +6,123 @@ thread_local! {
     static THEME_MODE: Cell<i64> = const { Cell::new(0) };
     static APPLYING: Cell<bool> = const { Cell::new(false) };
     static PORTAL_SETTINGS: RefCell<Option<gio::Settings>> = const { RefCell::new(None) };
+    static PORTAL_DARK: Cell<Option<bool>> = const { Cell::new(None) };
+    static PORTAL_SIGNALLED: Cell<bool> = const { Cell::new(false) };
+    static PORTAL_SUBSCRIPTION: RefCell<Option<gio::SignalSubscription>> =
+        const { RefCell::new(None) };
 }
 
-fn detect_system_dark(settings: &gtk::Settings) -> bool {
+fn parse_portal_color_scheme(variant: &glib::Variant) -> Option<bool> {
+    let mut current = variant.clone();
+    while let Some(inner) = current.as_variant() {
+        current = inner;
+    }
+    match current.get::<u32>()? {
+        1 => Some(true),
+        0 | 2 => Some(false),
+        _ => None,
+    }
+}
+
+fn detect_explicit_system_dark(settings: &gtk::Settings) -> Option<bool> {
+    // Once the XDG Desktop Portal answers, treat its color-scheme as authoritative (like libadwaita).
+    if let Some(dark) = PORTAL_DARK.with(Cell::get) {
+        return Some(dark);
+    }
     let gnome_dark = PORTAL_SETTINGS.with(|slot| {
         slot.borrow().as_ref().and_then(|gs| {
             let scheme = gs.string("color-scheme");
             match scheme.as_str() {
                 "prefer-dark" => Some(true),
-                "prefer-light" | "default" => Some(false),
+                "prefer-light" => Some(false),
                 _ => None,
             }
         })
     });
     if let Some(dark) = gnome_dark {
-        return dark;
+        return Some(dark);
     }
     let name = settings
         .property::<Option<String>>("gtk-theme-name")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    name.contains("dark") || settings.property::<bool>("gtk-application-prefer-dark-theme")
+    if name.contains("dark") {
+        return Some(true);
+    }
+    None
+}
+
+fn install_portal_listener() {
+    glib::spawn_future_local(async move {
+        let Ok(connection) = gio::bus_get_future(gio::BusType::Session).await else {
+            return;
+        };
+        let subscription = connection.subscribe_to_signal(
+            Some("org.freedesktop.portal.Desktop"),
+            Some("org.freedesktop.portal.Settings"),
+            Some("SettingChanged"),
+            Some("/org/freedesktop/portal/desktop"),
+            Some("org.freedesktop.appearance"),
+            gio::DBusSignalFlags::NONE,
+            |signal| {
+                if let Some((namespace, key, value)) =
+                    signal.parameters.get::<(String, String, glib::Variant)>()
+                {
+                    if namespace == "org.freedesktop.appearance" && key == "color-scheme" {
+                        if let Some(dark) = parse_portal_color_scheme(&value) {
+                            PORTAL_SIGNALLED.with(|flag| flag.set(true));
+                            PORTAL_DARK.with(|slot| slot.set(Some(dark)));
+                            if THEME_MODE.with(Cell::get) == 0 {
+                                apply(0);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        PORTAL_SUBSCRIPTION.with(|slot| *slot.borrow_mut() = Some(subscription));
+
+        let params = ("org.freedesktop.appearance", "color-scheme").to_variant();
+        let reply = match connection
+            .call_future(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+                "ReadOne",
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+            )
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                connection
+                    .call_future(
+                        Some("org.freedesktop.portal.Desktop"),
+                        "/org/freedesktop/portal/desktop",
+                        "org.freedesktop.portal.Settings",
+                        "Read",
+                        Some(&params),
+                        None,
+                        gio::DBusCallFlags::NONE,
+                        2000,
+                    )
+                    .await
+            }
+        };
+        if let Ok(value) = reply {
+            if value.n_children() > 0 && !PORTAL_SIGNALLED.with(Cell::get) {
+                if let Some(dark) = parse_portal_color_scheme(&value.child_value(0)) {
+                    PORTAL_DARK.with(|slot| slot.set(Some(dark)));
+                    if THEME_MODE.with(Cell::get) == 0 {
+                        apply(0);
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub fn install(theme_mode: i64) {
@@ -43,23 +139,29 @@ pub fn install(theme_mode: i64) {
             }
             *guard = Some(provider);
 
-            // Observe GNOME color-scheme changes dynamically when available.
+            // Observe GNOME color-scheme changes dynamically when portal is unavailable.
             if let Some(schema) = gio::SettingsSchemaSource::default()
                 .and_then(|src| src.lookup("org.gnome.desktop.interface", true))
             {
                 if schema.has_key("color-scheme") {
                     let gs = gio::Settings::new("org.gnome.desktop.interface");
                     gs.connect_changed(Some("color-scheme"), |_, _| {
-                        if THEME_MODE.with(|m| m.get()) == 0 {
+                        if PORTAL_DARK.with(Cell::get).is_none() && THEME_MODE.with(Cell::get) == 0 {
                             apply(0);
                         }
                     });
                     PORTAL_SETTINGS.with(|p| *p.borrow_mut() = Some(gs));
                 }
             }
+            install_portal_listener();
             if let Some(settings) = gtk::Settings::default() {
                 settings.connect_gtk_theme_name_notify(|_| {
-                    if !APPLYING.with(|a| a.get()) && THEME_MODE.with(|m| m.get()) == 0 {
+                    if !APPLYING.with(Cell::get) && THEME_MODE.with(Cell::get) == 0 {
+                        apply(0);
+                    }
+                });
+                settings.connect_gtk_application_prefer_dark_theme_notify(|_| {
+                    if !APPLYING.with(Cell::get) && THEME_MODE.with(Cell::get) == 0 {
                         apply(0);
                     }
                 });
@@ -72,13 +174,27 @@ pub fn install(theme_mode: i64) {
 pub fn apply(theme_mode: i64) {
     THEME_MODE.with(|m| m.set(theme_mode));
     let dark = if let Some(settings) = gtk::Settings::default() {
-        let is_dark = match theme_mode {
-            1 => false,
-            2 => true,
-            _ => detect_system_dark(&settings),
-        };
         APPLYING.with(|a| a.set(true));
-        settings.set_gtk_application_prefer_dark_theme(is_dark);
+        let is_dark = match theme_mode {
+            1 => {
+                settings.set_gtk_application_prefer_dark_theme(false);
+                false
+            }
+            2 => {
+                settings.set_gtk_application_prefer_dark_theme(true);
+                true
+            }
+            _ => match detect_explicit_system_dark(&settings) {
+                Some(explicit) => {
+                    settings.set_gtk_application_prefer_dark_theme(explicit);
+                    explicit
+                }
+                None => {
+                    settings.reset_property("gtk-application-prefer-dark-theme");
+                    settings.property::<bool>("gtk-application-prefer-dark-theme")
+                }
+            },
+        };
         APPLYING.with(|a| a.set(false));
         is_dark
     } else {
@@ -183,6 +299,13 @@ headerbar {{
     padding: 10px 8px;
 }}
 
+.park-sidebar-section {{
+    color: {on_variant};
+    font-size: 11px;
+    font-weight: 600;
+    padding: 8px 12px 2px 12px;
+}}
+
 button.park-sidebar-row {{
     border-radius: 10px;
     padding: 7px 12px;
@@ -193,7 +316,7 @@ button.park-sidebar-row {{
     font-weight: 500;
 }}
 
-button.park-sidebar-row:hover {{
+button.park-sidebar-row:hover:not(:disabled) {{
     background-color: {high};
 }}
 
@@ -203,8 +326,9 @@ button.park-sidebar-active {{
     font-weight: 600;
 }}
 
-button.park-sidebar-active:hover {{
+button.park-sidebar-active:hover:not(:disabled) {{
     background-color: {accent_soft};
+    border-color: {accent_soft_fg};
 }}
 
 .park-directory-grid > flowboxchild {{
@@ -263,7 +387,97 @@ window.park-fullscreen-video,
 
 button {{
     border-radius: 8px;
+    min-height: 34px;
     transition: background-color 150ms ease, border-color 150ms ease;
+}}
+
+button.circular,
+.circular {{
+    border-radius: 999px;
+}}
+
+.linked > button {{
+    border-radius: 0;
+    margin-left: -1px;
+}}
+
+.linked > button:first-child {{
+    margin-left: 0;
+    border-top-left-radius: 8px;
+    border-bottom-left-radius: 8px;
+}}
+
+.linked > button:last-child {{
+    border-top-right-radius: 8px;
+    border-bottom-right-radius: 8px;
+}}
+
+.linked > button:first-child:last-child {{
+    border-radius: 8px;
+}}
+
+.card {{
+    background-color: {card};
+    color: {on_surface};
+    border: 1px solid {outline};
+    border-radius: 12px;
+    padding: 10px 14px;
+}}
+
+.boxed-list {{
+    background-color: {card};
+    color: {on_surface};
+    border: 1px solid {outline};
+    border-radius: 12px;
+}}
+
+.boxed-list > row {{
+    border-bottom: 1px solid {outline};
+}}
+
+.boxed-list > row:last-child {{
+    border-bottom: none;
+}}
+
+.boxed-list > row:hover {{
+    background-color: {high};
+}}
+
+.title,
+.title-1 {{
+    color: {on_surface};
+    font-size: 24px;
+    font-weight: 700;
+}}
+
+.title-2 {{
+    color: {on_surface};
+    font-size: 19px;
+    font-weight: 700;
+}}
+
+.heading {{
+    color: {on_surface};
+    font-size: 14px;
+    font-weight: 600;
+}}
+
+.caption {{
+    color: {on_variant};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.osd {{
+    background-color: rgba(20, 19, 17, 0.84);
+    color: #F4F1EA;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 5px 10px;
+}}
+
+.osd label {{
+    color: #F4F1EA;
 }}
 
 button.suggested-action {{
@@ -322,22 +536,31 @@ button.park-action-tag, button.park-service {{
     box-shadow: none;
     background: {high};
     color: {on_surface};
-    border-radius: 999px;
+    border-radius: 14px;
     padding: 4px 8px;
     min-height: 20px;
     font-size: 0.92em;
     font-weight: 500;
 }}
 
+button.park-action-tag {{
+    background-color: {accent_soft};
+    color: {accent_soft_fg};
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 3px 10px;
+    min-height: 24px;
+    text-decoration-line: none;
+}}
+
+button.park-action-tag:hover {{
+    border-color: {accent};
+}}
+
 button.park-service {{
     border-radius: 10px;
     min-height: 24px;
     padding: 5px 12px;
-}}
-
-button.park-service:checked, button.park-action-tag:checked {{
-    background: {accent_soft};
-    color: {accent_soft_fg};
 }}
 
 button.park-reverse-picker {{
@@ -352,6 +575,17 @@ button.park-action-tag:hover, button.park-service:hover, button.park-reverse-pic
     background: {highest};
 }}
 
+button.park-service:checked {{
+    background: {accent};
+    color: {accent_fg};
+}}
+
+button.park-action-tag:focus-visible, button.park-service:focus-visible,
+button.park-chip:focus-visible, button.park-sidebar-row:focus-visible {{
+    outline: 2px solid currentColor;
+    outline-offset: -3px;
+}}
+
 button.park-chip {{
     border-radius: 999px;
     padding: 3px 11px;
@@ -359,7 +593,7 @@ button.park-chip {{
     background-color: {high};
     color: {on_surface};
     border: 1px solid {outline};
-    font-size: 12px;
+    font-size: 0.92em;
 }}
 
 button.park-chip:hover {{
@@ -469,6 +703,37 @@ button.park-card:hover {{
     padding: 14px 16px;
 }}
 
+.park-filter-band {{
+    background-color: {high};
+    border-top: 1px solid {outline};
+    border-radius: 0 0 10px 10px;
+    padding: 10px 12px;
+}}
+
+.park-caption-strip {{
+    background-color: {card};
+    border: 1px solid {outline};
+    border-radius: 10px;
+    padding: 6px 12px;
+    min-height: 52px;
+}}
+
+.park-media-toolbar {{
+    min-height: 38px;
+}}
+
+.park-download-card {{
+    border-bottom: 1px solid {outline};
+    padding-bottom: 10px;
+    margin-bottom: 4px;
+}}
+
+.park-download-card:last-child {{
+    border-bottom: none;
+    padding-bottom: 2px;
+    margin-bottom: 0;
+}}
+
 .park-section-title {{
     color: {on_surface};
     font-size: 15px;
@@ -502,6 +767,18 @@ button.park-audio-play {{
     color: {on_surface};
     font-size: 20px;
     font-weight: 600;
+}}
+
+.park-hero-title.park-compact-title {{
+    font-size: 18px;
+}}
+
+button.park-title-toggle {{
+    color: {accent};
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
 }}
 
 .park-shelf-header,
@@ -593,15 +870,34 @@ button.park-audio-play {{
     color: #ECE9E3;
 }}
 
-.park-reader-chrome button {{
-    background-color: rgba(255, 255, 255, 0.12);
-    color: #ECE9E3;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+/* GTK themes can paint a light gradient over the dark reader chrome. */
+.park-reader-chrome button,
+.park-reader-chrome spinbutton,
+.park-reader-chrome spinbutton text,
+.park-reader-chrome popover contents {{
+    background-image: none;
+    background-color: #3F3D39;
+    color: #F6F4EF;
+    text-shadow: none;
+    box-shadow: none;
 }}
 
-.park-reader-chrome button:hover {{
-    background-color: rgba(217, 119, 87, 0.35);
+.park-reader-chrome button {{
+    border: 1px solid rgba(255, 255, 255, 0.18);
+}}
+
+.park-reader-chrome button:hover:not(:disabled),
+.park-reader-chrome button:checked {{
+    background-color: #615B55;
     border-color: {accent};
+}}
+
+.park-reader-chrome button:checked {{
+    box-shadow: inset 0 -2px #F6F4EF;
+}}
+
+.park-reader-chrome button:disabled {{
+    color: #ADA9A3;
 }}
 
 .park-canvas-dark {{
@@ -622,10 +918,19 @@ button.park-audio-play {{
 }}
 
 button.park-danger,
-.park-danger {{
+.park-danger,
+button.destructive-action,
+.destructive-action {{
     color: {danger};
     background-color: {danger_soft};
     border: 1px solid {danger};
+    font-weight: 600;
+}}
+
+button.park-danger:hover,
+button.destructive-action:hover {{
+    background-color: {danger};
+    color: #FFFFFF;
 }}
 
 .park-bubble-user {{
@@ -661,12 +966,21 @@ button.park-danger,
 
 entry,
 searchentry,
+passwordentry,
+dropdown,
+dropdown > button,
+spinbutton,
+spinbutton > entry {{
+    border-radius: 8px;
+    min-height: 34px;
+}}
+
+entry,
+searchentry,
 passwordentry {{
     background-color: {card};
     color: {on_surface};
     border: 1px solid {outline};
-    border-radius: 10px;
-    min-height: 34px;
 }}
 
 entry:focus-within,
@@ -714,6 +1028,10 @@ gridview.park-library {{
 
 .park-ranking-actions {{
     margin-top: 2px;
+}}
+
+label.error {{
+    color: {danger};
 }}
 
 .dim-label {{

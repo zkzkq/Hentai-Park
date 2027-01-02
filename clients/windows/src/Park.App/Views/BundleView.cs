@@ -2,12 +2,12 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Park.App.Shell;
+using Park.App.Services;
 using Park.App.Theme;
 using Park.Core.Configuration;
 using Park.Core.Localization;
 using Park.Core.Models;
 using Park.Native.Bindings;
-using Windows.Media.Core;
 
 namespace Park.App.Views;
 
@@ -15,43 +15,49 @@ internal static class BundleView
 {
     internal static FrameworkElement Create(WorkItem work, ChapterInfo chapter, MainWindow window)
     {
-        var body = new StackPanel { Spacing = 12, Padding = new Thickness(24) };
+        var page = new Park.App.Controls.WorkspacePage();
+        var body = new StackPanel { Spacing = 12, Padding = new Thickness(0, 0, 0, 36) };
         var result = new ScrollViewer { Content = body };
-        var status = new TextBlock { Text = L.Tr("加载中…"), TextWrapping = TextWrapping.Wrap };
-        body.Children.Add(ParkKit.SerifHeader(work.Title, 22));
-        var preview = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        var loading = ParkKit.PageLoading();
+        var status = new TextBlock { FontFamily = ParkTheme.SansFont, Foreground = ParkTheme.Current.OnSurfaceVariant, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => status.Visibility = string.IsNullOrWhiteSpace(status.Text) ? Visibility.Collapsed : Visibility.Visible);
+        var preview = new TextBlock { FontFamily = ParkTheme.SansFont, Foreground = ParkTheme.Current.OnSurfaceVariant, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         body.Children.Add(preview);
+        body.Children.Add(loading);
         body.Children.Add(status);
         bool rendered = false;
-        var image = new Image();
-        body.Children.Add(image);
-        var key = new ChapterKey(work.Source, work.Id, chapter.Id);
-        var player = new MediaPlayerElement { AreTransportControlsEnabled = true, Height = 260, Visibility = Visibility.Collapsed };
-        var caption = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
-        VoiceCue[] cues = [];
-        timer.Tick += (_, _) =>
+        var image = new Image { MaxHeight = 520, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform };
+        var textPreview = new TextBlock { FontFamily = ParkTheme.MonoFont, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Visibility = Visibility.Collapsed };
+        var closeViewer = ParkKit.TonalButton(L.Tr("关闭"), "\uE711");
+        var viewerStack = new StackPanel { Spacing = 8, Children = { closeViewer, image, textPreview } };
+        var viewerCard = new Border
         {
-            var ms = player.MediaPlayer?.PlaybackSession.Position.TotalMilliseconds ?? 0;
-            var cue = cues.LastOrDefault(c => c.StartMs <= ms);
-            caption.Text = cue != null && (cue.EndMs == null || cue.EndMs > ms) ? cue.Text : "";
+            Background = ParkTheme.Current.Card,
+            BorderBrush = ParkTheme.Current.OutlineVariant,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(14),
+            Visibility = Visibility.Collapsed,
+            Child = viewerStack,
         };
-        body.Children.Add(player);
-        body.Children.Add(caption);
-        PlaybackSession? playback = null;
+        body.Children.Add(viewerCard);
+        var title = ParkKit.SerifHeader(work.Title, 26);
+        if (work.Source != "local") DiscoveryTitles.Shared.BindText(title);
+        page.SetScrollingBody(title, null, result, maxWidth: 960);
+        var key = new ChapterKey(work.Source, work.Id, chapter.Id);
+        BundleEntry[] entries = [];
         CancellationTokenSource? active = null;
         void Close()
         {
             active?.Cancel();
-            timer.Stop();
-            player.MediaPlayer?.Pause();
             image.Source = null;
-            player.Source = null;
-            playback?.Revoke();
-            playback?.Dispose();
-            playback = null;
+            image.Visibility = Visibility.Collapsed;
+            textPreview.Text = "";
+            textPreview.Visibility = Visibility.Collapsed;
+            viewerCard.Visibility = Visibility.Collapsed;
         }
-        result.Unloaded += (_, _) => Close();
+        closeViewer.Click += (_, _) => Close();
+        page.Unloaded += (_, _) => Close();
         ProgressStore Store() => ProgressStore.OpenWindowsDatabase(AppPaths.DatabaseFile);
         async Task Open(BundleEntry item)
         {
@@ -60,36 +66,41 @@ internal static class BundleView
             var token = current.Token;
             var error = L.Tr("离线文件不可用，请检查存储位置后重试");
             status.Text = "";
-            caption.Text = "";
-            player.Visibility = Visibility.Collapsed;
             try
             {
                 if (item.Kind is "audio" or "video")
                 {
-                    var media = await Task.Run(() =>
-                    {
-                        using var store = Store();
-                        using var request = new Request();
-                        using var stop = token.Register(request.Cancel);
-                        return store.OfflineBundleMedia(key, item.Id, request);
-                    }, token);
-                    if (token.IsCancellationRequested || window.IsGated) { media.Revoke(); media.Dispose(); return; }
-                    playback = media;
-                    player.Visibility = Visibility.Visible;
-                    player.Source = MediaSource.CreateFromUri(new Uri(media.LocalUrl()));
-                    player.MediaPlayer.Play();
-                    if (item.Subtitles.Length > 0)
-                    {
-                        var subtitles = await Task.Run(() => { using var store = Store(); return store.OfflineSubtitles(key, item.Subtitles[0]); }, token);
-                        if (!token.IsCancellationRequested) { cues = subtitles; timer.Start(); }
-                    }
+                    var names = entries.ToDictionary(row => row.Id, row => row.Name);
+                    var tracks = entries.Where(row => row.Parent == item.Parent && row.Kind is "audio" or "video")
+                        .Select(row => new ChapterInfo(row.Id, row.Name)
+                        {
+                            Kind = row.Kind,
+                            Subtitles = row.Subtitles.Select(id => (id, names.GetValueOrDefault(id, id))).ToArray()
+                        }).ToList();
+                    var detail = new WorkDetail(work, "", "", [], tracks, item.Id, [], [], [], []);
+                    var progress = await AppHost.Instance.Library.GetChapterProgressAsync(work.Source, work.Id, token);
+                    if (token.IsCancellationRequested || !page.IsLoaded || window.IsGated) return;
+                    MediaPlayerView.Open(window, detail, tracks.First(track => track.Id == item.Id),
+                        MediaPlayerView.ResumePosition(progress.GetValueOrDefault(item.Id)), offline: true, bundle: key);
                 }
                 else
                 {
                     var path = await Task.Run(() => { using var store = Store(); return store.BundleFile(key, item.Id).Path; }, token);
                     if (token.IsCancellationRequested || window.IsGated) return;
-                    if (item.Kind == "image") image.Source = new BitmapImage(new Uri(path));
-                    else if (item.Kind is "subtitle" or "script") status.Text = await File.ReadAllTextAsync(path, token);
+                    if (item.Kind == "image")
+                    {
+                        image.Source = new BitmapImage(new Uri(path));
+                        image.Visibility = Visibility.Visible;
+                        viewerCard.Visibility = Visibility.Visible;
+                        viewerCard.StartBringIntoView();
+                    }
+                    else if (item.Kind is "subtitle" or "script")
+                    {
+                        textPreview.Text = await File.ReadAllTextAsync(path, token);
+                        textPreview.Visibility = Visibility.Visible;
+                        viewerCard.Visibility = Visibility.Visible;
+                        viewerCard.StartBringIntoView();
+                    }
                     else
                     {
                         var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = Path.GetFileNameWithoutExtension(item.Name) };
@@ -102,14 +113,17 @@ internal static class BundleView
             }
             catch { if (!token.IsCancellationRequested) status.Text = error; }
         }
-        result.Loaded += async (_, _) =>
+        page.Loaded += async (_, _) =>
         {
             if (rendered) return;
             try
             {
                 var bundle = await Task.Run(() => { using var store = Store(); return store.OfflineBundle(key); });
-                if (!result.IsLoaded) return;
+                if (!page.IsLoaded) return;
+                entries = bundle.Entries;
                 rendered = true;
+                loading.IsActive = false;
+                loading.Visibility = Visibility.Collapsed;
                 status.Text = "";
                 if (bundle.PreviewOnly)
                 {
@@ -117,21 +131,39 @@ internal static class BundleView
                     preview.Visibility = Visibility.Visible;
                 }
                 var seen = new HashSet<string>();
+                static string GlyphFor(string kind) => kind switch
+                {
+                    "audio" => "\uE7F6",
+                    "video" => "\uE714",
+                    "image" => "\uEB9F",
+                    "subtitle" or "script" => "\uE8A5",
+                    _ => "\uE8B7",
+                };
                 void Entry(BundleEntry item)
                 {
                     seen.Add(item.Id);
                     if (item.Kind == "directory") body.Children.Add(ParkKit.SerifHeader(item.Name, 18));
-                    else body.Children.Add(ParkKit.TonalButton(item.Name, onClick: async () => await Open(item)));
+                    else body.Children.Add(ParkKit.TonalButton(item.Name, GlyphFor(item.Kind), onClick: async () => await Open(item)));
                 }
                 foreach (var block in bundle.Blocks)
                 {
-                    if (!string.IsNullOrEmpty(block.Text)) body.Children.Add(new TextBlock { Text = block.Text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                    if (!string.IsNullOrEmpty(block.Text))
+                    {
+                        var paragraph = new TextBlock { Text = block.Text, FontFamily = ParkTheme.SansFont, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                        if (work.Source != "local") DiscoveryTitles.Shared.BindText(paragraph);
+                        body.Children.Add(paragraph);
+                    }
                     if (block.Asset != null && bundle.Entries.FirstOrDefault(e => e.Id == block.Asset) is { } asset) Entry(asset);
                 }
                 foreach (var item in bundle.Entries.Where(i => !seen.Contains(i.Id))) Entry(item);
             }
-            catch { status.Text = L.Tr("离线文件不可用，请检查存储位置后重试"); }
+            catch
+            {
+                loading.IsActive = false;
+                loading.Visibility = Visibility.Collapsed;
+                status.Text = L.Tr("离线文件不可用，请检查存储位置后重试");
+            }
         };
-        return result;
+        return page;
     }
 }

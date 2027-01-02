@@ -35,6 +35,29 @@ impl LibraryEntry {
     fn identity(&self) -> Identity {
         (self.work.source.clone(), self.work.work_id.clone())
     }
+
+    fn history_label(&self) -> String {
+        // GTK alert details have no scroll area. Bound each preview, including
+        // long identifiers, and preserve both ends so similar names can differ.
+        fn preview(text: &str) -> String {
+            let line = text.replace(['\n', '\r'], " ");
+            if line.chars().count() <= 48 {
+                return line;
+            }
+            let tail = line.char_indices().rev().nth(11).unwrap().0;
+            format!(
+                "{}…{}",
+                line.chars().take(32).collect::<String>(),
+                &line[tail..]
+            )
+        }
+        format!(
+            "{} · {} · {}",
+            preview(&self.work.title),
+            preview(&self.work.source),
+            preview(&self.work.work_id)
+        )
+    }
 }
 
 pub(super) struct Shelf {
@@ -42,7 +65,8 @@ pub(super) struct Shelf {
     selected: RefCell<HashSet<Identity>>,
     committing: Cell<bool>,
     select: gtk::Button,
-    origins: gtk::Box,
+    navigation: gtk::FlowBox,
+    selection_tools: gtk::Box,
     selection: gtk::Box,
     count: gtk::Label,
     all: gtk::Button,
@@ -55,6 +79,8 @@ pub(super) struct Shelf {
     search: gtk::SearchEntry,
     list: gio::ListStore,
     status: gtk::Box,
+    empty: gtk::Box,
+    empty_scroll: gtk::ScrolledWindow,
     viewport: gtk::ScrolledWindow,
     entries: RefCell<Vec<Rc<LibraryEntry>>>,
     matches: RefCell<Vec<Rc<LibraryEntry>>>,
@@ -102,27 +128,61 @@ fn load_origins(shell: Rc<Shell>, scope: Scope, host: gtk::Box) {
 }
 
 pub(super) fn open(shell: Rc<Shell>) {
-    let page = shell.page(&shell.tr("书库"), true);
+    open_mode(shell, true);
+}
+
+pub(super) fn open_history(shell: Rc<Shell>) {
+    open_mode(shell, false);
+}
+
+fn command_flow() -> gtk::FlowBox {
+    gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .column_spacing(6)
+        .row_spacing(6)
+        .halign(gtk::Align::Start)
+        .build()
+}
+
+fn open_mode(shell: Rc<Shell>, initial_favorites: bool) {
+    let title = shell.tr(if initial_favorites { "收藏" } else { "历史" });
+    let page = shell.page(&title, true);
     let top = row(8);
-    let bar = row(6);
+    let bar = command_flow();
+    let tools = column(6);
+    let tool_scroll = gtk::ScrolledWindow::builder()
+        .child(&tools)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(220)
+        .build();
     let search = gtk::SearchEntry::new();
     search.set_hexpand(true);
     search.set_placeholder_text(Some(&shell.tr("搜索作品名、标签或作者")));
     top.append(&search);
-    page.body.append(&top);
+    top.append(&shell.recent_changes_menu());
+    tools.append(&top);
 
-    let fav_btn = gtk::Button::with_label(&shell.tr("收藏"));
-    fav_btn.add_css_class("park-pill");
-    let hist_btn = gtk::Button::with_label(&shell.tr("最近阅读"));
-    hist_btn.add_css_class("park-pill");
-    bar.append(&fav_btn);
-    bar.append(&hist_btn);
+    let fav_btn = gtk::ToggleButton::with_label(&shell.tr("收藏"));
+    let hist_btn = gtk::ToggleButton::with_label(&shell.tr("历史"));
+    hist_btn.set_group(Some(&fav_btn));
+    fav_btn.set_active(initial_favorites);
+    hist_btn.set_active(!initial_favorites);
+    let views = row(0);
+    views.add_css_class("linked");
+    views.append(&fav_btn);
+    views.append(&hist_btn);
+    append_chip(&bar, &views);
+    let filters = row(6);
     let s = shell.clone();
-    bar.append(&pill_button(&shell.tr("分类"), move || {
-        categories::open(s.clone(), None)
-    }));
+    let categories = button(&shell.tr("分类"), move || categories::open(s.clone(), None));
+    categories.add_css_class("flat");
+    filters.append(&categories);
     let origins = row(6);
-    bar.append(&origins);
+    origins.set_visible(initial_favorites);
+    filters.append(&origins);
+    append_chip(&bar, &filters);
     let more = gtk::Popover::new();
     let actions = column(4);
     for (title, folders_only) in [("只读文件夹", true), ("酒馆", false)] {
@@ -133,16 +193,16 @@ pub(super) fn open(shell: Rc<Shell>) {
         }));
     }
     more.set_child(Some(&actions));
-    bar.append(&gtk::MenuButton::builder().label(shell.tr("更多")).popover(&more).build());
-    page.body.append(&bar);
+    append_chip(&bar, &gtk::MenuButton::builder().label(shell.tr("更多")).popover(&more).build());
+    tools.append(&bar);
     load_origins(shell.clone(), page.scope.clone(), origins.clone());
 
     // The GridView must own its viewport for recycling to work.
     page.scroll.set_vscrollbar_policy(gtk::PolicyType::Never);
     let status = column(8);
-    page.body.append(&status);
+    tools.append(&status);
     let selection = column(4);
-    let commands = row(6);
+    let commands = command_flow();
     let cancel = gtk::Button::with_label(&shell.tr("取消选择"));
     let select = gtk::Button::with_label(&shell.tr("选择作品"));
     let count = label("");
@@ -150,20 +210,42 @@ pub(super) fn open(shell: Rc<Shell>) {
     let all = gtk::Button::new();
     let mark = gtk::Button::with_label(&shell.tr("标为已读"));
     let remove = gtk::Button::new();
-    remove.add_css_class("destructive-action");
+    remove.add_css_class("park-danger");
     let private = dim_label(&shell.tr("无痕模式下无法更改已读状态"));
     let context = row(6);
     context.append(&cancel);
     context.append(&count);
     context.append(&all);
     selection.append(&context);
-    commands.append(&mark);
-    commands.append(&remove);
-    selection.append(&commands);
-    selection.append(&private);
+    let selection_tools = column(6);
+    append_chip(&commands, &mark);
+    append_chip(&commands, &remove);
+    selection_tools.append(&commands);
+    selection_tools.append(&private);
+    selection_tools.set_visible(false);
+    tools.append(&selection_tools);
     selection.set_visible(false);
     page.body.append(&selection);
+    page.body.append(&tool_scroll);
+
+    // A history selection has a single command. Keep it directly accessible.
+    let compact_commands = column(6);
+    let extra = more_menu(&compact_commands, &shell.tr("更多"));
+    extra.set_visible(false);
+    context.append(&extra);
+    for button in [&mark, &remove] {
+        let menu = extra.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(menu) = menu.upgrade() { menu.popdown(); }
+        });
+    }
+    let empty = column(8);
+    let empty_scroll = gtk::ScrolledWindow::builder().child(&empty)
+        .hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).visible(false).build();
+    page.body.append(&empty_scroll);
     let shelf = Rc::new(Shelf {
+        empty,
+        empty_scroll,
         selecting: Cell::new(false),
         selected: RefCell::default(),
         committing: Cell::new(false),
@@ -172,12 +254,13 @@ pub(super) fn open(shell: Rc<Shell>) {
         mark,
         remove,
         select,
-        origins,
+        navigation: bar,
+        selection_tools,
         selection,
         private,
         shell: shell.clone(),
         scope: page.scope.clone(),
-        favorites: Cell::new(true),
+        favorites: Cell::new(initial_favorites),
         search: search.clone(),
         list: gio::ListStore::new::<BoxedAnyObject>(),
         viewport: gtk::ScrolledWindow::builder()
@@ -191,7 +274,39 @@ pub(super) fn open(shell: Rc<Shell>) {
         pending: RefCell::default(),
         loading: Cell::new(false),
     });
-    shell.library.replace(Rc::downgrade(&shelf));
+    if initial_favorites { shell.library.replace(Rc::downgrade(&shelf)); }
+    let compact = Cell::new(false);
+    let weak = Rc::downgrade(&shelf);
+    let page_view = page.scroll.downgrade();
+    let resize = Rc::new(move || {
+        let (Some(page), Some(shelf)) = (page_view.upgrade(), weak.upgrade()) else { return };
+        let height = page.height();
+        if height <= 0 { return; }
+        // Share the space inside both margins. A hidden selection row can still
+        // report its previous allocation after cancelling a selection.
+        let fixed = if shelf.selection.get_visible() { shelf.selection.height().max(44) + 14 } else { 0 };
+        tool_scroll.set_max_content_height(((height - 36) / 2 - fixed).max(36));
+        let short = height < 440;
+        if compact.replace(short) == short { return; }
+        if !short { extra.popdown(); }
+        for button in [&shelf.mark, &shelf.remove] {
+            if short {
+                if let Some(wrapper) = button.parent().and_downcast::<gtk::FlowBoxChild>() {
+                    wrapper.set_child(gtk::Widget::NONE);
+                    commands.remove(&wrapper);
+                }
+                if initial_favorites { compact_commands.append(button); } else { context.append(button); }
+            } else {
+                if initial_favorites { compact_commands.remove(button); } else { context.remove(button); }
+                append_chip(&commands, button);
+            }
+        }
+        commands.set_visible(!short);
+        extra.set_visible(short && initial_favorites);
+    });
+    let adjust = resize.clone();
+    page.scroll.vadjustment().connect_changed(move |_| adjust());
+    shelf.selection.connect_visible_notify(move |_| resize());
     for (b, enable) in [(&shelf.select, true), (&cancel, false)] {
         let weak = Rc::downgrade(&shelf);
         b.connect_clicked(move |_| {
@@ -287,33 +402,22 @@ pub(super) fn open(shell: Rc<Shell>) {
     page.set_search_focus(move || {
         search.grab_focus();
     });
-    fav_btn.add_css_class("park-tab-active");
-    for (selected, current, other) in [(true, &fav_btn, &hist_btn), (false, &hist_btn, &fav_btn)] {
-        let weak = Rc::downgrade(&shelf);
-        let inactive = other.downgrade();
-        current.connect_clicked(move |b| {
-            let Some(shelf) = weak.upgrade() else { return };
-            if shelf.committing.get() {
-                return;
-            }
-            b.add_css_class("park-tab-active");
-            if let Some(other) = inactive.upgrade() {
-                other.remove_css_class("park-tab-active");
-            }
-            if shelf.favorites.replace(selected) != selected {
-                shelf.selecting.set(false);
-                shelf.selected.borrow_mut().clear();
-                shelf.selection.set_visible(false);
-                shelf.entries.borrow_mut().clear();
-                shelf.matches.borrow_mut().clear();
-                shelf.list.remove_all();
-            }
-            shelf.origins.set_visible(selected && !shelf.selecting.get());
-            shelf.reload();
-        });
-    }
+    // Each tab owns its own stack, query, scroll position and selection.
+    let (current, destination, target) = if initial_favorites {
+        (fav_btn, hist_btn, Tab::History)
+    } else {
+        (hist_btn, fav_btn, Tab::Library)
+    };
     let weak = Rc::downgrade(&shelf);
-    grid.connect_map(move |grid| {
+    destination.connect_clicked(move |_| {
+        current.set_active(true);
+        if let Some(shelf) = weak.upgrade().filter(|s| !s.committing.get()) {
+            shelf.shell.switch_tab(target);
+        }
+    });
+    let weak = Rc::downgrade(&shelf);
+    // Showing the grid again after clearing an empty filter is not a tab change.
+    page.scroll.connect_map(move |_| {
         if let Some(shelf) = weak.upgrade() {
             grid.set_max_columns(grid_columns(&shelf.shell.app, 8));
             if !shelf.favorites.get() && !shelf.loading.get() {
@@ -356,6 +460,10 @@ impl Shelf {
         self.loading.set(true);
         self.viewport.set_sensitive(false);
         self.selection.set_sensitive(false);
+        self.selection_tools.set_sensitive(false);
+        self.empty_scroll.set_visible(false);
+        self.viewport.set_visible(true);
+        self.status.set_visible(true);
         clear(&self.status);
         self.status.append(&dim_label(&self.shell.tr("加载中…")));
         let favorites = self.favorites.get();
@@ -409,8 +517,10 @@ impl Shelf {
                         shelf.filter();
                     }
                     Err(key) => {
-                        clear(&shelf.status);
-                        failure(&shelf.status, &shelf.shell.app, key, move || {
+                        shelf.status.set_visible(false);
+                        shelf.viewport.set_visible(false);
+                        shelf.empty_scroll.set_visible(true);
+                        failure(&shelf.empty, &shelf.shell.app, key, move || {
                             if let Some(shelf) = weak.upgrade() {
                                 shelf.reload();
                             }
@@ -471,7 +581,11 @@ impl Shelf {
         let count = self.matches.borrow().len();
         let filtered = !self.search.text().trim().is_empty();
         self.update_selection();
-        if total > 0 && !self.selecting.get() {
+        clear(&self.empty);
+        self.empty_scroll.set_visible(count == 0);
+        self.viewport.set_visible(count != 0);
+        self.status.set_visible(total > 0 && !self.selecting.get());
+        if self.status.get_visible() {
             let header = row(8);
             let number = if filtered {
                 format!("{count}/{total}")
@@ -513,12 +627,12 @@ impl Shelf {
             } else {
                 "document-open-recent-symbolic"
             };
-            self.status.append(&page_message(icon, &text));
+            self.empty.append(&page_message(icon, &text));
             if favorites && total == 0 {
                 let hint = dim_label(&shell.tr("在作品详情页点“收藏”，作品就会出现在这里"));
                 hint.set_halign(gtk::Align::Center);
                 hint.set_justify(gtk::Justification::Center);
-                self.status.append(&hint);
+                self.empty.append(&hint);
             }
         }
     }
@@ -556,7 +670,10 @@ impl Shelf {
     fn update_selection(&self) {
         let active = self.selecting.get();
         self.selection.set_visible(active);
-        self.origins.set_visible(self.favorites.get() && !active);
+        self.navigation.set_visible(!active);
+        self.navigation.set_sensitive(!self.committing.get());
+        self.selection_tools.set_visible(active);
+        self.selection_tools.set_sensitive(!self.loading.get() && !self.committing.get());
         if !active {
             return;
         }
@@ -608,8 +725,12 @@ impl Shelf {
                 if !ids.contains(&(source.clone(), work.clone())) {
                     return None;
                 }
-                if remove && favorites && preview.len() < 3 {
-                    preview.push(entry.work.title.clone());
+                if remove && preview.len() < 3 {
+                    preview.push(if favorites {
+                        entry.work.title.clone()
+                    } else {
+                        entry.history_label()
+                    });
                 }
                 Some((source, work, entry.work.history_ms))
             })
@@ -627,16 +748,17 @@ impl Shelf {
                 } else {
                     s.tr("删除选中的历史记录？")
                 };
+                if entries.len() > preview.len() {
+                    preview.push("…".into());
+                }
                 let detail = if favorites {
-                    if entries.len() > preview.len() {
-                        preview.push("…".into());
-                    }
                     preview.join("\n")
                 } else {
                     format!(
-                        "{}\n{}",
-                        s.tr("{value0} 部作品").replace("{value0}", &n),
-                        s.tr("从继续阅读与历史中移除，章节的已读状态会保留。")
+                        "{}\n{}\n\n{}",
+                        s.tr("已选 {count}").replace("{count}", &n),
+                        s.tr("从继续阅读与历史中移除，章节的已读状态会保留。"),
+                        preview.join("\n")
                     )
                 };
                 let dlg = gtk::AlertDialog::builder()
@@ -687,7 +809,7 @@ impl Shelf {
                                 Ok(park_ffi::HistoryPosition {
                                     source,
                                     work,
-                                    time_ms: stamp.ok_or("选择已变化，请重新确认。")?,
+                                    time_ms: stamp.ok_or("历史记录已变化，本次未删除。请核对后重试。")?,
                                     chapter_title: None,
                                     page_count: 0,
                                     position: None,
@@ -696,8 +818,10 @@ impl Shelf {
                             .collect::<UiResult<_>>()?;
                         store
                             .remove_history_positions(rows)
-                            .map(|_| ())
-                            .map_err(|_| "批量操作失败，请重试")
+                            .map_err(|error| match error {
+                                park_ffi::StorageError::Conflict => "历史记录已变化，本次未删除。请核对后重试。",
+                                _ => "批量操作失败，请重试",
+                            })
                     }
                 },
                 move |result| {
@@ -708,11 +832,15 @@ impl Shelf {
                         Ok(()) => {
                             shelf.selecting.set(false);
                             shelf.selected.borrow_mut().clear();
-                            shelf.selection.set_visible(false);
+                            shelf.update_selection();
                             s.toast(&s.tr("完成"));
                             shelf.reload();
                         }
                         Err(key) => {
+                            if key == "历史记录已变化，本次未删除。请核对后重试。" {
+                                shelf.selected.borrow_mut().clear();
+                                shelf.reload();
+                            }
                             shelf.update_selection();
                             s.toast(&s.tr(key));
                         }
@@ -848,6 +976,8 @@ impl Shelf {
             let source = work.source.clone();
             let work_id = work.work_id.clone();
             let title = work.title.clone();
+            let shelf = Rc::downgrade(self);
+            let category = work.content_domain.clone();
             Rc::new(move || {
                 if source == "local" {
                     let key = ChapterKey {
@@ -859,6 +989,20 @@ impl Shelf {
                 } else if source == "tavern-session" {
                     tavern::session(s.clone(), work_id.clone(), &title);
                 } else {
+                    if let (Some(shelf), Some(kind @ ("shortvideo" | "aiDrama"))) = (shelf.upgrade(), category.as_deref()) {
+                        let items: Vec<_> = shelf.matches.borrow().iter().filter(|row| row.work.source == source)
+                            .map(|row| {
+                                let mut item = if row.stored.is_object() { row.stored.clone() } else { json!({}) };
+                                item["id"] = json!(row.work.work_id);
+                                item["title"] = json!(row.work.title);
+                                item
+                            }).collect();
+                        if let Some(item) = items.iter().find(|item| item["id"] == work_id).cloned() {
+                            browse::open_from_list(s.clone(), Rc::new(json!({"key":source,"category":kind})),
+                                item, Rc::new(RefCell::new((items, None))));
+                            return;
+                        }
+                    }
                     browse::stored(s.clone(), &source, &work_id);
                 }
             })
@@ -871,42 +1015,41 @@ impl Shelf {
         let card_overlay = gtk::Overlay::new();
         card_overlay.set_child(Some(&open_btn));
 
-        if work.favorite || (!favorites && work.history_ms.is_some()) {
+        let show_category = work.favorite;
+        let show_remove = !favorites && work.history_ms.is_some();
+        if show_category && show_remove {
             let pop = gtk::Popover::new();
             let pop_box = column(2);
             margins(&pop_box, 4);
-            if work.favorite {
-                let (s, id, p) = (
-                    shell.clone(),
-                    (work.source.clone(), work.work_id.clone()),
-                    pop.downgrade(),
+            let (s, id, p) = (
+                shell.clone(),
+                (work.source.clone(), work.work_id.clone()),
+                pop.downgrade(),
+            );
+            let cat_item = button(&shell.tr("分类"), move || {
+                if let Some(p) = p.upgrade() {
+                    p.popdown();
+                }
+                categories::open(s.clone(), Some(id.clone()));
+            });
+            cat_item.add_css_class("flat");
+            cat_item.add_css_class("park-menu-btn");
+            pop_box.append(&cat_item);
+            if let Some(stamp) = work.history_ms {
+                let rem = self.remove_visits(
+                    vec![(work.source.clone(), work.work_id.clone(), stamp)],
+                    false,
                 );
-                let cat_item = button(&shell.tr("分类"), move || {
+                let p = pop.downgrade();
+                rem.connect_clicked(move |_| {
                     if let Some(p) = p.upgrade() {
                         p.popdown();
                     }
-                    categories::open(s.clone(), Some(id.clone()));
                 });
-                cat_item.add_css_class("flat");
-                cat_item.add_css_class("park-menu-btn");
-                pop_box.append(&cat_item);
-            }
-            if !favorites {
-                if let Some(stamp) = work.history_ms {
-                    let rem = self.remove_visits(
-                        vec![(work.source.clone(), work.work_id.clone(), stamp)],
-                        false,
-                    );
-                    let p = pop.downgrade();
-                    rem.connect_clicked(move |_| {
-                        if let Some(p) = p.upgrade() {
-                            p.popdown();
-                        }
-                    });
-                    rem.add_css_class("flat");
-                    rem.add_css_class("park-menu-btn");
-                    pop_box.append(&rem);
-                }
+                rem.add_css_class("flat");
+                rem.add_css_class("park-menu-btn");
+                rem.add_css_class("park-danger");
+                pop_box.append(&rem);
             }
             pop.set_child(Some(&pop_box));
             let more_btn = gtk::MenuButton::builder()
@@ -920,6 +1063,33 @@ impl Shelf {
                 .build();
             more_btn.add_css_class("flat");
             card_overlay.add_overlay(&more_btn);
+        } else if show_category {
+            let (s, id) = (shell.clone(), (work.source.clone(), work.work_id.clone()));
+            let cat_btn = button(&shell.tr("分类"), move || {
+                categories::open(s.clone(), Some(id.clone()));
+            });
+            cat_btn.add_css_class("flat");
+            cat_btn.set_halign(gtk::Align::End);
+            cat_btn.set_valign(gtk::Align::End);
+            cat_btn.set_margin_end(2);
+            cat_btn.set_margin_bottom(2);
+            cat_btn.set_tooltip_text(Some(&shell.tr("分类")));
+            card_overlay.add_overlay(&cat_btn);
+        } else if show_remove {
+            if let Some(stamp) = work.history_ms {
+                let rem = self.remove_visits(
+                    vec![(work.source.clone(), work.work_id.clone(), stamp)],
+                    false,
+                );
+                rem.add_css_class("flat");
+                rem.add_css_class("park-danger");
+                rem.set_halign(gtk::Align::End);
+                rem.set_valign(gtk::Align::End);
+                rem.set_margin_end(2);
+                rem.set_margin_bottom(2);
+                rem.set_tooltip_text(Some(&shell.tr("移除")));
+                card_overlay.add_overlay(&rem);
+            }
         }
         outer.append(&card_overlay);
 
@@ -969,6 +1139,21 @@ impl Shelf {
                         detail
                     );
                 }
+                if !all {
+                    let [(source, work, time)] = rows_to_remove.as_slice() else {
+                        return;
+                    };
+                    let entries = shelf.entries.borrow();
+                    let Some(entry) = entries.iter().find(|entry| {
+                        entry.work.source == *source
+                            && entry.work.work_id == *work
+                            && entry.work.history_ms == Some(*time)
+                    }) else {
+                        s.toast(&s.tr("历史记录已变化，本次未删除。请核对后重试。"));
+                        return;
+                    };
+                    detail = format!("{detail}\n\n{}", entry.history_label());
+                }
                 let dlg = gtk::AlertDialog::builder()
                     .message(s.tr(if all {
                         "清空历史记录？"
@@ -1000,10 +1185,18 @@ impl Shelf {
                             .collect();
                         store
                             .remove_history_positions(entries)
-                            .map_err(|_| "操作失败，请重试")
+                            .map_err(|error| match error {
+                                park_ffi::StorageError::Conflict => "历史记录已变化，本次未删除。请核对后重试。",
+                                _ => "操作失败，请重试",
+                            })
                     },
                     move |result| match result {
-                        Err(key) => s.toast(&s.tr(key)),
+                        Err(key) => {
+                            if key == "历史记录已变化，本次未删除。请核对后重试。" {
+                                shelf.reload();
+                            }
+                            s.toast(&s.tr(key));
+                        }
                         Ok(_) => {
                             s.toast(&s.tr("完成"));
                             shelf.reload();

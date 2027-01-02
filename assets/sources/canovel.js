@@ -83,7 +83,7 @@
     },
     key: 'canovel',
     name: 'CA情色小说',
-    version: '0.0.12', minAppVersion: '0.9.2',
+    version: '0.0.13', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'zh',
@@ -91,7 +91,8 @@
     homepage: HOME,
     domains: ['canovel.com'],
     description: '中文短篇与分篇小说，支持搜索和正文阅读',
-    network: {
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://canovel.com'}],
       mode: 'native',
       vpnHint: true,
       headers: {

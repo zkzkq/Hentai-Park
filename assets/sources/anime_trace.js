@@ -1,8 +1,9 @@
 Park.register({
-  key: 'anime_trace', name: 'AnimeTrace', version: '0.0.4', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'anime_trace', name: 'AnimeTrace', version: '0.0.5', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'anime', homepage: 'https://www.animetrace.com/',
   description: '识别动画与 Galgame 角色及作品；候选结果需核对',
-  domains: ['animetrace.com'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['animetrace.com'], network: {endpoints: [{key: 'primary', origin: 'https://www.animetrace.com'}], vpnHint: true },
   i18n: {
     "zh-Hant": {
       "识别动画与 Galgame 角色及作品；候选结果需核对": "識別動畫與 Galgame 角色及作品；候選結果需核對"

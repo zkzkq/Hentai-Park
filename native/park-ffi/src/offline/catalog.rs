@@ -142,6 +142,48 @@ enum Collection<'a> {
 }
 
 impl ProgressStore {
+    /// The GTK home shelf needs neither chapter arrays nor download records.
+    pub fn recent_work_summaries(
+        &self,
+        domains: &[String],
+        sites: &HashMap<String, String>,
+        request: &crate::Request,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        request.check()?;
+        let db = self.lock()?;
+        let mut query = db.prepare(
+            "WITH sites AS MATERIALIZED (SELECT key,value FROM json_each(?1))
+             SELECT h.source,h.work_id,w.title,w.json,
+                coalesce(s.value,json_extract(CASE WHEN json_valid(w.json) THEN w.json END,'$.contentDomain'),'other') AS domain
+             FROM history h JOIN works w ON w.source=h.source AND w.id=h.work_id
+             LEFT JOIN sites s ON s.key=h.source
+             WHERE domain IN (SELECT value FROM json_each(?2))
+             ORDER BY h.time DESC,h.source,h.work_id LIMIT 20",
+        )?;
+        let mut rows = query.query(params![
+            serde_json::json!(sites).to_string(),
+            serde_json::json!(domains).to_string()
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            request.check()?;
+            let Ok(mut item @ serde_json::Value::Object(_)) =
+                serde_json::from_str(&row.get::<_, String>(3)?)
+            else {
+                continue;
+            };
+            item["source"] = row.get::<_, String>(0)?.into();
+            item["id"] = row.get::<_, String>(1)?.into();
+            let title = row.get::<_, String>(2)?;
+            if !title.is_empty() {
+                item["title"] = title.into();
+            }
+            item["contentDomain"] = row.get::<_, String>(4)?.into();
+            items.push(item);
+        }
+        Ok(items)
+    }
+
     /// GTK binds the stored metadata directly, without a second read per item.
     pub fn library_shelf(
         &self,

@@ -12,7 +12,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -22,7 +21,7 @@ import java.io.ByteArrayInputStream
 import java.net.URI
 import kotlin.coroutines.resume
 
-internal class ManualSiteReader {
+internal class ManualSiteReader(private val retainHomeConfirmation: Boolean = false) {
     internal enum class Decision { DISMISS, REVIEWED, READ_AGAIN }
     internal class Prompt(val page: ManualRead, val answer: CompletableDeferred<Decision>)
     private val queue = Mutex()
@@ -30,6 +29,16 @@ internal class ManualSiteReader {
     private val dismissedAtByOrigin = mutableMapOf<String, Long>()
     var prompt by mutableStateOf<Prompt?>(null)
         private set
+
+    // 仅当前可见书架保留首个只读请求的确认句柄。用户主动确认时不再跑一轮后台验证。
+    private class PendingHome(val source: String, val arguments: String, val result: BrowseResult)
+    private var pendingHome by mutableStateOf<PendingHome?>(null)
+    val hasHomeConfirmation get() = pendingHome != null
+
+    fun clearHomeConfirmation() {
+        pendingHome?.result?.confirmation?.close()
+        pendingHome = null
+    }
 
     private fun originKey(url: String): String? = runCatching {
         verificationHost(url)?.let { "https://$it" }
@@ -46,7 +55,17 @@ internal class ManualSiteReader {
 
     suspend fun homePage(
         context: Context, source: String, arguments: String, interactive: Boolean,
-    ): String = resolve(context, interactive) { deliver ->
+    ): String = resolve(context, interactive, deferHome = { result ->
+        pendingHome = PendingHome(source, arguments, result)
+    }) { deliver ->
+        val saved = pendingHome
+        if (interactive && saved != null && saved.source == source && saved.arguments == arguments &&
+            saved.result.confirmation?.canReadAgain() == true) {
+            pendingHome = null
+            deliver(saved.result)
+            return@resolve
+        }
+        clearHomeConfirmation()
         var page: HomeFeedPage? = null
         try {
             HomeFeedQueue.run({ page?.canRetry() == true }) {
@@ -62,6 +81,7 @@ internal class ManualSiteReader {
 
     private suspend fun resolve(
         context: Context, interactive: Boolean,
+        deferHome: ((BrowseResult) -> Unit)? = null,
         load: suspend ((BrowseResult) -> Unit) -> Unit,
     ): String {
         val startedAt = android.os.SystemClock.elapsedRealtime()
@@ -71,7 +91,13 @@ internal class ManualSiteReader {
             load { result = it }
             result?.content?.let { return it }
             val page = checkNotNull(result?.confirmation)
-            if (!interactive) throw SourceFailure.ConfirmationRequired()
+            if (!interactive) {
+                if (retainHomeConfirmation && deferHome != null && page.canReadAgain()) {
+                    deferHome(checkNotNull(result))
+                    result = null // 由书架接管，重读或离开书架时释放。
+                }
+                throw SourceFailure.ConfirmationRequired()
+            }
             val origin = originKey(page.url())?.let { "${page.confirmationPartition()}:$it" }
             val decision = queue.withLock {
                 if (origin != null) {
@@ -134,8 +160,9 @@ internal fun isLoginCaptchaResource(raw: String): Boolean = runCatching {
 }.getOrDefault(false)
 
 @Composable
-internal fun rememberSiteReader(prefs: ReaderPreferences): ManualSiteReader {
-    val reader = remember { ManualSiteReader() }
+internal fun rememberSiteReader(prefs: ReaderPreferences, retainHomeConfirmation: Boolean = false): ManualSiteReader {
+    val reader = remember(retainHomeConfirmation) { ManualSiteReader(retainHomeConfirmation) }
+    if (retainHomeConfirmation) DisposableEffect(reader) { onDispose { reader.clearHomeConfirmation() } }
     reader.prompt?.let { ask ->
         key(ask) {
             var visiting by remember { mutableStateOf(false) }
@@ -202,6 +229,30 @@ internal fun SourceRetry(source: String, prefs: ReaderPreferences, problem: Sour
     }
 }
 
+internal class VerificationSeed(val agent: String?, val script: String, val cookies: List<SiteCookie>, val headers: Map<String, String>)
+
+internal interface VerificationGrant {
+    fun active(): Boolean
+    fun allows(url: String): Boolean
+    fun seed(): VerificationSeed
+    fun ready(url: String, cookies: List<String>): Boolean
+    fun commit(url: String, cookies: List<String>, agent: String)
+}
+
+internal class LocalVerification(private val session: SiteDocumentSession, private val read: ManualRead?) : VerificationGrant {
+    override fun active() = read?.canReadAgain() != false && session.active()
+    override fun allows(url: String) = session.allows(url)
+    override fun seed(): VerificationSeed {
+        check(active())
+        return VerificationSeed(session.userAgent(), session.verificationReadyScript(), session.forWebview(), session.requestHeaders())
+    }
+    override fun ready(url: String, cookies: List<String>) = active() && session.verificationCookiesReady(url, cookies)
+    override fun commit(url: String, cookies: List<String>, agent: String) {
+        check(active())
+        session.finishVerification(url, cookies, agent)
+    }
+}
+
 @Composable
 internal fun ManualSitePage(
     address: String,
@@ -213,25 +264,65 @@ internal fun ManualSitePage(
     playback: PlaybackConfirmation? = null,
 ) {
     val context = LocalContext.current
+    val single = remember { !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }
+    var window by remember(confirmation) { mutableStateOf<SiteDocumentSession?>(null) }
+    var failed by remember(confirmation) { mutableStateOf(false) }
+    var attempt by remember(confirmation) { mutableIntStateOf(0) }
+    LaunchedEffect(confirmation, attempt) {
+        if (confirmation == null) return@LaunchedEffect
+        var opened: SiteDocumentSession? = null
+        try {
+            sourceCall(context) { _, request -> opened = confirmation.session(request) }
+            window = checkNotNull(opened)
+            awaitCancellation()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        } finally {
+            window = null
+            opened?.close()
+        }
+    }
+    val session = playback?.session ?: window
+    if (failed) {
+        AlertDialog(onDismissRequest = cancel, text = { Text(prefs.tr("站点加载失败，请重试")) },
+            confirmButton = { TextButton(onClick = { failed = false; attempt++ }) { Text(prefs.tr("重试")) } },
+            dismissButton = { TextButton(onClick = cancel) { Text(prefs.tr("取消")) } })
+        return
+    }
+    if (confirmation != null && session == null) return
+    val grant = remember(session, confirmation) { session?.let { LocalVerification(it, confirmation) } }
+    if (single) {
+        val request = remember(address, action, grant) { VerificationRequest(address, action, grant) }
+        InteractiveBrowser(prefs, "", verification = request, done = finish, failed = { cancel() })
+    } else {
+        VerificationPage(address, action, prefs::tr, grant, single = false, cancel, finish)
+    }
+}
+
+@Composable
+internal fun VerificationPage(
+    address: String, action: String, tr: (String) -> String, grant: VerificationGrant?,
+    single: Boolean, cancel: () -> Unit, finish: () -> Unit,
+) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val host = remember(address) { URI(address).host }
-    val supported = remember {
-        WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
-            ((confirmation == null && playback == null) || WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO))
-    }
+    val supported = remember(grant) { grant == null || WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO) }
     var failure by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     var progress by remember { mutableIntStateOf(0) }
     var retry by remember { mutableIntStateOf(0) }
     var profile by remember { mutableStateOf<String?>(null) }
     var web by remember { mutableStateOf<WebView?>(null) }
-    var session by remember { mutableStateOf<SiteDocumentSession?>(null) }
+    var readyScript by remember { mutableStateOf<String?>(null) }
     var committing by remember { mutableStateOf(false) }
     var generation by remember { mutableLongStateOf(0L) }
     var pending by remember { mutableStateOf(false) }
 
     fun allowed(raw: String): Boolean {
-        if (session?.allows(raw) == true) return true
+        if (grant != null) return grant.allows(raw)
         return try {
             val uri = URI(raw)
             uri.scheme.equals("https", true) && uri.host.equals(host, true) &&
@@ -241,24 +332,24 @@ internal fun ManualSitePage(
         }
     }
 
-    LaunchedEffect(web, confirmation, playback, retry) {
+    LaunchedEffect(web, grant, retry) {
         val view = web ?: return@LaunchedEffect
         failure = false
-        if (confirmation == null && playback == null) {
+        loaded = false
+        if (!allowed(address)) {
+            failure = true
+            return@LaunchedEffect
+        }
+        if (grant == null) {
             view.loadUrl(address)
             return@LaunchedEffect
         }
-        var window: SiteDocumentSession? = null
         try {
-            if (confirmation != null) {
-                sourceCall(context) { _, request -> window = confirmation.session(request) }
-            }
-            val grant = checkNotNull(playback?.session ?: window)
-            grant.userAgent()?.let { view.settings.userAgentString = it }
-            val cookies = WebViewCompat.getProfile(view).cookieManager
-            val rows = withContext(Dispatchers.IO) { grant.forWebview() }
-            for ((url, header) in rows) {
-                if (!grant.allows(url) && !allowed(url)) continue
+            val seed = withContext(Dispatchers.IO) { grant.seed() }
+            seed.agent?.let { view.settings.userAgentString = it }
+            val cookies = view.sourceCookieManager()
+            for ((url, header) in seed.cookies) {
+                if (!allowed(url)) continue
                 check(suspendCancellableCoroutine { done ->
                     cookies.setCookie(url, header) { if (done.isActive) done.resume(it) }
                 })
@@ -267,36 +358,34 @@ internal fun ManualSitePage(
                 failure = true
                 return@LaunchedEffect
             }
-            session = grant
-            view.loadUrl(address, grant.requestHeaders())
+            readyScript = seed.script
+            view.loadUrl(address, seed.headers)
             awaitCancellation()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             failure = true
         } finally {
-            session = null
-            window?.close()
+            readyScript = null
         }
     }
 
     fun confirm() {
-        if (confirmation == null && playback == null) {
+        if (grant == null) {
             finish()
             return
         }
         val view = web ?: return
-        val grant = session ?: return
+        val script = readyScript ?: return
         val sameSite = view.url?.takeIf(::allowed) ?: return
-        if (!loaded || failure || committing || confirmation?.canReadAgain() == false || !grant.active()) return
+        if (!loaded || failure || committing || !grant.active()) return
         val document = generation
-        fun current() = web === view && session === grant && generation == document && loaded && !failure &&
+        fun current() = web === view && readyScript == script && generation == document && loaded && !failure &&
             view.url == sameSite && grant.active()
         committing = true
         pending = false
         scope.launch {
             try {
-                val script = grant.verificationReadyScript()
                 val deadline = android.os.SystemClock.elapsedRealtime() + 4000
                 var stable = false
                 var cookieInfo: List<String>
@@ -313,7 +402,7 @@ internal fun ManualSitePage(
                         return@launch
                     }
                     cookieInfo = view.siteSessionCookies(sameSite)
-                    val available = grant.verificationCookiesReady(sameSite, cookieInfo)
+                    val available = grant.ready(sameSite, cookieInfo)
                     if (!current()) return@launch
                     if (android.os.SystemClock.elapsedRealtime() >= deadline) {
                         pending = true
@@ -325,7 +414,7 @@ internal fun ManualSitePage(
                 }
                 val userAgent = view.settings.userAgentString
                 if (current()) {
-                    withContext(Dispatchers.IO) { grant.finishVerification(sameSite, cookieInfo, userAgent) }
+                    withContext(Dispatchers.IO) { grant.commit(sameSite, cookieInfo, userAgent) }
                     if (current()) finish()
                 }
             } catch (e: CancellationException) {
@@ -354,10 +443,12 @@ internal fun ManualSitePage(
                         .padding(horizontal = ParkGap.xs),
                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 ) {
-                    ParkBackButton(prefs, onClick = ::navigateBack)
+                    IconButton(onClick = ::navigateBack) {
+                        Icon(androidx.compose.ui.res.painterResource(R.drawable.back_action), tr("返回"))
+                    }
                     Column(Modifier.weight(1f).padding(horizontal = ParkGap.xs)) {
                         Text(
-                            prefs.tr("去确认"),
+                            tr("去确认"),
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -374,9 +465,9 @@ internal fun ManualSitePage(
                         enabled = !committing && supported,
                         onClick = { if (failure) { failure = false; retry++ } else web?.reload() },
                     ) {
-                        Icon(androidx.compose.ui.res.painterResource(R.drawable.refresh_action), prefs.tr("刷新"))
+                        Icon(androidx.compose.ui.res.painterResource(R.drawable.refresh_action), tr("刷新"))
                     }
-                    Button(
+                    ParkButton(
                         enabled = loaded && !failure && !committing,
                         onClick = ::confirm,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -385,7 +476,7 @@ internal fun ManualSitePage(
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                             Spacer(Modifier.width(6.dp))
                         }
-                        Text(prefs.tr(action))
+                        Text(tr(action))
                     }
                 }
 
@@ -401,7 +492,7 @@ internal fun ManualSitePage(
                 // Verification guidance / pending banner
                 Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = prefs.tr(if (pending) "站点验证暂未完成" else "请在站点页面中完成确认后继续"),
+                        text = tr(if (pending) "站点验证暂未完成" else "请在站点页面中完成确认后继续"),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(horizontal = ParkGap.page, vertical = 10.dp),
                     )
@@ -410,9 +501,9 @@ internal fun ManualSitePage(
                 if (!supported || failure) {
                     Box(Modifier.weight(1f).fillMaxWidth().padding(ParkGap.page), contentAlignment = androidx.compose.ui.Alignment.Center) {
                         if (!supported) {
-                            Text(prefs.tr("当前设备无法隔离此站点的浏览器会话"))
+                            Text(tr("当前设备无法隔离此站点的浏览器会话"))
                         } else {
-                            Failure("站点加载失败，请重试", prefs::tr) {
+                            Failure("站点加载失败，请重试", tr) {
                                 failure = false
                                 retry++
                             }
@@ -421,16 +512,16 @@ internal fun ManualSitePage(
                 } else key(retry) {
                     AndroidView(
                         factory = {
-                            WebView(it).apply {
+                            (if (single) SingleProfileWebView(it) else WebView(it)).apply {
                                 try {
-                                    profile = PlayerProfiles.open(this, siteConfirmation = true)
+                                    if (!single) profile = PlayerProfiles.open(this, siteConfirmation = true)
                                     settings.javaScriptEnabled = true
                                     settings.domStorageEnabled = true
                                     settings.allowFileAccess = false
                                     settings.allowContentAccess = false
                                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     settings.setSupportMultipleWindows(true)
-                                    WebViewCompat.getProfile(this).cookieManager.setAcceptThirdPartyCookies(this, false)
+                                    sourceCookieManager().setAcceptThirdPartyCookies(this, false)
                                     setDownloadListener { _, _, _, _, _ -> }
                                     webChromeClient = object : WebChromeClient() {
                                         override fun onPermissionRequest(request: PermissionRequest) = request.deny()

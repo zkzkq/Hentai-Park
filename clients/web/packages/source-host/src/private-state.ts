@@ -51,7 +51,13 @@ export function validateSourceSettings(manifest: PluginManifest, value: unknown)
   siteRequestHeaders(value as Record<string, unknown>);
   for (const [key, selected] of Object.entries(value)) {
     const declaration = manifest.settings?.find(item => item.key === key);
+    if (!declaration && manifest.network?.legacySetting===key && typeof selected==='string' &&
+        manifest.network.endpoints?.some(e=>e.origin==='https://'+selected)) continue;
     if (!declaration) throw invalid('unknown source setting');
+    if (key==='siteEndpointOrder' && manifest.network?.endpoints && selected!=='') {
+      if (typeof selected!=='string' || !/^[a-zA-Z0-9_-]{1,64}(,[a-zA-Z0-9_-]{1,64}){0,15}$/.test(selected))
+        throw invalid('invalid route order');
+    }
     const choices = declaration.values ?? declaration.options;
     const scalar = (item: unknown) => typeof item === 'string' && item.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(item)
       || typeof item === 'number' && Number.isFinite(item) || typeof item === 'boolean';

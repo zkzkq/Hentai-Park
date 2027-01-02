@@ -32,9 +32,12 @@ impl Chrome {
         body.add_controller(motion);
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let t = activity.clone();
+        let (t, bar) = (activity.clone(), panel.downgrade());
         keys.connect_key_pressed(move |_, _, _, _| {
             t.set(Instant::now());
+            if let Some(bar) = bar.upgrade() {
+                bar.set_visible(true);
+            }
             glib::Propagation::Proceed
         });
         body.add_controller(keys);
@@ -49,7 +52,7 @@ impl Chrome {
         }
     }
 
-    pub(super) fn update(&self, playing: bool) {
+    pub(super) fn set_fullscreen(&self, full: bool) {
         let (Some(stage), Some(body), Some(panel)) = (
             self.stage.upgrade(),
             self.body.upgrade(),
@@ -57,30 +60,37 @@ impl Chrome {
         ) else {
             return;
         };
-        let Some(window) = stage.root().and_downcast::<gtk::Window>() else {
+        if self.overlay.replace(full) == full {
+            return;
+        }
+        self.activity.set(Instant::now());
+        if full {
+            body.remove(&panel);
+            panel.set_valign(gtk::Align::End);
+            panel.add_css_class("osd");
+            stage.add_overlay(&panel);
+            if let Some(picture) = self.picture.upgrade() {
+                picture.grab_focus();
+            }
+        } else {
+            stage.remove_overlay(&panel);
+            panel.remove_css_class("osd");
+            panel.set_valign(gtk::Align::Fill);
+            body.append(&panel);
+        }
+        panel.set_visible(true);
+    }
+
+    pub(super) fn update_visibility(&self, playing: bool) {
+        if !self.overlay.get() {
+            return;
+        }
+        let Some(panel) = self.panel.upgrade() else {
             return;
         };
-        let full = window.is_fullscreen();
-        if self.overlay.replace(full) != full {
-            self.activity.set(Instant::now());
-            if full {
-                body.remove(&panel);
-                panel.set_valign(gtk::Align::End);
-                panel.add_css_class("osd");
-                stage.add_overlay(&panel);
-                if let Some(picture) = self.picture.upgrade() {
-                    picture.grab_focus();
-                }
-            } else {
-                stage.remove_overlay(&panel);
-                panel.remove_css_class("osd");
-                panel.set_valign(gtk::Align::Fill);
-                body.append(&panel);
-            }
-        }
         if !playing || self.hover.contains_pointer() || panel.focus_child().is_some() {
             self.activity.set(Instant::now());
         }
-        panel.set_visible(!full || self.activity.get().elapsed() < Duration::from_secs(3));
+        panel.set_visible(self.activity.get().elapsed() < Duration::from_secs(3));
     }
 }

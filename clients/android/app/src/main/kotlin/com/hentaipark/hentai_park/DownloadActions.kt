@@ -77,8 +77,7 @@ internal fun DownloadChapterPicker(store: ProgressStore, work: LibraryWork, pref
         } catch (_: StorageException) { failure = "下载记录恢复失败" }
     }
     if (chapters == null && failure == null) return
-    ModalBottomSheet(onDismissRequest = { if (!deleting) dismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    AdaptiveSheet(onDismiss = { if (!deleting) dismiss() }, prefs = prefs) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).navigationBarsPadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ParkBarTitle(prefs.tr(if (work.media == "video") "下载的分集" else "下载的章节"))

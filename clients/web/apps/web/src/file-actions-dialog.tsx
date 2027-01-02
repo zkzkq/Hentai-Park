@@ -46,7 +46,7 @@ export function FileActionsDialog({ label, loadFile, shareLabel, close }: {
   return <dialog ref={dialog} aria-label={label} onClose={close}>
     <h2>{label}</h2>
     {error ? <p role="alert">{t('操作失败，请重试')}
-      {!file && <button type="button" onClick={() => setAttempt(value => value + 1)}>{t('重试')}</button>}
+      {!file && <button type="button" className="chip" onClick={() => setAttempt(value => value + 1)}>{t('重试')}</button>}
     </p> : null}
     {file && (!canShare || error) && <p>{t('保存文件后，可从系统下载列表分享。')}</p>}
     <div className="action-row">

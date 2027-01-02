@@ -75,7 +75,7 @@ private extension View {
             } catch { if !Task.isCancelled { message = "加载失败"; rows = nil } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .parkFavoritesChanged)) { _ in revision += 1 }
-        .sheet(isPresented: $editing) {
+        .parkSheet(isPresented: $editing) {
             VStack(alignment: .leading, spacing: 16) {
                 Text(tr(target == nil ? "新建分类" : "重命名分类")).font(.headline)
                 TextField(tr("分类"), text: $draft).textFieldStyle(.roundedBorder).onSubmit(save)
@@ -156,7 +156,7 @@ private extension View {
                     Button(tr("复制")) { apply(site, choice, remove: false) }
                     Button(tr("迁移")) { apply(site, choice, remove: true) }
                 }
-                Button(tr("返回")) { self.choice = nil; failed = false }
+                ParkBackButton(label: tr("返回")) { self.choice = nil; failed = false }
             } else if let site {
                 Text(site.name ?? site.key)
                 HStack {
@@ -168,6 +168,7 @@ private extension View {
                     }.buttonStyle(ParkCircleGlassButtonStyle())
                         .disabled(term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .parkGlassGroup()
                 if let results {
                     if results.isEmpty { Text(tr("没有找到")) }
                     List(results) { row in
@@ -178,7 +179,7 @@ private extension View {
                         }.buttonStyle(.plain)
                     }.parkPageSurface()
                 }
-                Button(tr("返回")) { self.site = nil; results = nil; failed = false }
+                ParkBackButton(label: tr("返回")) { self.site = nil; results = nil; failed = false }
             } else if let sites {
                 if sites.isEmpty { Text(tr("没有找到")) }
                 List(sites) { target in Button(target.name ?? target.key) {
@@ -263,7 +264,10 @@ private extension View {
     @Published private(set) var sourceNames: [String: String] = [:]
     @Published private(set) var selected: String?
     @Published private(set) var failed = false
-    @Published var query = ""
+    @Published private(set) var visit = SiteShelfVisit()
+    @Published var query = "" {
+        didSet { if query != oldValue { visit.filterChanged() } }
+    }
     @Published var revision = 0
     @Published var refresh = 0
 
@@ -273,6 +277,13 @@ private extension View {
         guard selected != key else { return }
         query = ""
         selected = key
+        visit = SiteShelfVisit()
+    }
+
+    func accountChanged(_ source: String) {
+        guard selected == source else { return }
+        query = ""
+        visit = SiteShelfVisit()
     }
 
     func load(_ session: ProgressSession, library: SourceLibrary) async {
@@ -282,6 +293,9 @@ private extension View {
             sourceNames = Dictionary(result.map { ($0.key, $0.name ?? $0.key) }, uniquingKeysWith: { first, _ in first })
             sites = result.filter { $0.searchEnabled && $0.favorites }
             if site == nil { select(nil) }
+            if let site, !site.favoriteFolders, visit.folder != nil {
+                visit = SiteShelfVisit()
+            }
             failed = false
         } catch { if !Task.isCancelled { failed = true } }
     }
@@ -326,6 +340,7 @@ private extension View {
     @ScaledMetric(relativeTo: .subheadline) private var titleHeight: CGFloat = 36
     @State private var expanded: LibraryWorkID?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.parkSeedColor) private var seedColor
 
     @Environment(\.blurCovers) private var blurCovers
 
@@ -398,7 +413,7 @@ private extension View {
                                             .font(.caption2.weight(.semibold).monospacedDigit())
                                             .lineLimit(1)
                                             .minimumScaleFactor(0.75)
-                                            .foregroundColor(ParkPalette.onAccent(scheme))
+                                            .foregroundColor(ParkPalette.onAccent(scheme, seed: seedColor))
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 3)
                                             .background(Capsule().fill(ParkPalette.defaultAccent(scheme)))
@@ -478,7 +493,7 @@ private extension View {
                             if options.display.badgeUnread, let info, !info.oneShot, info.unread > 0 {
                                 Text(String(info.unread))
                                     .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundColor(ParkPalette.onAccent(scheme))
+                                    .foregroundColor(ParkPalette.onAccent(scheme, seed: seedColor))
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(Capsule().fill(ParkPalette.defaultAccent(scheme)))
@@ -520,6 +535,7 @@ private extension View {
                     Divider().background(ParkPalette.outlineVariant(scheme))
                 }
             }
+            .background(LibraryRowMarker(area: .favorites, id: work.libraryID))
             .accessibilityElement(children: .contain)
             .contextMenu {
                 Toggle(isOn: Binding(get: { options.selected.contains(work.libraryID) },
@@ -536,10 +552,10 @@ private extension View {
 
 enum DownloadTileAction: Equatable {
     case resume(String), details, unavailable
-    static func resolve(grid: Bool, cover: Bool, canShowDetail: Bool, canRead: Bool,
+    static func resolve(cover: Bool, canShowDetail: Bool, canRead: Bool,
                         saved: String?, chapters: [String]) -> Self {
-        if grid == cover {
-            guard canRead, let first = chapters.first else { return .unavailable }
+        if !cover || !canShowDetail {
+            guard canRead, let first = chapters.first else { return canShowDetail ? .details : .unavailable }
             if let saved, chapters.contains(saved) { return .resume(saved) }
             return .resume(first)
         }
@@ -629,13 +645,20 @@ enum DownloadTileAction: Equatable {
     let tr: (String) -> String
 
     @ViewBuilder func body(content: Content) -> some View {
-        if work.pendingDeletion != nil || selection.busy {
+        if work.pendingDeletion != nil || selection.busy || selection.selecting {
             content
-        } else if grid, !selection.selecting {
-            content.simultaneousGesture(LongPressGesture().onEnded { _ in select() })
-                .accessibilityAction(named: Text(tr("批量选择"))) { select() }
         } else {
-            content.modifier(DownloadRowSelectionMenu(enabled: !grid, work: work, selection: selection, tr: tr))
+            #if os(macOS)
+            content.modifier(DownloadRowSelectionMenu(enabled: true, work: work, selection: selection, tr: tr))
+                .accessibilityAction(named: Text(tr("批量选择"))) { select() }
+            #else
+            if grid {
+                content.simultaneousGesture(LongPressGesture().onEnded { _ in select() })
+                    .accessibilityAction(named: Text(tr("批量选择"))) { select() }
+            } else {
+                content.modifier(DownloadRowSelectionMenu(enabled: true, work: work, selection: selection, tr: tr))
+            }
+            #endif
         }
     }
 
@@ -667,6 +690,7 @@ enum DownloadTileAction: Equatable {
     let incognito: Bool
     let tr: (String) -> String
     var locale: String = "en"
+    let updates: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var panel: Panel?
     @State private var draft = ShelfPreferences()
@@ -710,57 +734,11 @@ enum DownloadTileAction: Equatable {
                 selectionBar
             } else {
                 if needsTools {
-                    HStack(spacing: ParkGap.s) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.footnote)
-                                .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
-                            TextField(tr(origin.site == nil ? "搜索" : "搜索已加载的收藏"), text: search)
-                                .textFieldStyle(.plain)
-                                .accessibilityIdentifier("shelf-search")
-                                .id(origin.selected)
-                            if !search.wrappedValue.isEmpty {
-                                Button {
-                                    search.wrappedValue = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(ParkPalette.onSurfaceVariant(scheme))
-                                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(tr("清空"))
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(Capsule().fill(ParkPalette.surfaceHigh(scheme)))
-
-                        Button {
-                            let next = !options.grid
-                            ParkHaptics.selection()
-                            working = true
-                            Task {
-                                defer { working = false }
-                                do { try await session.setShelfGrid(next); options.grid = next; failed = false }
-                                catch { failed = true }
-                            }
-                        } label: {
-                            Image(systemName: options.grid ? "list.bullet" : "square.grid.2x2")
-                        }
-                        .buttonStyle(ParkCircleGlassButtonStyle(size: 36))
-                        .accessibilityLabel(tr(options.grid ? "切换为列表" : "切换为网格"))
-
-                        if origin.site == nil {
-                            localActions
-                        } else {
-                            Button { origin.refresh += 1 } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .buttonStyle(ParkCircleGlassButtonStyle(size: 36))
-                            .accessibilityLabel(tr("刷新"))
-                        }
-                    }
-                    .padding(.horizontal, ParkGap.page)
+                    searchToolbar
+                        .parkGlassGroup(spacing: ParkGap.s)
+                        .padding(.horizontal, ParkGap.page)
+                } else {
+                    updatesButton.padding(.horizontal, ParkGap.page)
                 }
 
                 if !origin.sites.isEmpty || origin.failed {
@@ -823,7 +801,7 @@ enum DownloadTileAction: Equatable {
             options.selected.formIntersection(ids)
             if options.selected.isEmpty, !working, case .categories? = panel { panel = nil }
         }
-        .sheet(item: $panel) { sheet in
+        .parkSheet(item: $panel) { sheet in
             switch sheet {
             case .filters: filterPanel
             case .categories: categoryPanel
@@ -878,15 +856,77 @@ enum DownloadTileAction: Equatable {
                         removal = Set(targets.map(\.libraryID))
                         removing = !removal.isEmpty
                     } label: { Label(tr("取消收藏"), systemImage: "trash") }
-                } label: { Label(tr("更多"), systemImage: "ellipsis").labelStyle(.iconOnly) }
+                } label: { Label(tr("更多"), systemImage: "ellipsis").labelStyle(.titleAndIcon) }
             }
             .buttonStyle(ParkGlassPillButtonStyle())
+            .parkGlassGroup(spacing: ParkGap.s)
             .disabled(count == 0)
             if incognito {
                 Text(tr("无痕模式下无法更改已读状态")).font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, ParkGap.page)
+    }
+
+    private var lookup: some View {
+        HStack(spacing: ParkGap.s) {
+            ParkSearchCapsule(text: search, placeholder: tr(origin.site == nil ? "搜索" : "搜索已加载的收藏"),
+                              clearLabel: tr("清空"), accessibilityID: "shelf-search") {}
+                .id(origin.selected)
+                .frame(minWidth: 144)
+            if origin.site == nil { updatesButton }
+        }
+    }
+
+    @ViewBuilder private var shelfActions: some View {
+        Button {
+            let next = !options.grid
+            ParkHaptics.selection()
+            working = true
+            Task {
+                defer { working = false }
+                do { try await session.setShelfGrid(next); options.grid = next; failed = false }
+                catch { failed = true }
+            }
+        } label: {
+            Image(systemName: options.grid ? "list.bullet" : "square.grid.2x2")
+        }
+        .buttonStyle(ParkCircleGlassButtonStyle(size: 36))
+        .accessibilityLabel(tr(options.grid ? "切换为列表" : "切换为网格"))
+
+        if origin.site == nil {
+            localActions
+        } else {
+            Button { origin.refresh += 1 } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(ParkCircleGlassButtonStyle(size: 36))
+            .accessibilityLabel(tr("刷新"))
+        }
+    }
+
+    @ViewBuilder private var searchToolbar: some View {
+        if #available(iOS 16, macOS 13, *) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ParkGap.s) { lookup; shelfActions }
+                VStack(alignment: .trailing, spacing: ParkGap.xs) {
+                    lookup
+                    HStack(spacing: ParkGap.s) { shelfActions }
+                }
+            }
+        } else {
+            VStack(alignment: .trailing, spacing: ParkGap.xs) {
+                lookup
+                HStack(spacing: ParkGap.s) { shelfActions }
+            }
+        }
+    }
+
+    private var updatesButton: some View {
+        Button(tr("近期更新"), action: updates)
+            .font(.subheadline.weight(.medium))
+            .frame(minHeight: 44)
+            .accessibilityIdentifier("favorite-updates")
     }
 
     @ViewBuilder private var localActions: some View {
@@ -897,11 +937,8 @@ enum DownloadTileAction: Equatable {
             Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 .font(.subheadline)
                 .foregroundColor(hasActiveFilters ? .accentColor : ParkPalette.onSurface(scheme))
-                .frame(width: 36, height: 36)
-                .background(Circle().fill(hasActiveFilters ? Color.accentColor.opacity(0.15) : ParkPalette.surfaceHigh(scheme)))
         }
-        .buttonStyle(.plain)
-        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        .buttonStyle(ParkCircleGlassButtonStyle(size: 36))
         .accessibilityLabel(tr("筛选与排序"))
 
         Button {
@@ -948,9 +985,11 @@ enum DownloadTileAction: Equatable {
                     Text(tr("自动")).tag(0)
                     ForEach([2,3,4], id: \.self) { Text(String($0)).tag($0) }
                 }
-                Toggle(tr("站点图标"), isOn: $draft.badgeSource)
-                Toggle(tr("未读数徽标"), isOn: $draft.badgeUnread)
-                Toggle(tr("已下载徽标"), isOn: $draft.badgeDownloaded)
+                Toggle(tr("显示来源站点"), isOn: $draft.badgeSource)
+                Toggle(tr("显示未读章节数"), isOn: $draft.badgeUnread)
+                Toggle(tr("显示已下载标记"), isOn: $draft.badgeDownloaded)
+                Text(tr("只下载了部分章节的作品也会显示此标记。")).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if failed { Text(tr("保存失败，请重试")) }
             HStack {

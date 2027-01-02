@@ -53,7 +53,7 @@ Park.register({
   },
   key: 'nhentai',
   name: 'nhentai',
-  version: '0.0.15', minAppVersion: '0.10.5',
+  version: '0.0.16', minAppVersion: '0.10.5',
   type: 'comic',
   category: 'doujin',
   color: '#ED2553',
@@ -65,7 +65,8 @@ Park.register({
   idPattern: '^(?:nh)?(\\d{1,7})$',
   idExample: '177013',
   imageHeaders: { Referer: 'https://nhentai.net/' },
-  network: { vpnHint: true, headers: { Accept: 'application/json' } },
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://nhentai.net'}], vpnHint: true, headers: { Accept: 'application/json' } },
 
   settings: [
     {

@@ -92,11 +92,19 @@ async fn mount(
     stage.set_child(Some(&view));
     stage.set_vexpand(true);
     layout.append(&stage);
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
+    let bar = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .row_spacing(4)
+        .column_spacing(6)
+        .min_children_per_line(1)
+        .max_children_per_line(4)
         .build();
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let add_action = |action: &gtk::Widget| {
+        bar.insert(action, -1);
+        if let Some(child) = action.parent().and_downcast::<gtk::FlowBoxChild>() {
+            child.set_focusable(false);
+        }
+    };
     let pad = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let toggle = gtk::ToggleButton::with_label(&app.tr("显示虚拟按键"));
     pad.set_visible(false);
@@ -110,7 +118,7 @@ async fn mount(
             "显示虚拟按键"
         }));
     });
-    bar.append(&toggle);
+    add_action(toggle.upcast_ref());
     let overlay = gtk::ScrolledWindow::builder()
         .child(&pad)
         .vscrollbar_policy(gtk::PolicyType::Never)
@@ -133,7 +141,7 @@ async fn mount(
             }
         }
     });
-    bar.append(&full);
+    add_action(full.upcast_ref());
     let origin = url.origin().ascii_serialization();
     let ctrl = Rc::new(Cell::new(false));
     for (caption, key) in [
@@ -148,7 +156,17 @@ async fn mount(
         ("Ctrl", "Control"),
     ] {
         let b = gtk::Button::with_label(caption);
-        b.set_focusable(false);
+        b.set_focus_on_click(false);
+        b.set_size_request(44, 44);
+        let label = match key {
+            "ArrowLeft" => app.tr("左"),
+            "ArrowRight" => app.tr("右"),
+            "ArrowUp" => app.tr("上"),
+            "ArrowDown" => app.tr("下"),
+            _ => caption.to_string(),
+        };
+        b.update_property(&[gtk::accessible::Property::Label(&label)]);
+        b.set_tooltip_text(Some(&label));
         let click = gtk::GestureClick::new();
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let (v, o) = (view.downgrade(), origin.clone());
@@ -168,10 +186,43 @@ async fn mount(
                 if(location.origin===origin)(document.activeElement||document.body).dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{key,code:key==='Control'?'ControlLeft':key.length===1?'Key'+key.toUpperCase():key,ctrlKey:ctrl,bubbles:true,cancelable:true}));return 'ok'"#,&params).await;
             });
         });
+        let keyboard = gtk::EventControllerKey::new();
+        keyboard.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let down = fire.clone();
+        keyboard.connect_key_pressed(move |_, k, _, _| {
+            if matches!(k, gtk::gdk::Key::space | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+                down(true);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        let up = fire.clone();
+        keyboard.connect_key_released(move |_, k, _, _| {
+            if matches!(k, gtk::gdk::Key::space | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+                up(false);
+            }
+        });
+        let lost = fire.clone();
+        b.connect_has_focus_notify(move |b| { if !b.has_focus() { lost(false); } });
+        b.add_controller(keyboard);
+        // GTK can emit clicked after the gesture release. Only replay activations
+        // that did not already dispatch their physical press and release.
+        let pointer = Rc::new(Cell::new(false));
+        let tracking = pointer.clone();
         let press = fire.clone();
-        click.connect_pressed(move |_, _, _, _| press(true));
+        click.connect_pressed(move |_, _, _, _| {
+            tracking.set(true);
+            press(true);
+        });
         let release = fire.clone();
-        click.connect_released(move |_, _, _, _| release(false));
+        let tracking = pointer.clone();
+        let finish = Rc::new(move || {
+            release(false);
+            let tracking = tracking.clone();
+            glib::idle_add_local_once(move || tracking.set(false));
+        });
+        let up = finish.clone();
+        click.connect_released(move |_, _, _, _| up());
         let hide = fire.clone();
         b.connect_unmap(move |_| hide(false));
         let blur = fire.clone();
@@ -180,7 +231,14 @@ async fn mount(
                 blur(false);
             }
         });
-        click.connect_cancel(move |_, _| fire(false));
+        // Accessible activation does not necessarily produce a key or pointer event.
+        let activate = fire.clone();
+        b.connect_clicked(move |_| {
+            if pointer.get() { return; }
+            activate(true);
+            activate(false);
+        });
+        click.connect_cancel(move |_, _| finish());
         b.add_controller(click);
         pad.append(&b);
     }
@@ -215,10 +273,9 @@ async fn mount(
                 row.set_sensitive(true);
             });
         });
-        bar.append(&b);
+        add_action(b.upcast_ref());
     }
-    scroll.set_child(Some(&bar));
-    layout.append(&scroll);
+    layout.append(&bar);
     window.set_child(Some(&layout));
     let weak = view.downgrade();
     window.connect_close_request(move |_| {

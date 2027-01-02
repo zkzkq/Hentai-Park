@@ -14,25 +14,28 @@ internal static class SiteInteractionDialog
         var sources = AppHost.Instance.Sources;
         using var scope = new CancellationTokenSource();
         var controls = new StackPanel { Spacing = 10 };
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        var body = new StackPanel { Spacing = 12 };
-        body.Children.Add(new TextBlock { Text = L.Tr("使用当前登录账号，保存到原站用于表达喜好"), TextWrapping = TextWrapping.Wrap });
+        var progress = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
+        var status = new TextBlock { FontFamily = Park.App.Theme.ParkTheme.SansFont, Foreground = Park.App.Theme.ParkTheme.Current.OnSurfaceVariant, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => status.Visibility = string.IsNullOrWhiteSpace(status.Text) ? Visibility.Collapsed : Visibility.Visible);
+        var body = Park.App.Theme.ParkKit.Form(root);
+        body.Children.Add(new TextBlock { Text = L.Tr("使用当前登录账号，保存到原站用于表达喜好"), FontFamily = Park.App.Theme.ParkTheme.SansFont, FontSize = 12.5, Foreground = Park.App.Theme.ParkTheme.Current.OnSurfaceVariant, TextWrapping = TextWrapping.Wrap });
         var target = (sources.GetSource(work.Source)?.Manifest.Name ?? work.Source) + " · " + work.Title;
-        body.Children.Add(new TextBlock { Text = target, TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(new TextBlock { Text = target, FontFamily = Park.App.Theme.ParkTheme.SansFont, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(progress);
         body.Children.Add(controls);
         body.Children.Add(status);
-        var dialog = new ContentDialog { XamlRoot = root, Title = L.Tr("原站互动"), Content = body, CloseButtonText = L.Tr("关闭") };
+        var dialog = Park.App.Theme.ParkKit.CreateDialog(root, L.Tr("原站互动"), new ScrollViewer { Content = body, MaxHeight = 460 }, close: L.Tr("关闭"));
         bool writing = false;
         dialog.Closing += (_, e) => e.Cancel = writing;
 
         void Confirm(FrameworkElement anchor, string action, JsonObject request)
         {
-            var panel = new StackPanel { Spacing = 8, Padding = new Thickness(8) };
-            panel.Children.Add(new TextBlock { Text = action + " · " + target, TextWrapping = TextWrapping.Wrap });
-            var submit = new Button { Content = L.Tr("确定") };
-            var cancel = new Button { Content = L.Tr("取消") };
-            panel.Children.Add(cancel);
-            panel.Children.Add(submit);
+            var panel = new StackPanel { Spacing = 10, Padding = new Thickness(4), MaxWidth = 340 };
+            panel.Children.Add(new TextBlock { Text = action + " · " + target, FontFamily = Park.App.Theme.ParkTheme.SansFont, TextWrapping = TextWrapping.Wrap });
+            var submit = Park.App.Theme.ParkKit.PrimaryButton(L.Tr("确定"));
+            var cancel = Park.App.Theme.ParkKit.TonalButton(L.Tr("取消"));
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right, Children = { cancel, submit } };
+            panel.Children.Add(btnRow);
             var flyout = new Flyout { Content = panel };
             cancel.Click += (_, _) => flyout.Hide();
             submit.Click += async (_, _) =>
@@ -47,6 +50,7 @@ internal static class SiteInteractionDialog
         async Task LoadAsync(JsonObject action)
         {
             controls.IsHitTestVisible = false;
+            progress.Visibility = Visibility.Visible;
             writing = action.Count != 0;
             try
             {
@@ -59,7 +63,7 @@ internal static class SiteInteractionDialog
                     if (row.Type == "rating")
                     {
                         var ratings = Enumerable.Range(1, 10).Select(n => n / 2.0).ToList();
-                        var picker = new ComboBox { Header = label, ItemsSource = ratings, SelectedItem = row.Rating, PlaceholderText = L.Tr("原站未提供个人评分") };
+                        var picker = new ComboBox { Header = label, ItemsSource = ratings, SelectedItem = row.Rating, PlaceholderText = L.Tr("原站未提供个人评分"), HorizontalAlignment = HorizontalAlignment.Stretch };
                         picker.SelectionChanged += (_, _) =>
                         {
                             if (writing || picker.SelectedItem is not double value || value == row.Rating) return;
@@ -70,7 +74,7 @@ internal static class SiteInteractionDialog
                     }
                     else
                     {
-                        var toggle = new CheckBox { Content = label, IsChecked = row.Enabled, IsEnabled = row.CanUnset || row.Enabled != true };
+                        var toggle = new CheckBox { Content = label, IsChecked = row.Enabled, IsEnabled = row.CanUnset || row.Enabled != true, MinWidth = 0 };
                         toggle.Click += (_, _) =>
                         {
                             if (writing) return;
@@ -92,11 +96,11 @@ internal static class SiteInteractionDialog
                 status.Text = ex is SourceError se && sources.GetSource(work.Source) is {} record
                     ? L.TranslatePlugin(record.Manifest.I18n, se.RawMessage, se.Params) : L.Tr("操作失败，请重试");
                 controls.Children.Clear();
-                var retry = new Button { Content = L.Tr("重试") };
+                var retry = Park.App.Theme.ParkKit.TonalButton(L.Tr("重试"), "\uE72C");
                 retry.Click += async (_, _) => await LoadAsync(new JsonObject());
                 controls.Children.Add(retry);
             }
-            finally { writing = false; controls.IsHitTestVisible = true; }
+            finally { writing = false; progress.Visibility = Visibility.Collapsed; controls.IsHitTestVisible = true; }
         }
 
         var read = LoadAsync(new JsonObject());

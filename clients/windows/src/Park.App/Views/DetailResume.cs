@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Park.App.Controls;
 using Park.App.Services;
 using Park.App.Shell;
 using Park.Core.Models;
@@ -23,7 +24,8 @@ internal sealed class DetailResume
     internal event Action? Failed;
 
     internal DetailResume(FrameworkElement owner, MainWindow window, WorkDetail detail,
-        HistoryEntry? history, IReadOnlyDictionary<string, ChapterProgressSnapshot> chapters)
+        HistoryEntry? history, IReadOnlyDictionary<string, ChapterProgressSnapshot> chapters,
+        FrameworkElement? lifecycleRoot = null)
     {
         this.owner = owner;
         this.window = window;
@@ -31,16 +33,23 @@ internal sealed class DetailResume
         this.history = history;
         this.chapters = chapters;
         if (!detail.HasChapterConsumption && detail.Item.MediaKind != "article") return;
-        owner.Unloaded += (_, _) =>
+        void MarkStale()
         {
             stale = true;
             waiting = null;
             reading?.Cancel();
-        };
-        owner.Loaded += (_, _) =>
+        }
+        void RefreshIfStale()
         {
-            if (stale) _ = RefreshAsync();
-        };
+            if (stale && owner.IsLoaded) _ = RefreshAsync();
+        }
+        owner.Unloaded += (_, _) => MarkStale();
+        owner.Loaded += (_, _) => RefreshIfStale();
+        if (lifecycleRoot is not null)
+        {
+            SectionLifecycle.OnDeactivated(lifecycleRoot, MarkStale);
+            SectionLifecycle.OnActivated(lifecycleRoot, RefreshIfStale);
+        }
     }
 
     internal ContinueTarget Target => PlaybackResolver.Resolve(detail, history, chapters);

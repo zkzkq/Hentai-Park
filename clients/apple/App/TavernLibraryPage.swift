@@ -21,45 +21,84 @@ private struct TavernTarget: Identifiable {
     @State private var serviceSettings = false
 
     var body: some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Button(tr("返回"), action: back)
-                Spacer()
-                Button(tr("会话")) { sessions = true }.accessibilityIdentifier("tavern-sessions")
-                Button(tr("AI 服务设置")) {serviceSettings=true}.accessibilityIdentifier("tavern-service-settings")
-                Menu(tr("新建")) {
+        VStack(alignment: .leading, spacing: 0) {
+            ParkSubpageHeader(title: tr("酒馆"), backLabel: tr("返回"), back: back) {
+                Button(tr("会话")) { sessions = true }
+                    .buttonStyle(ParkGlassPillButtonStyle())
+                    .accessibilityIdentifier("tavern-sessions")
+                Button(tr("AI 服务设置")) { serviceSettings = true }
+                    .buttonStyle(ParkGlassPillButtonStyle())
+                    .accessibilityIdentifier("tavern-service-settings")
+                Menu {
                     ForEach(["character", "lorebook"], id: \.self) { kind in
                         Button(tr(kind == "character" ? "角色卡" : "世界书")) {
                             target = TavernTarget(uid: nil, kind: kind)
                         }
                     }
+                } label: {
+                    Label(tr("新建"), systemImage: "plus")
                 }
-            }.padding(.horizontal)
+                .buttonStyle(ParkPrimaryPillButtonStyle())
+            }
             if failed {
-                Button(tr("重试")) { revision += 1 }.padding()
+                VStack(spacing: ParkGap.m) {
+                    ParkEmptyStateView(icon: "exclamationmark.triangle", title: tr("加载失败"))
+                    Button(tr("重试")) { revision += 1 }.buttonStyle(ParkGlassPillButtonStyle())
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let entries {
-                List {
-                    ForEach(["character", "lorebook"], id: \.self) { kind in
-                        Section(tr(kind == "character" ? "角色卡" : "世界书")) {
-                            ForEach(entries.filter { $0.kind == kind }, id: \.id) { row in
-                                Button(row.title) { target = TavernTarget(uid: row.id, kind: kind) }
+                GeometryReader { proxy in
+                    let characters = entries.filter { $0.kind == "character" }
+                    let lorebooks = entries.filter { $0.kind == "lorebook" }
+                    if proxy.size.width >= 740 {
+                        HStack(alignment: .top, spacing: 0) {
+                            List {
+                                Section(tr("角色卡")) {
+                                    if characters.isEmpty { Text(tr("暂无内容")).foregroundStyle(.secondary) }
+                                    ForEach(characters, id: \.id) { row in
+                                        Button(row.title) { target = TavernTarget(uid: row.id, kind: "character") }
+                                    }
+                                }
+                            }
+                            .parkPageSurface()
+                            Divider()
+                            List {
+                                Section(tr("世界书")) {
+                                    if lorebooks.isEmpty { Text(tr("暂无内容")).foregroundStyle(.secondary) }
+                                    ForEach(lorebooks, id: \.id) { row in
+                                        Button(row.title) { target = TavernTarget(uid: row.id, kind: "lorebook") }
+                                    }
+                                }
+                            }
+                            .parkPageSurface()
+                        }
+                    } else {
+                        List {
+                            ForEach(["character", "lorebook"], id: \.self) { kind in
+                                Section(tr(kind == "character" ? "角色卡" : "世界书")) {
+                                    ForEach(entries.filter { $0.kind == kind }, id: \.id) { row in
+                                        Button(row.title) { target = TavernTarget(uid: row.id, kind: kind) }
+                                    }
+                                }
                             }
                         }
+                        .parkPageSurface()
                     }
                 }
             } else { ParkPageLoading() }
         }
+        .parkPageSurface()
         .task(id: revision) {
             failed = false
             do { entries = try await session.localTavernEntries() }
             catch { if !Task.isCancelled { failed = true } }
         }
-        .sheet(item: $target, onDismiss: { revision += 1 }) { selected in
+        .parkSheet(item: $target, onDismiss: { revision += 1 }) { selected in
             TavernEditorSheet(session: session, target: selected, incognito: incognito, tr: tr,
                               close: { target = nil }).id(selected.id + String(incognito))
         }
-        .sheet(isPresented:$serviceSettings) {TavernServicePage(session:session,library:InstalledSources.library,tr:tr)}
-        .sheet(isPresented: $sessions, onDismiss: { revision += 1 }) {
+        .parkSheet(isPresented:$serviceSettings) {TavernServicePage(session:session,library:InstalledSources.library,tr:tr)}
+        .parkSheet(isPresented: $sessions, onDismiss: { revision += 1 }) {
             TavernSessionsPage(session:session,incognito:incognito,tr:tr,close:{ sessions=false }).id(incognito)
         }
     }
@@ -77,6 +116,7 @@ private struct TavernTarget: Identifiable {
     @Published private(set) var pending = false
     private var previous: String?
     private var written: String
+    var hasPrivateChanges: Bool { incognito && content != written }
     private var worker: Task<Void, Never>?
 
     init(session: ProgressSession, target: TavernTarget, incognito: Bool, initial: TavernEditor) {
@@ -155,11 +195,19 @@ private struct TavernTarget: Identifiable {
             if let draft {
                 TavernEditorForm(draft: draft, tr: tr, close: close, reload: { self.draft = nil; revision += 1 })
             } else if failed {
-                VStack { Button(tr("重试")) { revision += 1 }; Button(tr("返回"), action: close) }
+                VStack(spacing: 0) {
+                    ParkSubpageHeader(title: tr(target.kind == "character" ? "编辑角色卡" : "编辑世界书"), backLabel: tr("返回"), back: close)
+                    VStack(spacing: ParkGap.m) {
+                        ParkEmptyStateView(icon: "exclamationmark.triangle", title: tr("加载失败"))
+                        Button(tr("重试")) { revision += 1 }.buttonStyle(ParkGlassPillButtonStyle())
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .parkPageSurface()
             } else { ParkPageLoading() }
         }
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 380)
+        .frame(minWidth: 660, idealWidth: 820, minHeight: 520, idealHeight: 680)
         #endif
         .task(id: revision) {
             failed = false
@@ -179,6 +227,7 @@ private struct TavernTarget: Identifiable {
     let reload: () -> Void
     @State private var busy = false
     @State private var discard = false
+    @State private var confirmLeave = false
     @State private var versions: [TavernTextRevision]?
     @State private var selectedRevision: Int?
     private struct FieldTarget:Identifiable {
@@ -290,6 +339,7 @@ private struct TavernTarget: Identifiable {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(tr("返回")) {
                         if let base = draft.previewBase { draft.content = base; draft.previewBase = nil }
+                        else if draft.hasPrivateChanges { confirmLeave = true }
                         else { action { try await draft.flush(); close() } }
                     }.disabled(busy)
                 }
@@ -301,13 +351,19 @@ private struct TavernTarget: Identifiable {
         #if os(iOS)
         .navigationViewStyle(.stack)
         #endif
-        .interactiveDismissDisabled(busy || draft.pending || draft.previewBase != nil || draft.failure != nil)
-        .sheet(item:$fieldTarget){ target in
+        .interactiveDismissDisabled(busy || draft.hasPrivateChanges || draft.pending || draft.previewBase != nil || draft.failure != nil)
+        .alert(tr("放弃未保存的更改？"), isPresented: $confirmLeave) {
+            Button(tr("继续编辑"), role: .cancel) {}
+            Button(tr("放弃更改"), role: .destructive) { close() }
+        } message: {
+            Text(tr("内容尚未保存。"))
+        }
+        .parkSheet(item:$fieldTarget){ target in
             TavernFieldPanel(session:draft.session,original:target.value,tr:tr){ generated in
                 draft.applyGenerated(generated,path:target.path,baseline:target.baseline)
             }
         }
-        .sheet(item:$proposal){snapshot in
+        .parkSheet(item:$proposal){snapshot in
             TavernProposalPanel(session:draft.session,kind:draft.target.kind,original:snapshot.baseline,tr:tr){result,omitted in
                 do {
                     let accepted=try result.apply(omitting:omitted,current:draft.content)
@@ -323,28 +379,33 @@ private struct TavernTarget: Identifiable {
                 reload()
             } }
         }
-        .sheet(isPresented: Binding(get: { versions != nil }, set: { if !$0 { versions = nil } })) {
-            VStack(alignment: .leading) {
-                Text(tr("文本版本历史")).font(.headline)
-                if versions?.isEmpty == true { Text(tr("没有找到")) }
-                List(Array((versions ?? []).enumerated()), id: \.offset) { index, revision in
-                    Button(Date(timeIntervalSince1970: Double(revision.savedAt) / 1000).formatted()) {
-                        selectedRevision = selectedRevision == index ? nil : index
-                    }
-                    .accessibilityIdentifier("tavern-revision-" + String(index))
-                    if selectedRevision == index {
-                        Text((try? tavernTextChanges(current: draft.content, prior: revision.content)) ?? tr("加载失败")).textSelection(.enabled)
-                        Button(tr("应用")) {
-                            draft.previewBase = draft.content
-                            draft.content = revision.content
-                            versions = nil
+        .parkSheet(isPresented: Binding(get: { versions != nil }, set: { if !$0 { versions = nil } })) {
+            VStack(alignment: .leading, spacing: 0) {
+                ParkSubpageHeader(title: tr("文本版本历史"), backLabel: tr("返回")) { versions = nil }
+                if versions?.isEmpty == true {
+                    ParkEmptyStateView(icon: "clock", title: tr("没有找到"))
+                } else {
+                    List(Array((versions ?? []).enumerated()), id: \.offset) { index, revision in
+                        Button(Date(timeIntervalSince1970: Double(revision.savedAt) / 1000).formatted()) {
+                            selectedRevision = selectedRevision == index ? nil : index
+                        }
+                        .accessibilityIdentifier("tavern-revision-" + String(index))
+                        if selectedRevision == index {
+                            Text((try? tavernTextChanges(current: draft.content, prior: revision.content)) ?? tr("加载失败")).textSelection(.enabled)
+                            Button(tr("应用")) {
+                                draft.previewBase = draft.content
+                                draft.content = revision.content
+                                versions = nil
+                            }
+                            .buttonStyle(ParkPrimaryPillButtonStyle())
                         }
                     }
+                    .parkPageSurface()
                 }
-                Button(tr("返回")) { versions = nil }
-            }.padding()
+            }
+            .parkPageSurface()
             #if os(macOS)
-            .frame(minWidth: 480, minHeight: 260)
+            .frame(minWidth: 620, idealWidth: 760, minHeight: 420, idealHeight: 540)
             #endif
         }
     }

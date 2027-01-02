@@ -3,9 +3,16 @@ import { t, pluginText } from './i18n.js';
 import { categoryLabels } from './browse-ui.js';
 import { useEffect, useRef, useState } from 'react';
 import { useSiteFilters } from './site-filters.js';
-import { request, type Source } from './api.js';
+import { request, type PluginRestriction, type Source } from './api.js';
 import { officialRepositories } from '@hentai-park/domain-model';
+export function pluginReason(reason: PluginRestriction) {
+  if (reason.kind === 'minimum') return t('此插件需要 HentaiPark {version} 或更高版本', {version: reason.version});
+  if (reason.kind === 'maximum') return t('此插件仅支持低于 {version} 的 HentaiPark 版本', {version: reason.version});
+  return t('下载的站点 API 与当前应用不兼容');
+}
+type Inspection = Preview | {restriction: PluginRestriction};
 type Entry = {
+  restriction?: PluginRestriction;
   key: string;
   name: string;
   version: string;
@@ -60,6 +67,7 @@ export function SourcePackageControls({
     [official, setOfficial] = useState(true),
     [entries, setEntries] = useState<Entry[]>([]),
     [failures, setFailures] = useState<Record<string, string>>({}),
+    [needsUpgrade, setNeedsUpgrade] = useState(false),
     [preview, setPreview] = useState<Preview>(),
     [confirmed, setConfirmed] = useState(false),
     [busy, setBusy] = useState(false),
@@ -75,8 +83,8 @@ export function SourcePackageControls({
   const done = new Set(completed);
   const selected = new Set(selection);
   const isNew = (entry: Entry) => !existing.has(entry.key) && !done.has(entry.key);
-  const selectable = (entry: Entry) => isNew(entry) || entry.official || existing.get(entry.key)?.custom;
-  const available = entries.filter(isNew);
+  const selectable = (entry: Entry) => !entry.restriction && (isNew(entry) || entry.official || existing.get(entry.key)?.custom);
+  const available = entries.filter(entry => !entry.restriction && isNew(entry));
   const all = available.length > 0 && available.every((entry) => selected.has(entry.key));
   const locked = busy || !!preview;
   const filters = useSiteFilters(
@@ -85,7 +93,7 @@ export function SourcePackageControls({
     (entry) => [entry.name, entry.key, entry.description],
     locked,
   );
-  const results = filters.visible.filter(isNew);
+  const results = filters.visible.filter(entry => !entry.restriction && isNew(entry));
   useEffect(() => {
     if (preview) {
       previewPanel.current?.focus();
@@ -97,6 +105,7 @@ export function SourcePackageControls({
   const run = async (action: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
+    setNeedsUpgrade(false);
     setNotice('');
     try {
       await action();
@@ -106,7 +115,18 @@ export function SourcePackageControls({
       setBusy(false);
     }
   };
-  const inspect = async (action: () => Promise<Preview>) => {
+  const acceptPreview = (result: Inspection) => {
+    if ('restriction' in result) {
+      setQueue([]);
+      setPreview(undefined);
+      setNeedsUpgrade(result.restriction.kind === 'minimum');
+      setNotice(pluginReason(result.restriction));
+      return;
+    }
+    setPreview(result);
+    setNotice(t('已验证脚本校验值，请核对插件身份与权限后安装。'));
+  };
+  const inspect = async (action: () => Promise<Inspection>) => {
     previewTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const current = ++generation.current;
     setPreview(undefined);
@@ -114,8 +134,7 @@ export function SourcePackageControls({
     await run(async () => {
       const value = await action();
       if (current === generation.current) {
-        setPreview(value);
-        setNotice(t('已验证脚本校验值，请核对插件身份与权限后安装。'));
+        acceptPreview(value);
       }
     });
   };
@@ -137,7 +156,7 @@ export function SourcePackageControls({
       filters.reset();
       setUpdates(false);
       setCompleted([]);
-      setSelection(result.entries.filter((entry) => !existing.has(entry.key)).map((entry) => entry.key));
+      setSelection(result.entries.filter((entry) => !entry.restriction && !existing.has(entry.key)).map((entry) => entry.key));
       setQueue([]);
       setEntries(result.entries.map((entry) => ({ ...entry, repositoryUrl: repository, official })));
       setFailures(result.failures);
@@ -151,14 +170,16 @@ export function SourcePackageControls({
         complete: boolean;
         failures: Record<string, string>;
         updates: Array<{ entry: Entry; currentVersion: string }>;
+        restricted?: Array<{ entry: Entry; currentVersion: string }>;
         withdrawn: Array<{ source: string; version: string }>;
       }>('check', {});
       filters.reset();
       setUpdates(true);
+      setCompleted([]);
       setQueue([]);
       setSelection([]);
       setEntries(
-        result.updates.map((value) => ({
+        [...result.updates, ...(result.restricted ?? [])].map((value) => ({
           ...value.entry,
           official: true,
           repositoryUrl: defaultRepositories[value.entry.reverseSearchOnly ? 1 : value.entry.metadataOnly ? 2 : 0],
@@ -172,6 +193,7 @@ export function SourcePackageControls({
           t(' 发现 ') +
           result.updates.length +
           t(' 项更新。') +
+          (result.restricted?.length ? t('{count} 个插件更新与当前版本不兼容', { count: result.restricted.length }) : '') +
           (result.withdrawn.length
             ? t(' 官方已撤回：') +
               result.withdrawn.map((value) => value.source).join('、') +
@@ -179,14 +201,21 @@ export function SourcePackageControls({
             : ''),
       );
     });
+  const openedUpdates = useRef(false);
+  useEffect(() => {
+    if (!installed || openedUpdates.current || new URLSearchParams(location.search).get('updates') !== '1') return;
+    openedUpdates.current = true;
+    document.getElementById('source-package-heading')?.scrollIntoView();
+    void check();
+  }, [installed]);
   const fetchEntry = (entry: Entry) =>
-    post<Preview>('repository-preview', {
+    post<Inspection>('repository-preview', {
       url: entry.repositoryUrl,
       key: entry.key,
       official: entry.official === true,
     });
   const start = (items: Entry[]) => {
-    if (!items.length) return;
+    if (!items.length || items.some(entry => entry.restriction)) return;
     setQueue(items);
     void inspect(() => fetchEntry(items[0]!));
   };
@@ -213,8 +242,7 @@ export function SourcePackageControls({
       setSelection((previous) => previous.filter((key) => key !== preview.source));
       if (remaining.length) {
         const next = await fetchEntry(remaining[0]!);
-        setPreview(next);
-        setNotice(t('已验证脚本校验值，请核对插件身份与权限后安装。'));
+        acceptPreview(next);
       }
     });
   const label = (labels: Record<string, string>, value?: string) =>
@@ -317,6 +345,12 @@ export function SourcePackageControls({
               </button>
             </div>
             {filters.controls}
+            {updates && (
+              <button type="button" className="chip" disabled={locked || !installed || !filters.visible.some(entry => !entry.restriction && !done.has(entry.key))}
+                onClick={() => start(filters.visible.filter(entry => !entry.restriction && !done.has(entry.key)))}>
+                {t('更新前审阅')} · {filters.visible.filter(entry => !entry.restriction && !done.has(entry.key)).length}
+              </button>
+            )}
             {!updates && (
               <div className="action-row">
                 <label className="remember-filters">
@@ -383,12 +417,13 @@ export function SourcePackageControls({
                       <span>
                         <strong>{entry.name}</strong> · {entry.key}
                         <small className="chapter-state">{detail}</small>
+                        {entry.restriction && <small className="chapter-state">{pluginReason(entry.restriction)}</small>}
                         {entry.description && <small className="chapter-state">{entry.description}</small>}
                       </span>
                     </label>
                     <button
                       className="chip"
-                      disabled={locked || (!updates && (!installed || !selectable(entry)))}
+                      disabled={locked || !installed || !selectable(entry)}
                       onClick={() => start([entry])}
                     >
                       {t('预览 ')}
@@ -410,7 +445,7 @@ export function SourcePackageControls({
           onSubmit={(event) => {
             event.preventDefault();
             setQueue([]);
-            void inspect(() => post<Preview>('preview', { url, ...(digest.trim() ? { sha256: digest.trim() } : {}) }));
+            void inspect(() => post<Inspection>('preview', { url, ...(digest.trim() ? { sha256: digest.trim() } : {}) }));
           }}
         >
           <div className="form-row">
@@ -519,6 +554,8 @@ export function SourcePackageControls({
           </div>
         </div>
       ) : null}
+      {(needsUpgrade || entries.some(entry => entry.restriction?.kind === 'minimum')) &&
+        <a className="chip" href="/settings?section=about&update=1">{t('检查软件更新')}</a>}
       {notice ? (
         <p role="status" aria-live="polite">
           {notice}

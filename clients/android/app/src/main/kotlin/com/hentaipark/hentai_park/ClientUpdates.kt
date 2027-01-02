@@ -57,6 +57,7 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
     DisposableEffect(Unit){onDispose {clearPending()}}
     DisposableEffect(release){val owned=release;onDispose{owned?.close()}}
     LaunchedEffect(manual){if(manual>0){settings=true;check.notice=null}}
+    LaunchedEffect(pluginsVisible) { if (!pluginsVisible) settings = false }
     val onAbout by rememberUpdatedState(aboutVisible)
     val onPlugins by rememberUpdatedState(pluginsVisible)
     var fromAbout by remember { mutableStateOf(false) }
@@ -94,7 +95,7 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
         try {
             sourceCall(context) { service, request -> service.checkAllPluginUpdates(current,request) }.use { changes ->
                 clearPending()
-                pending = changes.items().filter { change ->
+                pending = (changes.items() + changes.restricted()).filter { change ->
                     val entry = JSONObject(change.description()).optJSONObject("entry")
                     val keep = prefs.autoSourceUpdates && (entry == null || prefs.ignoredPluginVersions.optString(entry.getString("key")) != entry.getString("version"))
                     if (!keep) change.close()
@@ -136,11 +137,14 @@ internal fun ClientUpdates(prefs:ReaderPreferences,manual:Int,check:AppUpdateChe
                 JSONObject(change.description()).optJSONObject("entry")?.let { change to it }
             }.toMap()
         }
+        val blocked = updates.values.count { !it.isNull("restriction") }
+        val available = updates.size - blocked
         var saving by remember(pending) { mutableStateOf(false) }
         var saveFailed by remember(pending) { mutableStateOf(false) }
-        AlertDialog(onDismissRequest={if (!saving) clearPending()},title={Text(prefs.copy.text("发现 {count} 个插件更新",mapOf("count" to pending.size.toString())))},
+        AlertDialog(onDismissRequest={if (!saving) clearPending()},title={Text(if (available == 0) prefs.tr("站点管理") else prefs.copy.text("发现 {count} 个插件更新",mapOf("count" to available.toString())))},
             text={Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(prefs.tr("确认前请核对插件来源和版本。"))
+                if (blocked > 0) Text(prefs.tr("{count} 个插件更新与当前版本不兼容", mapOf("count" to blocked.toString())))
+                if (blocked < pending.size) Text(prefs.tr("确认前请核对插件来源和版本。"))
                 if (updates.isNotEmpty()) TextButton(enabled=!saving,onClick={
                     saving = true
                     scope.launch {
@@ -231,7 +235,7 @@ private fun ReleaseDialog(release:AppRelease,current:String,prefs:ReaderPreferen
             }
         }
     },dismissButton={TextButton(enabled=!savingReminder,onClick={close()}){Text(prefs.tr(if(job==null)"稍后" else "取消"))}},
-        confirmButton={Button(enabled=job==null && !savingReminder,onClick={
+        confirmButton={ParkButton(enabled=job==null && !savingReminder,onClick={
             if(info.isNull("size")){
                 openRelease()
             }else if(prepared!=null)install(prepared!!)

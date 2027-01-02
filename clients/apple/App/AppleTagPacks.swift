@@ -154,8 +154,8 @@ import SwiftUI
       (failures.isEmpty ? [] : [tr("未完成：{items}").replacingOccurrences(of:"{items}",with:failures.joined(separator:", "))])).joined(separator:"\n")
   }
   var body: some View {
-    VStack(alignment: .leading) {
-      HStack { Text(tr("翻译包管理")).font(.headline); Spacer(); Button(tr("返回")) { dismiss() } }
+    VStack(alignment: .leading, spacing: 0) {
+      ParkSubpageHeader(title: tr("翻译包管理"), backLabel: tr("返回")) { dismiss() }
       List {
         Toggle(tr("提醒下载标签词库"), isOn: Binding(get: { reminders }, set: { enabled in
           run {
@@ -194,12 +194,15 @@ import SwiftUI
           }.accessibilityIdentifier("pack-all-"+locale)
         } else if inventory != nil { Text(tr("暂无可用词包，可使用内容翻译")) }
         Button(tr("检查官方可用词包")) { run { _ = try await refresh(); message = tr("已更新可用词包列表") } }
-      }.disabled(operation != nil)
-      if operation != nil { ProgressView() }
-      if let message { Text(message).font(.caption) }
-    }.padding()
+      }
+      .parkPageSurface()
+      .disabled(operation != nil)
+      if operation != nil { ProgressView().padding(.horizontal) }
+      if let message { Text(message).font(.caption).padding(.horizontal).padding(.bottom, 8) }
+    }
+    .parkPageSurface()
     #if os(macOS)
-    .frame(minWidth: 400, minHeight: 320)
+    .frame(minWidth: 460, idealWidth: 560, minHeight: 360, idealHeight: 460)
     #endif
     .task { run {} }
     .task(id: "\(selected)/\(locale)/\(revision)") {

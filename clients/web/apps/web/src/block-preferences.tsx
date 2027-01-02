@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { blockPresets, knownAliasesForRule, validateBlockRule } from '@hentai-park/domain-model';
 import { t } from './i18n.js';
 
@@ -23,7 +23,7 @@ function checkWorks(works: string[], legacy: boolean) {
         if (Array.isArray(id) && id.length === 2 && id.every(v => typeof v === 'string' && v.trim())) continue;
       } catch { /* invalid work identity */ }
     }
-    throw new Error(t('作品请按每行一个 source:id 填写。'));
+    throw new Error(t('请按“站点 ID:作品 ID”填写，每行一个，例如 demo:123。'));
   }
 }
 
@@ -70,36 +70,47 @@ export function BlockPreferences({
   const [ruleScope, setRuleScope] = useState<'tag' | 'title' | 'author' | 'regex'>('tag');
   const [ruleError, setRuleError] = useState('');
 
+  const hint = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const example = { tag: 'artist:Demo', title: 'Travel', author: 'Studio Demo', regex: '^Travel [0-9]+' }[ruleScope];
+  const authors = uniqueLines(settings.blockedAuthors);
+
   const addStructuredRule = () => {
     const clean = ruleDraft.trim();
-    if (!clean) return;
+    if (!clean) {
+      setRuleError(t('请输入有效的屏蔽词'));
+      input.current?.focus();
+      return;
+    }
     const candidate = ruleScope === 'tag' ? clean : `${ruleScope}:${clean}`;
     const validation = validateBlockRule(candidate);
-    if (validation !== null) {
-      setRuleError(t(validation));
+    if (validation !== null || shownWords.includes(candidate)) {
+      setRuleError(t(validation ?? '这条屏蔽规则已存在。'));
+      input.current?.focus();
       return;
     }
     setRuleError('');
-    if (!blockedWords.includes(candidate)) {
-      const autoAliases = knownAliasesForRule(candidate);
-      onChange({
-        blockedWords: [...blockedWords, candidate],
-        ...(autoAliases.length
-          ? { blockedTagAliases: { ...aliases, [candidate]: [...new Set([...(aliases[candidate] ?? []), ...autoAliases])] } }
-          : {}),
-      });
-    }
+    const autoAliases = knownAliasesForRule(candidate);
+    onChange({
+      blockedWords: [...blockedWords, candidate],
+      ...(autoAliases.length
+        ? { blockedTagAliases: { ...aliases, [candidate]: [...new Set([...(aliases[candidate] ?? []), ...autoAliases])] } }
+        : {}),
+    });
     setRuleDraft('');
   };
 
   return (
     <>
-      <section style={{ display: 'grid', gap: 10, marginBlock: 12 }}>
+      <section className="block-rule-editor">
         <div className="form-row" style={{ margin: 0 }}>
           <label>
             {t('规则类型')}
-            <select value={ruleScope} onChange={(e) => setRuleScope(e.target.value as typeof ruleScope)}>
-              <option value="tag">{t('标签（如 ntr 或 female:ntr）')}</option>
+            <select value={ruleScope} onChange={(e) => {
+              setRuleScope(e.target.value as typeof ruleScope);
+              setRuleError('');
+            }}>
+              <option value="tag">{t('标签')}</option>
               <option value="title">{t('标题包含')}</option>
               <option value="author">{t('作者 / 社团')}</option>
               <option value="regex">{t('正则表达式')}</option>
@@ -108,6 +119,10 @@ export function BlockPreferences({
           <label style={{ flex: 1 }}>
             {t('新增屏蔽规则')}
             <input
+              ref={input}
+              aria-invalid={!!ruleError}
+              aria-describedby={hint}
+              dir="auto"
               value={ruleDraft}
               onChange={(e) => {
                 setRuleDraft(e.target.value);
@@ -119,14 +134,16 @@ export function BlockPreferences({
                   addStructuredRule();
                 }
               }}
-              placeholder={ruleScope === 'regex' ? '^(NTR|牛头人)' : 'female:netorare'}
             />
           </label>
           <button type="button" className="chip" onClick={addStructuredRule}>
             {t('添加规则')}
           </button>
         </div>
-        {ruleError ? <p role="alert">{ruleError}</p> : null}
+        <div id={hint}>
+          {ruleError && <p role="alert">{ruleError}</p>}
+          <small className="muted">{t('例如 {example}', { example: '\u2066' + example + '\u2069' })}</small>
+        </div>
         {shownWords.length > 0 ? (
           <div className="multi-pill-group">
             {shownWords.map((word) => (
@@ -134,17 +151,19 @@ export function BlockPreferences({
                 key={word}
                 type="button"
                 className="chip"
+                aria-label={t('移除屏蔽规则「{rule}」', { rule: word })}
                 title={t('点击移除此屏蔽规则')}
                 onClick={() => onChange({ blockedWords: blockedWords.filter(w => w.trim() !== word) })}
               >
-                {word} ×
+                <span>{word}</span>
+                <span aria-hidden="true">×</span>
               </button>
             ))}
           </div>
         ) : null}
       </section>
 
-      <details>
+      {shownWords.length > 0 && <details className="block-rule-options">
         <summary>{t('屏蔽词别名')}</summary>
         {shownWords.map((entry) => (
           <label key={entry}>
@@ -175,16 +194,16 @@ export function BlockPreferences({
             />
           </label>
         ))}
-      </details>
+      </details>}
 
-      <details>
+      {authors.length > 0 && <details className="block-rule-options">
         <summary>{t('作者关联作品')}</summary>
-        {uniqueLines(settings.blockedAuthors).map((author) => (
+        {authors.map((author) => (
           <label key={author}>
             {author}
             <textarea
               aria-label={author + ' ' + t('关联作品')}
-              placeholder="source:id"
+              placeholder="demo:123"
               value={(authorWorks[author] ?? []).join('\n')}
               onChange={(event) =>
                 onChange({ blockedAuthorWorks: { ...authorWorks, [author]: lines(event.target.value) } })
@@ -192,15 +211,15 @@ export function BlockPreferences({
             />
           </label>
         ))}
-      </details>
+      </details>}
 
-      <h3>{t('10大常见雷点预设包')}</h3>
+      <h2 className="block-preset-title">{t('10大常见雷点预设包')}</h2>
       {blockPresets.map((preset) => {
         const config = presets[preset.id] ?? {};
         const update = (patch: Record<string, unknown>) =>
           onChange({ blockPresets: { ...presets, [preset.id]: { ...config, ...patch } } });
         return (
-          <details key={preset.id}>
+          <details key={preset.id} className="block-rule-options">
             <summary>
               <span>{t(preset.name)}</span>
               <small className="muted" style={{ marginInlineStart: 8 }}>
@@ -214,12 +233,12 @@ export function BlockPreferences({
                   checked={config[key] === true}
                   onChange={(event) => update({ [key]: event.target.checked })}
                 />
-                {t(['启用预设', '同时匹配标题', '启用强规则'][index]!)}
+                {t(['启用预设', '同时匹配标题', '匹配更宽泛的关键词'][index]!)}
               </label>
             ))}
             {(['entries', 'strongEntries'] as const).map((key) => (
               <label key={key}>
-                {t(key === 'entries' ? '屏蔽词' : '强规则')}
+                {t(key === 'entries' ? '屏蔽词' : '宽泛关键词')}
                 <textarea
                   value={((config[key] ?? preset[key]) as readonly string[]).join('\n')}
                   onChange={(event) => update({ [key]: lines(event.target.value) })}

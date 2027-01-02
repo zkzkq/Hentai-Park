@@ -1,27 +1,65 @@
 ## 中文
 
+### 新功能
+
+- 各端可查看站点诊断结果，按首页、搜索、详情、封面、正文、章节和媒体能力定位失败环节。
+- 站点支持声明多个受控网络端点，用户可调整优先顺序并保留原有站点配置。
+- 设置、书库、详情、阅读器和播放控制在手机、平板、桌面与 Web 窗口中按可用空间自适应布局。
+- 软件更新、插件更新、站点验证和受限插件状态在各端提供更清晰的入口与反馈。
+
 ### 改进
 
-- Web 验证窗口会提示页面是否就绪，并区分需要登录、访问被拒绝和请求过于频繁等情况。连接短暂中断后，窗口会尝试恢复画面。
-- Web 会给加载较慢的验证页面更多时间。完成验证后，可在原页面重试受阻的读取，搜索时保留其他结果和翻页位置。
-- Web 连续浏览同一站点时会减少重复加载。站点要求稍后再试时，应用会在等待期间减少重复请求。
+- Android、Apple、Linux、Web 和 Windows 统一优化导航、设置搜索、作品卡片、详情操作、阅读器和媒体播放布局。
+- 章节、短视频和直播播放支持更稳定的选集、连播、全屏和进度定位，窄窗口会按实际可见控件重新排列。
+- 站点管理支持批量检测、分批加载、端点选择、验证重试和更安全的权限提示，保留已安装站点的会话与偏好。
+- 更新备份、下载、离线阅读、屏蔽规则、翻译和无障碍反馈，补齐八种语言的新增文案。
 
 ### 修复
 
-- 修复了 Web 同时加载多个页面或翻页时，部分站点的会话可能意外失效的问题。
-- 修复了 Web 加载封面时可能清除同一站点其他页面登录状态的问题。
-- 修复了 Web 可能将含有隐藏验证组件的正常页面误判为需要验证的问题。
+- 修复网络端点切换、重定向、证书错误和取消操作可能触发错误重试的问题。
+- 修复插件版本不兼容时仍被执行、更新或误判撤回的问题。
+- 修复窄窗口、横屏、双页阅读、设置搜索和输入法组合状态下的布局跳动与重复操作。
+- 修复站点检测、阅读进度、下载恢复、媒体线路和详情操作在失败或返回后状态不一致的问题。
+
+### 插件更新
+
+- 更新 85 个官方插件，补充端点、诊断、访问限制和站点能力声明，并同步提升脚本与索引版本。
+- Pixiv、MissAV、E-Hentai、哔咔漫画、X、Reddit、myfans.jp 及其他站点改进搜索、详情、媒体、作者或登录后的内容访问。
+
+### 注意事项
+
+- 首次启动新版后，部分站点会显示诊断或验证入口。请按原站权限完成操作，取消验证不会自动重放请求。
+- Web 实例升级前请保留现有 Compose 文件与环境变量，确认新版网络和账号设置后再切换部署模板。
 
 ## English
 
+### New
+
+- View site diagnostics on every client and identify failures in feeds, search, details, covers, chapters, text, or media.
+- Sites can declare multiple controlled network endpoints. Choose their priority while keeping existing site settings.
+- Settings, libraries, details, readers and playback controls adapt to the available space on phones, tablets, desktop windows and Web.
+- Software updates, plugin updates, site verification and restricted-plugin states now have clearer entry points and feedback.
+
 ### Improvements
 
-- The Web verification window now tells you when a page is ready and distinguishes sign-in requests, access denials and rate limits. It also tries to restore the view after a brief disconnection.
-- Web gives slow verification pages more time to load. After verification, you can retry the interrupted request without losing other search results or your place in the list.
-- Web reloads fewer pages as you browse a site and reduces repeat requests when the site asks you to wait.
+- Navigation, Settings search, work cards, detail actions, readers and media layouts are more consistent across Android, Apple, Linux, Web and Windows.
+- Episode lists, autoplay, fullscreen and progress positioning are more reliable for chapters, short videos and live streams. Narrow windows rearrange controls using their measured width.
+- Site management supports batch checks, incremental loading, endpoint selection, verification retry and clearer permission prompts while preserving installed sessions and preferences.
+- Backup, downloads, offline reading, block rules, translations and accessibility feedback are updated, with new text synchronized across eight languages.
 
 ### Fixes
 
-- Fixed an issue that could cause Web to lose a site session when loading several pages at once or moving to the next page.
-- Fixed an issue where loading cover images on Web could sign you out of other pages on the same site.
-- Fixed an issue where Web could prompt for verification on a normal page with a hidden verification widget.
+- Fixed incorrect retries after endpoint changes, redirects, certificate errors or cancellation.
+- Fixed incompatible plugins being executed, updated or incorrectly reported as withdrawn.
+- Fixed layout jumps and duplicate actions in narrow windows, landscape mode, two-page reading, Settings search and text composition.
+- Fixed inconsistent state after site checks, reading progress changes, download recovery, media route failures and returning from detail actions.
+
+### Plugin updates
+
+- Updated 85 official plugins with endpoint, diagnostics, access restrictions and capability declarations, and synchronized script and index versions.
+- Pixiv, MissAV, E-Hentai, Pica, X, Reddit, myfans.jp and other sites improve search, details, media, creator pages or signed-in content access.
+
+### Notes
+
+- Some sites show a diagnostics or verification entry after the first launch. Complete the action on the original site when required. Cancelling verification does not replay the request.
+- Keep the existing Compose file and environment variables before upgrading a Web instance. Check the new network and account settings before switching templates.

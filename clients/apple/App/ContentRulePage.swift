@@ -30,15 +30,20 @@ private struct AppleRuleConfirmation:Identifiable {
         VStack(alignment:.leading,spacing:8) {
             if !hideHeader {
                 ParkSubpageHeader(title: tr("内容过滤"), backLabel: tr("返回"), back: back) {
-                    Button(tr("刷新")) { tick += 1 }.disabled(busy)
+                    Button(tr("刷新")) { if !busy { tick += 1 } }
                 }
             }
-            if let failed { Text(tr(failed)).padding(.horizontal) }
+            if let failed {
+                VStack(alignment: .leading) {
+                    Text(tr(failed))
+                    Button(tr("刷新")) { if !busy { tick += 1 } }
+                }.padding(.horizontal)
+            }
             if let rules { list(rules) }
             else if failed == nil { ParkPageLoading() }
         }
         .task(id:tick){await reload()}
-        .sheet(item:$editor){draft in
+        .parkSheet(item:$editor){draft in
             AppleRuleEditor(draft:draft,tr:tr) {term,names in
                 try await save(.edit(draft.scope,original:draft.original,term:term,aliases:names))
                 editor=nil
@@ -51,14 +56,14 @@ private struct AppleRuleConfirmation:Identifiable {
     private func list(_ rules:AppleRuleList)->some View {
         List {
             Section(header:Text(tr("屏蔽词"))) { rows(rules.custom,scope:.custom) }
-            Section(header:Text(tr("预设屏蔽"))) {
+            Section(header:Text(tr("预设屏蔽规则"))) {
                 ForEach(rules.groups){g in
                     DisclosureGroup(tr(g.name)) {
                         flag(g,.on,"启用",g.on)
                         flag(g,.title,"同时匹配标题",g.title)
-                        flag(g,.strong,"扩大匹配范围",g.strong)
+                        flag(g,.strong,"匹配更宽泛的关键词",g.strong)
                         DisclosureGroup(tr("普通规则")) {rows(g.ordinary,scope:.preset(g.id,expanded:false))}
-                        DisclosureGroup(tr("扩大范围规则")) {rows(g.expanded,scope:.preset(g.id,expanded:true))}
+                        DisclosureGroup(tr("宽泛关键词")) {rows(g.expanded,scope:.preset(g.id,expanded:true))}
                         Button(tr("恢复默认标签")) {
                             confirm=AppleRuleConfirmation(title:"恢复默认标签",detail:tr(g.name)+" · "+tr("将替换此组手动修改的标签，是否继续？"),change:.reset(g.id))
                         }
@@ -67,7 +72,7 @@ private struct AppleRuleConfirmation:Identifiable {
             }
             blocked(rules.works,author:false)
             blocked(rules.authors,author:true)
-        }.disabled(busy)
+        }.allowsHitTesting(!busy)
     }
     @ViewBuilder private func rows(_ entries:[AppleRuleEntry],scope:AppleRuleScope)->some View {
         Button(tr("添加")){editor=AppleRuleDraft(scope:scope,original:nil,aliases:[])}
@@ -114,7 +119,13 @@ private struct AppleRuleConfirmation:Identifiable {
     private func save(_ change:AppleRuleChange) async throws {
         guard !busy,let previous=rules else{throw CancellationError()}
         busy=true;defer{busy=false}
-        rules=try await session.changeContentRule(change,from:previous);failed=nil
+        do {
+            rules=try await session.changeContentRule(change,from:previous);failed=nil
+        } catch let problem as AppleRuleProblem where problem.key == "屏蔽规则已更改，请核对后再保存。" {
+            // Refresh the comparison snapshot but keep the editor's unsaved text.
+            rules = try await session.contentRules()
+            throw problem
+        }
     }
     private func commit(_ change:AppleRuleChange) {
         Task {do {try await save(change)} catch is CancellationError {}

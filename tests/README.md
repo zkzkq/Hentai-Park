@@ -55,3 +55,14 @@ python tests/run_sites.py --reverse-image test/demo.png --concurrency 1
 退出码 0 表示完整运行且没有待复查项，仍可能存在受限或部分验证。退出码 1 表示运行完成并存在待复查项。退出码 2 表示构建、设备或测试流程异常。中断的设备测试或定向复测不会替换上次完整报告。
 
 离线检查报告字段过滤和覆盖情况可执行 `python -B tests/test_report.py`。
+
+## 指定诊断入口和检查项
+
+```powershell
+python -B tests/run_sites.py --keys hanime1 --checks feed,ranking,detail,search
+python -B tests/run_sites.py --keys missav --endpoint alternate --checks feed,detail,media
+```
+
+传入任一参数即调用应用内诊断服务。省略 `--endpoint` 时使用首选入口。入口使用插件声明的键，不接受 URL。省略 `--checks` 时执行该入口支持的完整只读检查。依赖步骤会自动补齐，`entry` 记录诊断调用本身，具体页面以各自状态为准。反搜返回 `UPLOAD_REQUIRED`，不能搭配 `--reverse-image`。定向运行不覆盖正式报告。媒体片段可读不代表实际播放。
+
+强制登录站点的诊断结果用 `account` 标出前置检查。未配置凭证显示 `NO_CREDENTIALS`，明确失效显示 `INVALID_CREDENTIALS`，无法确认显示 `AUTH_UNVERIFIED`。这些状态归为受限。读取页面时发现登录过期，也会在对应步骤标出 `INVALID_CREDENTIALS`。

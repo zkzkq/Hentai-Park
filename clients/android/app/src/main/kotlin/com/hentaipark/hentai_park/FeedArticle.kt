@@ -1,7 +1,5 @@
 package com.hentaipark.hentai_park
 
-import android.content.ActivityNotFoundException
-import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.background
@@ -23,14 +21,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,10 +67,9 @@ internal fun FeedArticle(
     setFavorite: (Boolean) -> Unit,
     images: SourceImages?,
     failure: String?,
-    visibilityAction: (@Composable () -> Unit)? = null,
+    visibilityToggle: Pair<Boolean, () -> Unit>? = null,
     retry: () -> Unit,
 ) {
-    val context = LocalContext.current
     val dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val siteReader = rememberSiteReader(prefs)
     val list = rememberLazyListState()
@@ -132,7 +127,10 @@ internal fun FeedArticle(
         source, id, title, "article", site.optString("category"),
         summary?.optString("cover")?.takeIf(String::isNotBlank), null,
     )
-    val address = webAddress(detail?.optString("url").orEmpty())?.takeIf { it.scheme == "https" }
+    var translationSheet by rememberSaveable(source, id) { mutableStateOf(false) }
+    if (translationSheet) PageTranslationSheet(prefs, translation, { translationSheet = false }) { translation = it }
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val compactTopBar = config.screenWidthDp < 440 || config.fontScale > 1.2f
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Row(
             Modifier
@@ -143,19 +141,16 @@ internal fun FeedArticle(
         ) {
             ParkBackButton(prefs) { dispatcher?.onBackPressed() }
             ParkBarTitle(site.optString("name", source))
-            visibilityAction?.invoke()
-            if (address != null) {
-                IconButton(onClick = {
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, address))
-                    } catch (_: ActivityNotFoundException) {
-                        showParkToast(context, prefs.tr("无法打开原站，请稍后重试"))
-                    } catch (_: SecurityException) {
-                        showParkToast(context, prefs.tr("无法打开原站，请稍后重试"))
-                    }
-                }) { Icon(painterResource(R.drawable.open_external), prefs.tr("打开原站")) }
+            if (!compactTopBar && visibilityToggle != null) {
+                val (revealed, toggle) = visibilityToggle
+                IconButton(onClick = toggle) {
+                    Icon(
+                        painterResource(if (revealed) R.drawable.visibility else R.drawable.visibility_off),
+                        prefs.tr(if (revealed) "隐藏已屏蔽内容" else "显示已屏蔽内容"),
+                    )
+                }
             }
-            PageTranslationAction(prefs, translation, true) { translation = it }
+            if (!compactTopBar) PageTranslationAction(prefs, translation, true) { translation = it }
             if (detail != null) BundleDownload(store, prefs, book)
             else IconButton(enabled = false, onClick = {}) { Icon(painterResource(R.drawable.nav_downloads), prefs.tr("下载")) }
             if (summary != null) {
@@ -164,6 +159,7 @@ internal fun FeedArticle(
                         Icon(
                             painterResource(if (favorite) R.drawable.favorites_selected else R.drawable.nav_favorites),
                             prefs.tr(if (favorite) "取消应用内收藏" else "应用内收藏"),
+                            tint = if (favorite) MaterialTheme.colorScheme.primary else LocalContentColor.current,
                         )
                     }
                 }
@@ -172,7 +168,14 @@ internal fun FeedArticle(
                     Icon(painterResource(R.drawable.nav_favorites), prefs.tr("应用内收藏"))
                 }
             }
-            Spacer(Modifier.width(8.dp))
+            if (detail != null) DetailMoreActions(
+                source, id, detail, prefs,
+                if (site.optJSONObject("capabilities")?.optBoolean("interaction") == true) prefs.tr("原站互动") else null,
+                search = { navigate(JSONObject().put("type", "allSites").put("keyword", it)) },
+                translateAction = if (compactTopBar) ({ translationSheet = true }) else null,
+                visibilityToggle = if (compactTopBar) visibilityToggle else null,
+                article = true,
+            )
         }
 
         if (failure != null) {
@@ -201,14 +204,12 @@ internal fun FeedArticle(
                 contentPadding = PaddingValues(ParkGap.page),
             ) {
                 item(key = "title") {
+                    DetailPreviewNotice(detail, preview, prefs)
                     SelectionContainer {
                         Column {
-                            RemoteText(
-                                title,
-                                translating,
-                                prefs,
-                                MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Serif),
-                            )
+                            DisableSelection {
+                                DetailTitles(title, null, prefs, translating, silentFailure = false)
+                            }
                             detail.optString("uploaded").takeIf(String::isNotBlank)?.let {
                                 Spacer(Modifier.height(ParkGap.s))
                                 Text(
@@ -223,14 +224,14 @@ internal fun FeedArticle(
                                 DisableSelection {
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         for ((label, url) in shown) {
-                                            Surface(modifier = Modifier.clip(CircleShape).combinedClickable(
+                                            Surface(modifier = Modifier.clip(MaterialTheme.shapes.extraSmall).combinedClickable(
                                                 role = Role.Button,
                                                 onClick = { navigate(JSONObject().put("type", "searchLink").put("source", source).put("url", url)) },
                                                 onLongClick = {
                                                     tagMenu = DetailTag(label, label, JSONObject().put("tag", url), "", url)
                                                 },
                                             ),
-                                                shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                shape = MaterialTheme.shapes.extraSmall, color = MaterialTheme.colorScheme.surfaceContainer,
                                                 contentColor = MaterialTheme.colorScheme.onSurface) {
                                                 Box(Modifier.heightIn(min = 32.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                                                     Text(translatedTagName(source, label, "", true, translation.pageOverride, prefs),
@@ -248,12 +249,34 @@ internal fun FeedArticle(
                                 }
                             }
                             if (commentsAvailable) {
-                                Spacer(Modifier.height(4.dp))
-                                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { commentsPage = true },
-                                    verticalAlignment = Alignment.CenterVertically) {
-                                    Text(prefs.tr("评论"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                                    Icon(painterResource(R.drawable.settings_next), null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.height(ParkGap.m))
+                                DisableSelection {
+                                    Surface(
+                                        onClick = { commentsPage = true },
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = ParkGap.m),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                                        ) {
+                                            Icon(
+                                                painterResource(R.drawable.comment_action),
+                                                null,
+                                                Modifier.size(18.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(prefs.tr("评论"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                            Icon(
+                                                painterResource(R.drawable.settings_next),
+                                                null,
+                                                Modifier.size(18.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -58,6 +58,15 @@ internal fun Context.profileDirs(suffix: String) = listOf(
     File(dataDir, "app_webview_$suffix"), File(cacheDir, "webview_$suffix"),
 )
 
+// 必须在子进程首次使用 WebView 前设置独占目录，失败时禁止使用默认目录。
+internal fun Context.isolateBrowserDirectory(suffix: String) {
+    if (Build.VERSION.SDK_INT >= 28) WebView.setDataDirectorySuffix(suffix)
+    else {
+        check(WebViewFeature.isStartupFeatureSupported(this, WebViewFeature.STARTUP_FEATURE_SET_DATA_DIRECTORY_SUFFIX))
+        ProcessGlobalConfig.apply(ProcessGlobalConfig().setDataDirectorySuffix(this, suffix))
+    }
+}
+
 // HTML、图片和请求体可能超过 Binder 事务上限。只传套接字描述符，正文不落盘。
 private fun ParcelFileDescriptor.writeTextFrame(text: String) {
     val bytes = text.toByteArray()
@@ -86,10 +95,7 @@ class SingleProfileService : Service() {
         val id = intent.getStringExtra("directory")?.let(UUID::fromString) ?: return null
         if (browser != null) return null
         try {
-            if (!WebViewFeature.isStartupFeatureSupported(this, WebViewFeature.STARTUP_FEATURE_SET_DATA_DIRECTORY_SUFFIX)) {
-                return endpoint.binder
-            }
-            ProcessGlobalConfig.apply(ProcessGlobalConfig().setDataDirectorySuffix(this, PREFIX + id))
+            isolateBrowserDirectory(PREFIX + id)
             browser = AndroidSourceBrowser(applicationContext, root)
         } catch (_: RuntimeException) {
             // 宿主提前初始化了 WebView 时不能退回与主进程共享的目录。

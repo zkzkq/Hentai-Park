@@ -41,28 +41,63 @@ internal sealed class ScopedSearchHistory:StackPanel
             if(!IsLoaded||generation!=revision||!settings.MaySavePlayback(privacy))return;
             Children.Clear();
             if(!historyOnly){
-                Children.Add(ParkKit.TonalButton(L.Tr("最近搜索"),onClick:()=>owner.SearchAcrossSources("",category)));
+                Children.Add(ParkKit.TonalButton(L.Tr("最近搜索"),"\uE81C",onClick:()=>owner.SearchAcrossSources("",category)));
                 return;
             }
             if (words.Length == 0) {
-                Children.Add(new TextBlock { Text = L.Tr("暂无搜索历史"), TextWrapping = TextWrapping.Wrap });
-                Children.Add(new TextBlock { Text = L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)"), TextWrapping = TextWrapping.Wrap });
+                Children.Add(ParkKit.EmptyState("\uE81C", L.Tr("暂无搜索历史"), L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)")));
                 return;
             }
-            var clear=ParkKit.TonalButton(L.Tr("清空"),onClick:()=>_=Refresh(new KeywordHistoryEdit.Clear(),settings.BeginPlaybackHistory()));
+            var clear=ParkKit.DangerButton(L.Tr("清空"),async ()=>{
+                if (XamlRoot is not { } root) return;
+                if (await ParkKit.CreateDialog(root, L.Tr("清空"), L.Tr("最近搜索"), primary: L.Tr("清空"), close: L.Tr("取消")).ShowAsync() == ContentDialogResult.Primary)
+                    await Refresh(new KeywordHistoryEdit.Clear(),settings.BeginPlaybackHistory());
+            }, "\uE74D");
+            clear.HorizontalAlignment = HorizontalAlignment.Left;
             Children.Add(clear);
+            var rows = new List<UIElement>(words.Length);
             foreach(var word in words){
-                var line=new Grid{ColumnSpacing=8};line.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});line.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-                var browse=ParkKit.TonalButton(word,onClick:()=>_ = Replay(word));
+                var line=new Grid{ColumnSpacing=12};
+                line.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});
+                line.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+                var browse=new Button
+                {
+                    Style = ParkTheme.SharedStyle("ParkCardButtonStyle"),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Padding = new Thickness(4, 4, 4, 4),
+                    Content = new TextBlock
+                    {
+                        Text = word,
+                        FontFamily = ParkTheme.SansFont,
+                        FontSize = 14,
+                        Foreground = ParkTheme.Current.OnSurface,
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                };
+                browse.Click += (_, _) => _ = Replay(word);
                 line.Children.Add(browse);
-                var remove=ParkKit.TonalButton(L.Tr("删除"),onClick:()=>_=Refresh(new KeywordHistoryEdit.Remove(word),settings.BeginPlaybackHistory()));
+                var remove=ParkKit.DangerButton(L.Tr("删除"),()=>_=Refresh(new KeywordHistoryEdit.Remove(word),settings.BeginPlaybackHistory()),"\uE74D");
+                remove.VerticalAlignment = VerticalAlignment.Center;
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove,L.Tr("删除 {value0}",new Dictionary<string,object?>{{"value0",word}}));
-                Grid.SetColumn(remove,1);line.Children.Add(remove);Children.Add(line);
+                Grid.SetColumn(remove,1);line.Children.Add(remove);
+                rows.Add(line);
             }
+            Children.Add(ParkKit.RowGroupCard(null, rows));
         }catch(Exception) {
             if(IsLoaded&&generation==revision&&settings.MaySavePlayback(privacy)){
-                Children.Clear();Children.Add(new TextBlock{Text=L.Tr("保存失败，请重试")});
-                Children.Add(ParkKit.TonalButton(L.Tr("重试"),onClick:()=>_=Refresh(edit,settings.BeginPlaybackHistory())));
+                Children.Clear();
+                if (!historyOnly)
+                {
+                    owner.ShowToast(L.Tr("保存失败，请重试"), severity: InfoBarSeverity.Error);
+                    Children.Add(ParkKit.TonalButton(L.Tr("最近搜索"),"\uE81C",onClick:()=>_=Refresh(edit,settings.BeginPlaybackHistory())));
+                }
+                else
+                {
+                    Children.Add(new TextBlock{Text=L.Tr("保存失败，请重试"),FontFamily=ParkTheme.SansFont,Foreground=ParkTheme.Current.Error,TextWrapping=TextWrapping.Wrap});
+                    Children.Add(ParkKit.TonalButton(L.Tr("重试"),"\uE72C",onClick:()=>_=Refresh(edit,settings.BeginPlaybackHistory())));
+                }
             }
         }
     }
@@ -74,7 +109,7 @@ internal sealed class ScopedSearchHistory:StackPanel
             await AppHost.Instance.Database.KeywordsAsync(scope,new KeywordHistoryEdit.Remember(word),permission);
             if(IsLoaded&&settings.MaySavePlayback(permission))owner.OpenSource(source,word);
         }catch(Exception){
-            if(IsLoaded&&settings.MaySavePlayback(permission))Children.Add(new TextBlock{Text=L.Tr("保存失败，请重试")});
+            if(IsLoaded&&settings.MaySavePlayback(permission))owner.ShowToast(L.Tr("保存失败，请重试"),severity:InfoBarSeverity.Error);
         }
     }
 }

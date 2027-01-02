@@ -11,6 +11,182 @@ using Windows.Storage.Streams;
 
 namespace Park.App.Controls;
 
+internal sealed class PrivatePreviewSlot
+{
+    private readonly Image _target;
+    private readonly UIElement? _placeholder;
+    private Func<bool, CancellationToken, Task<byte[]>>? _fetch;
+    private bool _forced;
+    private BitmapBounds? _crop;
+    private Action<bool>? _failed;
+    private int _decodePixelWidth;
+    private bool _subscribed;
+    private bool? _loadedBlurred;
+    private CancellationTokenSource? _pending;
+    private int _generation;
+
+    public PrivatePreviewSlot(Image target, UIElement? placeholder = null)
+    {
+        _target = target;
+        _placeholder = placeholder;
+        _target.Loaded += OnLoaded;
+        _target.Unloaded += OnUnloaded;
+    }
+
+    public void Bind(
+        Func<bool, CancellationToken, Task<byte[]>>? fetch,
+        bool forced = false,
+        BitmapBounds? crop = null,
+        Action<bool>? failed = null,
+        int decodePixelWidth = 0)
+    {
+        _generation++;
+        _pending?.Cancel();
+        _pending = null;
+        _fetch = fetch;
+        _forced = forced;
+        _crop = crop;
+        _failed = failed;
+        _decodePixelWidth = decodePixelWidth;
+        ClearVisual();
+        if (_fetch is null)
+        {
+            UnsubscribePrivacy();
+            return;
+        }
+        if (_target.IsLoaded)
+        {
+            SubscribePrivacy();
+            _ = LoadAsync(false);
+        }
+    }
+
+    public void Clear()
+    {
+        _generation++;
+        _pending?.Cancel();
+        _pending = null;
+        _fetch = null;
+        _failed = null;
+        UnsubscribePrivacy();
+        ClearVisual();
+    }
+
+    public void Refresh()
+    {
+        if (_target.IsLoaded && _fetch is not null) _ = LoadAsync(true);
+    }
+
+    private void ClearVisual()
+    {
+        _loadedBlurred = null;
+        _target.Source = null;
+        if (_placeholder is not null) _placeholder.Visibility = Visibility.Visible;
+    }
+
+    private void SubscribePrivacy()
+    {
+        if (_subscribed) return;
+        _subscribed = true;
+        AppSettings.Instance.CoverPrivacyChanged += OnPrivacyChanged;
+    }
+
+    private void UnsubscribePrivacy()
+    {
+        if (!_subscribed) return;
+        _subscribed = false;
+        AppSettings.Instance.CoverPrivacyChanged -= OnPrivacyChanged;
+    }
+
+    private void OnPrivacyChanged()
+    {
+        if (_forced || _fetch is null) return;
+        _generation++;
+        _pending?.Cancel();
+        _pending = null;
+        void Run()
+        {
+            if (!_subscribed || _fetch is null) return;
+            var wantBlur = AppSettings.Instance.BlurCovers;
+            if (_loadedBlurred != wantBlur || _target.Source is null)
+            {
+                ClearVisual();
+                _ = LoadAsync(false);
+            }
+        }
+        if (_target.DispatcherQueue.HasThreadAccess) Run();
+        else _target.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, Run);
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_fetch is null) return;
+        SubscribePrivacy();
+        var wantBlur = _forced || AppSettings.Instance.BlurCovers;
+        // Preserve already-decoded cover across retained page / cached section re-attach
+        // unless privacy blur state changed while unloaded.
+        if (_target.Source is not null && _loadedBlurred == wantBlur) return;
+        ClearVisual();
+        _ = LoadAsync(false);
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        UnsubscribePrivacy();
+        _pending?.Cancel();
+        _pending = null;
+    }
+
+    private async Task LoadAsync(bool refresh)
+    {
+        var fetch = _fetch;
+        if (fetch is null || !_target.IsLoaded) return;
+        var gen = ++_generation;
+        _pending?.Cancel();
+        using var own = new CancellationTokenSource();
+        _pending = own;
+        var ct = own.Token;
+        var blurred = _forced || AppSettings.Instance.BlurCovers;
+        var crop = _crop;
+        var decodeWidth = _decodePixelWidth;
+        _failed?.Invoke(false);
+        try
+        {
+            await PrivatePreview.LoadGate.WaitAsync(ct);
+            ImageSource bitmap;
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                var bytes = await fetch(refresh, ct);
+                ct.ThrowIfCancellationRequested();
+                bitmap = await PrivatePreview.Decode(bytes, blurred, crop, ct, decodeWidth);
+            }
+            finally { PrivatePreview.LoadGate.Release(); }
+
+            ct.ThrowIfCancellationRequested();
+            if (gen != _generation || !_target.IsLoaded) return;
+            if ((_forced || AppSettings.Instance.BlurCovers) != blurred)
+            {
+                ClearVisual();
+                _ = LoadAsync(false);
+                return;
+            }
+            _loadedBlurred = blurred;
+            _target.Source = bitmap;
+            if (_placeholder is not null) _placeholder.Visibility = Visibility.Collapsed;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch
+        {
+            if (gen == _generation && _target.IsLoaded) _failed?.Invoke(true);
+        }
+        finally
+        {
+            if (ReferenceEquals(_pending, own)) _pending = null;
+        }
+    }
+}
+
 /// <summary>仅用于封面和缩略预览，不改变正文、导出或缓存的文件。</summary>
 internal static class PrivatePreview
 {
@@ -19,32 +195,9 @@ internal static class PrivatePreview
     public static Action<bool> Bind(Image target,Func<bool,CancellationToken,Task<byte[]>> fetch,bool forced=false,
         UIElement? placeholder=null,BitmapBounds? crop=null,Action<bool>? failed=null,int decodePixelWidth=0)
     {
-        var settings=AppSettings.Instance;bool subscribed=false;
-        void Clear(){target.Source=null;if(placeholder!=null)placeholder.Visibility=Visibility.Visible;}
-        var loader=new CoverPrivacyLoader<ImageSource>(forced,()=>settings.BlurCovers,()=>subscribed&&target.IsLoaded,
-            async (refresh,blurred,ct)=>{
-                await LoadGate.WaitAsync(ct);
-                try
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var bytes=await fetch(refresh,ct);
-                    ct.ThrowIfCancellationRequested();
-                    return await Decode(bytes,blurred,crop,ct,decodePixelWidth);
-                }
-                finally { LoadGate.Release(); }
-            },
-            Clear,bitmap=>{target.Source=bitmap;if(placeholder!=null)placeholder.Visibility=Visibility.Collapsed;},value=>failed?.Invoke(value));
-        void Privacy(){
-            // 来自主 UI 的开关立即撤下旧图；从后台恢复设置则排进最高优先级 UI 工作。
-            if(forced)return;loader.Invalidate();
-            void Run(){if(subscribed)_=loader.LoadAsync(false);}
-            if(target.DispatcherQueue.HasThreadAccess)Run();else target.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High,Run);
-        }
-        void Start(){if(subscribed)return;subscribed=true;settings.CoverPrivacyChanged+=Privacy;_=loader.LoadAsync(false);}
-        target.Loaded+=(_,_)=>Start();
-        target.Unloaded+=(_,_)=>{settings.CoverPrivacyChanged-=Privacy;subscribed=false;loader.Unload();};
-        if(target.IsLoaded)Start();else Clear();
-        return refresh=>{if(target.IsLoaded)_=loader.LoadAsync(refresh);};
+        var slot = new PrivatePreviewSlot(target, placeholder);
+        slot.Bind(fetch, forced, crop, failed, decodePixelWidth);
+        return refresh => { if (refresh) slot.Refresh(); else if (target.IsLoaded) slot.Bind(fetch, forced, crop, failed, decodePixelWidth); };
     }
 
     internal static async Task<ImageSource> Decode(byte[] bytes,bool blur,BitmapBounds? crop,CancellationToken ct,int decodePixelWidth=0){

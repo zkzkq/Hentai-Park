@@ -75,30 +75,68 @@ import UIKit
         title: row.title, incognito: true, showBack: true, tr: tr, back: { self.selection = nil },
         recording: selection)
     } else {
-      VStack(alignment: .leading) {
+      VStack(alignment: .leading, spacing: 0) {
         ParkSubpageHeader(title: tr("录制分卷"), backLabel: tr("返回"), back: back) { EmptyView() }
         if failed {
-          Button(tr("无法读取录制文件") + " · " + tr("重试")) { retry += 1 }
+          ParkEmptyStateView(icon: "exclamationmark.triangle", title: tr("无法读取录制文件"))
+          Button(tr("重试")) { retry += 1 }
+            .buttonStyle(ParkGlassPillButtonStyle())
+            .frame(maxWidth: .infinity)
         } else if let rows {
-          if rows.isEmpty { ParkEmptyStateView(icon: "record.circle", title: tr("暂无内容")) }
-          List(rows) { row in
-            VStack(alignment: .leading) {
-              Text(row.title)
-              Text(tr(status(row))).foregroundColor(.secondary)
-              if recorder.contains(row.libraryID) {
-                Button(tr("停止录制")) { recorder.stop(row.libraryID) }
-                  .disabled(recorder.isStopping(row.libraryID))
-              } else {
-                ForEach(row.volumes, id: \.self) { number in
-                  Button(tr("录制分卷") + " " + String(UInt64(number) + 1)) {
-                    selection = RecordingVolume(row, number: number)
+          if rows.isEmpty {
+            ParkEmptyStateView(icon: "record.circle", title: tr("暂无内容"))
+          } else {
+            List {
+              ForEach(rows) { row in
+                let active = recorder.contains(row.libraryID)
+                let stopping = recorder.isStopping(row.libraryID)
+                VStack(alignment: .leading, spacing: ParkGap.s) {
+                  HStack(alignment: .center, spacing: ParkGap.m) {
+                    ParkSettingsIconBadge(
+                      systemName: active ? "record.circle.fill" : (row.unavailable == true ? "exclamationmark.circle" : "film"),
+                      size: 36
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                      Text(row.title)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(2)
+                      Text(tr(status(row)))
+                        .font(.caption)
+                        .foregroundStyle(active ? .red : .secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if active {
+                      Button(role: .destructive) {
+                        recorder.stop(row.libraryID)
+                      } label: {
+                        Label(tr("停止录制"), systemImage: "stop.circle.fill")
+                      }
+                      .buttonStyle(ParkGlassPillButtonStyle())
+                      .disabled(stopping)
+                    }
+                  }
+                  if !active && !row.volumes.isEmpty {
+                    ParkFlowLayout(spacing: ParkGap.s, lineSpacing: ParkGap.s) {
+                      ForEach(row.volumes, id: \.self) { number in
+                        Button {
+                          selection = RecordingVolume(row, number: number)
+                        } label: {
+                          Label(tr("录制分卷") + " " + String(UInt64(number) + 1), systemImage: "play.fill")
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(ParkGlassPillButtonStyle())
+                      }
+                    }
                   }
                 }
+                .padding(.vertical, ParkGap.xs)
               }
-            }.buttonStyle(.borderless)
+            }
+            .parkPageSurface()
           }
         } else { ParkPageLoading() }
       }
+      .parkPageSurface()
       .task(id: retry) {
         repeat {
           do {

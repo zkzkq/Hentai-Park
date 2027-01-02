@@ -91,9 +91,6 @@ function MultiSourceFilter({ label, options, value, onChange }: {
         aria-pressed={active} onClick={() => onChange(active
           ? selected.filter(v => v !== option.value)
           : [...selected, option.value])}>
-        {active && <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="m2 8 4 4 8-8" stroke="currentColor" strokeWidth="2" fill="none" />
-        </svg>}
         {option.label}
       </button>;
     })}

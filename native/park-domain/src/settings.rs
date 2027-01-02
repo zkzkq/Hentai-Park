@@ -244,3 +244,40 @@ pub fn normalize(settings: &mut Map<String, Value>) {
         settings.insert("homeCategories".into(), expand(interests).into());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::valid;
+    use serde_json::json;
+
+    #[test]
+    fn history_locations_are_independent_boolean_preferences() {
+        for key in ["showContinueShelf", "showHistoryTab"] {
+            assert!(valid(key, &json!(true)));
+            assert!(valid(key, &json!(false)));
+            assert!(!valid(key, &json!("false")));
+            assert!(!valid(key, &json!(1)));
+        }
+    }
+
+    #[test]
+    fn vertical_playback_choices() {
+        for mode in ["ask", "standard", "immersive"] {
+            assert!(valid("verticalPlaybackMode", &json!(mode)));
+        }
+        assert!(!valid("verticalPlaybackMode", &json!("")));
+        assert!(!valid("verticalPlaybackMode", &json!(true)));
+    }
+
+    #[test]
+    fn validates_close_action_and_legacy_tray_preference() {
+        assert!(valid("closeAction", &json!("ask")));
+        assert!(valid("closeAction", &json!("tray")));
+        assert!(valid("closeAction", &json!("exit")));
+        assert!(!valid("closeAction", &json!("minimize")));
+        assert!(!valid("closeAction", &json!(true)));
+        assert!(valid("closeToTray", &json!(true)));
+        assert!(valid("closeToTray", &json!(false)));
+        assert!(!valid("closeToTray", &json!("tray")));
+    }
+}

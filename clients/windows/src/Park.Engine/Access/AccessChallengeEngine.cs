@@ -20,7 +20,8 @@ public sealed record AgeGateRule(
     string? DateSelector = null,
     string? RawRuleJson = null,
     bool HasAuto = false,
-    bool IsMultiStage = false);
+    bool IsMultiStage = false,
+    bool HasBirthDate = false);
 
 /// <summary>
 /// Browser interaction & challenge-detection engine aligned across Android, Apple, Windows, and Web:
@@ -138,7 +139,8 @@ public static class AccessChallengeEngine
             selector, ready, reqCookies, click, check, dateSel,
             RawRuleJson: conf.ToJsonString(),
             HasAuto: auto is not null,
-            IsMultiStage: isMultiStage);
+            IsMultiStage: isMultiStage,
+            HasBirthDate: birth != null);
     }
 
     public static async Task<bool> HasRequiredCookiesAsync(
@@ -196,7 +198,7 @@ public static class AccessChallengeEngine
         var navigating = false;
         long? submittedGeneration = null;
         var submissions = 0;
-        const int maxSubmissions = 4;
+        var maxSubmissions = rule.HasBirthDate ? 1 : 4;
         string? stableMarker = null;
         long stableSinceMs = 0;
 
@@ -248,7 +250,11 @@ public static class AccessChallengeEngine
                 else if (state is null || changed)
                 {
                     submittedGeneration = currentGen;
+                    if (rule.HasBirthDate) submissions = maxSubmissions;
                 }
+                // 表单已提交却又回到同一确认层，交给用户处理，不重新填写或点击。
+                if (rule.HasBirthDate && submissions >= maxSubmissions && !changed &&
+                    submittedGeneration != currentGen && state == "WAITING") return false;
 
                 if (!changed && state is not null && state.StartsWith("READY:", StringComparison.Ordinal) &&
                     await HasRequiredCookiesAsync(webView, targetUrl, rule.RequiredCookies, ct))

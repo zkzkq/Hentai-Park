@@ -1,18 +1,22 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { StatusMessage, applySeedTheme, confirmAction, hexToSeedColor, seedColorToHex, showToast } from '@hentai-park/design-system';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { StatusMessage, confirmAction, hexToSeedColor, seedColorToHex, showToast } from '@hentai-park/design-system';
 import { api } from './api.js';
 import { BlockPreferences, normalizeBlockDraft } from './block-preferences.js';
 import { CollectionPreferences } from './collection-preferences.js';
 import { BackupControls, useBackupDraft } from './settings-backup.js';
+import { InstanceAccount, InstanceNetwork } from './instance-settings.js';
 import { SettingsIndex } from './settings-index.js';
 import { SourceOrderPreferences } from './home-preferences.js';
 import { languageNames, t } from './i18n.js';
 import { LanguageTools } from './language-tools.js';
+import { SoftwareUpdates } from './software-updates.js';
 import { MaintenanceStatus } from './maintenance-status.js';
-import { resolveThemePreference, setThemeMode } from './native.js';
+import { setThemePreference } from './native.js';
 import { PageHeader, StateView, errorMessage, useAsync } from './page-ui.js';
-import { PreferenceFields, comicKeys, novelKeys } from './preference-fields.js';
+import { PreferenceFields, PreferenceGroups, comicGroups, novelGroups, shelfGroups } from './preference-fields.js';
 import { TavernConnectionEditor } from './tavern-connections.js';
+import { RecentChangesPanel } from './shared/recent-changes.js';
+import { TabChangesContext } from './shared/tab-changes.js';
 import { RuntimeSettings } from './runtime-settings.js';
 import { StorageControls } from './storage-controls.js';
 
@@ -20,13 +24,15 @@ import { ActiveRoot, settingsSectionTitles } from './app/app-context.js';
 export { settingsSectionTitles };
 
 const SEED_PRESETS = ['#c96442', '#b8862f', '#5f8a62', '#4f6fb8', '#8a5c9e', '#c25878'];
+const supportsColorInput = typeof document !== 'undefined'
+  && Object.assign(document.createElement('input'), { type: 'color' }).type === 'color';
 
 const settingsKeyGroups: Record<string, string[]> = {
   appearance: ['theme', 'seedColor', 'language', 'gridColumns', 'previewColumns', 'homePreferLatest', 'albumColumns', 'albumCollapsed', 'homeSourceOrder', 'homeHiddenSources'],
-  reading: [...comicKeys, ...novelKeys, 'novelSpeechRate'],
+  reading: [...[...comicGroups, ...novelGroups].flatMap(group => group.keys), 'novelSpeechRate'],
   playback: ['playbackRate', 'danmakuArea', 'voiceBackgroundPlayback'],
-  shortVideo: ['shortVideoPreloadCount', 'shortVideoRetainedCount'],
-  shelf: ['pdfPagesPerFile', 'askCategoryOnFavorite', 'librarySort', 'librarySortAsc', 'libraryDisplay', 'historyDisplay', 'downloadDisplay', 'libraryFilterKind', 'libraryFilterDownloaded', 'libraryFilterUnread', 'badgeUnread', 'badgeDownloaded', 'badgeSource', 'libraryUpdateHours', 'updateOnlyMultiChapter', 'updateSkipUnread', 'updateSkipNotStarted', 'autoDownloadNew', 'deleteAfterRead', 'siteConcurrency', 'taskConcurrency', 'pageConcurrency'],
+  shortVideo: ['verticalPlaybackMode','shortVideoPreloadCount', 'shortVideoRetainedCount'],
+  shelf: [...shelfGroups.flatMap(group => group.keys), 'showContinueShelf', 'showHistoryTab', 'siteConcurrency', 'taskConcurrency', 'pageConcurrency'],
   search: ['autoTranslateContent', 'autoTranslateSearch', 'tagDownloadReminders', 'contentTranslationEnabled', 'translateTargets', 'aggregateExcluded', 'tagDownloadIgnoredSources'],
   network: ['dataSavingMode', 'imageConcurrency', 'autoSourceUpdates'],
   privacy: ['incognito', 'onlineSearchSuggestions', 'coverBlur', 'appLockEnabled', 'appLockAfter', 'ageConfirmed'],
@@ -41,6 +47,16 @@ const stableValue = (value: unknown) => JSON.stringify(value, (_key, item) => {
   return Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)));
 });
 
+// The textareas display missing and empty rule lists identically. Keep raw
+// lines while typing, but compare the values that would actually be saved.
+function sameSetting(key: string, a: unknown, b: unknown) {
+  if (['blockedWords', 'blockedAuthors', 'blockedWorks'].includes(key)) {
+    const lines = (value: unknown) => Array.isArray(value) ? value.filter(line => String(line).trim()) : value ?? [];
+    return stableValue(lines(a)) === stableValue(lines(b));
+  }
+  return stableValue(a) === stableValue(b);
+}
+
 export function SettingsPage({ navigate }: { navigate: (url: string) => void }) {
   const backupDraft = useBackupDraft();
   const state = useAsync(() => Promise.all([api.session.get(), api.settings(), api.diagnostics()]), []);
@@ -52,6 +68,8 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   const [currentPin, setCurrentPin] = useState('');
   const [hasPin, setHasPin] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [savingPreference, setSavingPreference] = useState(false);
+  const writing = busy || savingPreference;
   const [external, setExternal] = useState(false);
   const currentVersion = useRef(version);
   currentVersion.current = version;
@@ -105,7 +123,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     }
   };
 
-  const dirty = (key: string) => stableValue(settings[key]) !== stableValue(savedSettings[key]);
+  const dirty = (key: string) => !sameSetting(key, settings[key], savedSettings[key]);
   const unsaved = Object.keys(settingsKeyGroups).filter(section => settingsKeyGroups[section]!.some(dirty));
 
   useEffect(() => {
@@ -119,6 +137,11 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   }, [unsaved.length]);
 
   const discardSection = () => {
+    if (writing) return;
+    if (active === 'privacy') {
+      setCurrentPin('');
+      setPinDraft('');
+    }
     setSettings(current => {
       const next = { ...current };
       for (const key of settingsKeyGroups[active] ?? []) {
@@ -137,15 +160,29 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       const next = { ...latest };
       for (const [key, value] of Object.entries(prior)) {
         const baseline = Object.hasOwn(submitted, key) ? settings[key] : savedSettings[key];
-        if (stableValue(value) !== stableValue(baseline)) next[key] = value;
+        if (!sameSetting(key, value, baseline)) next[key] = value;
       }
       return next;
     });
   }
 
+  const { blocks } = useContext(TabChangesContext);
+  useLayoutEffect(() => blocks.onSaved((previous, result) => {
+    if (currentVersion.current !== previous || unsaved.includes('filter')) {
+      setExternal(true);
+      return;
+    }
+    mergeSaved(result.settings, {});
+    setVersion(result.version);
+    currentVersion.current = result.version;
+    setSaveMessage('');
+  }));
+
+  const pinRequired = !hasPin && !state.data?.[0].hasInstanceCredential;
+  const savePinFirst = settings.appLockEnabled !== true && (pinRequired || (!hasPin && pinDraft.length > 0));
   const save = async () => {
-    if (busy || external || version === undefined) return;
-    const invalid = document.querySelector<HTMLInputElement>('.settings-section-content input:invalid');
+    if (writing || external || version === undefined) return;
+    const invalid = document.querySelector<HTMLInputElement>('.settings-section-content input:invalid:not(#privacy-pin)');
     if (invalid) {
       let ancestor: HTMLElement | null = invalid.parentElement;
       while (ancestor) {
@@ -161,7 +198,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     try {
       const allowed = new Set(settingsKeyGroups[active] ?? []);
       const patch = Object.fromEntries(Object.entries(settings).filter(([key, value]) =>
-        allowed.has(key) && stableValue(value) !== stableValue(savedSettings[key])));
+        allowed.has(key) && !sameSetting(key, value, savedSettings[key])));
       if (!Object.keys(patch).length) {
         setSaveMessage(t('没有需要保存的更改'));
         return;
@@ -182,6 +219,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   };
 
   const saveAppLockPin = async () => {
+    if (writing) return;
     if (pinDraft.trim().length < 4) {
       setSaveMessage(t('应用锁 PIN 至少需要 4 个字符。'));
       return;
@@ -211,8 +249,19 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
   const layout = useRef<HTMLDivElement>(null);
   const previousSection = useRef(section);
   useLayoutEffect(() => {
-    if (!visible || !state.data || version === undefined) return;
+    if (!visible) {
+      // Reopening the root is not a Back action from a settings detail.
+      previousSection.current = undefined;
+      setCurrentPin('');
+      setPinDraft('');
+      return;
+    }
+    if (!state.data || version === undefined) return;
     const previous = previousSection.current;
+    if (previous === 'privacy' && previous !== section) {
+      setCurrentPin('');
+      setPinDraft('');
+    }
     previousSection.current = section;
     if (previous === section || !window.matchMedia('(max-width: 900px)').matches) return;
     const selector = section ? '.settings-section-content h1'
@@ -234,36 +283,50 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     homeCategories: '首页内容与顺序', domainOrder: '首页内容与顺序',
   };
   const immediateSetting = async (key: string, value: unknown, label = immediateLabels[key] ?? key) => {
-    if (busy || external || version === undefined) return;
-    const previousTheme = resolveThemePreference(settings.theme);
-    if (key === 'theme') setThemeMode(resolveThemePreference(value));
-    if (key === 'seedColor') applySeedTheme(value as number | string | undefined, resolveThemePreference(settings.theme));
-    setBusy(true);
-    setSaveMessage(t('正在保存…'));
+    if (writing || external || version === undefined) return;
+    if (key === 'appLockEnabled' && value === true && savePinFirst) return;
+    if (key === 'theme') setThemePreference(value);
+    // The shared preferences provider applies the committed palette, including
+    // browser chrome. A rejected PATCH must leave the previous palette intact.
+    setSavingPreference(true);
     try {
       const result = await api.updateSettings({ [key]: value }, currentVersion.current);
       currentVersion.current = result.version;
       setVersion(result.version);
       mergeSaved(result.settings, { [key]: value });
-      if (key === 'theme') setThemeMode(resolveThemePreference(result.settings.theme));
+      if (key === 'theme') setThemePreference(result.settings.theme);
       setExternal(false);
-      setSaveMessage(t('已保存 {section}', { section: t(label) }));
+      setSaveMessage('');
+      showToast(t('已保存 {section}', { section: t(label) }), 'success');
     } catch (error) {
-      if (key === 'theme') setThemeMode(previousTheme);
+      if (key === 'theme') setThemePreference(settings.theme);
       setSaveMessage(errorMessage(error));
     } finally {
-      setBusy(false);
+      setSavingPreference(false);
     }
   };
 
-  const field = (key: string, label: string, checked: boolean) => (
+  // Disabled form controls drop keyboard focus in several browsers. Keep the
+  // current control reachable during a short write and guard activation instead.
+  const immediateControl = (unavailable = false) => ({
+    disabled: external || unavailable,
+    'aria-disabled': writing || external || unavailable,
+    onMouseDown: (event: MouseEvent) => { if (writing) event.preventDefault(); },
+    onClick: (event: MouseEvent) => { if (writing) event.preventDefault(); },
+    onKeyDown: (event: KeyboardEvent) => {
+      if (writing && !event.ctrlKey && !event.metaKey && !['Tab', 'Escape'].includes(event.key)) event.preventDefault();
+    },
+  });
+
+  const field = (key: string, label: string, checked: boolean, detail?: string) => (
     <label className="settings-toggle">
-      <span>{t(label)}</span>
+      <span>{t(label)}{detail && <small>{t(detail)}</small>}</span>
       <input
         type="checkbox"
         role={key === 'ageConfirmed' ? undefined : 'switch'}
         checked={checked}
-        disabled={busy || external}
+        {...immediateControl(key === 'ageConfirmed' ? busy : key === 'appLockEnabled' && savePinFirst)}
+        aria-describedby={key === 'appLockEnabled' && !hasPin ? 'privacy-pin-hint' : undefined}
         onChange={(event) =>
           key === 'ageConfirmed'
             ? setSettings((prior) => ({ ...prior, [key]: event.target.checked }))
@@ -275,14 +338,33 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
 
   const saveButton = unsaved.includes(active) && (
     <div className="action-row settings-save" data-dirty={unsaved.includes(active)}>
-      <button className="primary-link" disabled={busy || external || !unsaved.includes(active)} onClick={() => void save()}>
+      <button className="primary-link" aria-disabled={writing || external} disabled={busy || external || !unsaved.includes(active)} onClick={() => void save()}>
         {t('保存设置')}
       </button>
-      <button type="button" className="chip" disabled={busy} onClick={discardSection}>{t('撤销')}</button>
+      <button type="button" className="chip" disabled={busy} aria-disabled={writing} onClick={discardSection}>{t('撤销')}</button>
       <span role="status">{t(titles[active])} · {t('尚未保存')}</span>
     </div>
   );
 
+  const accentHex = seedColorToHex(settings.seedColor as number | string | undefined) ?? '#c96442';
+  const customColor = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const input = customColor.current;
+    if (!input) return;
+    // Native pickers can emit many input events during one drag. Only the
+    // committed change should write settings, and a cancellation writes nothing.
+    const commit = () => {
+      const value = seedColorToHex(input.value.trim());
+      input.value = accentHex;
+      if (value && value !== accentHex) void immediateSetting('seedColor', hexToSeedColor(value));
+    };
+    input.addEventListener('change', commit);
+    return () => input.removeEventListener('change', commit);
+  });
+  useLayoutEffect(() => {
+    if (customColor.current) customColor.current.value = accentHex;
+  }, [accentHex]);
+  const accentNames = [t('赤陶色'), t('琥珀色'), t('苔绿色'), t('靛蓝色'), t('紫罗兰色'), t('玫瑰色')];
   let content: ReactNode;
   switch (active) {
     case 'appearance':
@@ -301,8 +383,8 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
                 <button
                   key={value}
                   className="chip"
-                  aria-pressed={(settings.theme ?? 'dark') === value}
-                  disabled={busy || external}
+                  aria-pressed={(settings.theme ?? 'system') === value}
+                  aria-disabled={writing || external}
                   onClick={() => void immediateSetting('theme', value)}
                 >
                   {t(label)}
@@ -314,29 +396,39 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           <fieldset className="theme-options accent-options">
             <legend>{t('主题强调色')}</legend>
             <div className="action-row">
-              {SEED_PRESETS.map((hex) => {
-                const selectedSwatch = (seedColorToHex(settings.seedColor as number | string | undefined) ?? '#c96442') === hex.toLowerCase();
+              {SEED_PRESETS.map((hex, index) => {
+                const selectedSwatch = accentHex === hex;
                 return (
                   <button
                     key={hex}
                     type="button"
                     className="accent-swatch"
-                    aria-label={hex}
+                    aria-label={accentNames[index]}
+                    title={hex}
                     aria-pressed={selectedSwatch}
-                    disabled={busy || external}
+                    aria-disabled={writing || external}
                     onClick={() => void immediateSetting('seedColor', hexToSeedColor(hex))}
-                    style={{ background: hex }}
-                  />
+                    style={{ color: hex }}
+                  >
+                    <span className="accent-name">{accentNames[index]}</span>
+                  </button>
                 );
               })}
-              <input
-                type="color"
-                aria-label={t('自定义强调色')}
-                title={t('自定义强调色')}
-                value={seedColorToHex(settings.seedColor as number | string | undefined) ?? '#c96442'}
-                disabled={busy || external}
-                onChange={(e) => void immediateSetting('seedColor', hexToSeedColor(e.target.value))}
-              />
+              <label className="accent-custom">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <path d="m14 6 3-3a3 3 0 0 1 4 4l-3 3M10 6l8 8M12 8 3 17v4h4l9-9" />
+                </svg>
+                <input
+                  type={supportsColorInput ? 'color' : 'text'}
+                  dir="ltr"
+                  aria-label={t('自定义强调色')}
+                  title={t('自定义强调色')}
+                  ref={customColor}
+                  defaultValue={accentHex}
+                  {...immediateControl()}
+                />
+                <span className="accent-name">{t('自定义强调色')} {supportsColorInput && <bdi dir="ltr">{accentHex}</bdi>}</span>
+              </label>
             </div>
           </fieldset>
 
@@ -344,7 +436,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             {t('界面语言')}
             <select
               value={String(settings.language ?? '')}
-              disabled={busy || external}
+              {...immediateControl()}
               onChange={(event) => void immediateSetting('language', event.target.value)}
             >
               <option value="">{t('跟随系统')}</option>
@@ -363,7 +455,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           />
           <details className="advanced-options">
             <summary>{t('首页内容与顺序')}</summary>
-            <CollectionPreferences kind="home" settings={settings} disabled={busy || external} onChange={(patch) => {
+            <CollectionPreferences kind="home" settings={settings} disabled={busy || external} pending={savingPreference} onChange={(patch) => {
               const [key, value] = Object.entries(patch)[0]!;
               void immediateSetting(key, value);
             }} />
@@ -380,7 +472,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           <details className="preference-settings-group" open>
             <summary>{t('漫画阅读')}</summary>
             <div className="preference-group-fields">
-              <PreferenceFields keys={comicKeys} settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
+              <PreferenceGroups groups={comicGroups} settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
               <button
                 type="button"
                 className="chip"
@@ -399,9 +491,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
           <details className="preference-settings-group">
             <summary>{t('小说阅读')}</summary>
             <div className="preference-group-fields">
-              <PreferenceFields keys={novelKeys} settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
+              <PreferenceGroups groups={novelGroups} settings={settings} onChange={(patch) => setSettings({ ...settings, ...patch })} />
               <label>
-                {t('朗读速度')}
+                {t('朗读速度')} (×)
                 <input
                   type="number"
                   min={0.5}
@@ -432,7 +524,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
         <section className="settings-panel">
           <PreferenceFields
             keys={active === 'shortVideo'
-              ? ['shortVideoPreloadCount', 'shortVideoRetainedCount']
+              ? ['verticalPlaybackMode','shortVideoPreloadCount', 'shortVideoRetainedCount']
               : ['playbackRate', 'danmakuArea', 'voiceBackgroundPlayback']}
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
@@ -456,32 +548,18 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               {t('查看后台下载与进度')}
             </a>
           </div>
-          <RuntimeSettings settings={settings} onChange={setSettings} section="downloads" />
-          <PreferenceFields
-            keys={[
-              'pdfPagesPerFile',
-              'askCategoryOnFavorite',
-              'librarySort',
-              'librarySortAsc',
-              'libraryDisplay',
-              'historyDisplay',
-              'downloadDisplay',
-              'libraryFilterKind',
-              'libraryFilterDownloaded',
-              'libraryFilterUnread',
-              'badgeUnread',
-              'badgeDownloaded',
-              'badgeSource',
-              'libraryUpdateHours',
-              'updateOnlyMultiChapter',
-              'updateSkipUnread',
-              'updateSkipNotStarted',
-              'autoDownloadNew',
-              'deleteAfterRead',
-            ]}
-            settings={settings}
-            onChange={(patch) => setSettings({ ...settings, ...patch })}
-          />
+          <fieldset className="settings-group preference-group-fields">
+            <legend>{t('历史记录显示位置')}</legend>
+            <PreferenceFields keys={['showContinueShelf', 'showHistoryTab']} settings={settings}
+              onChange={patch => setSettings({ ...settings, ...patch })} />
+            <small>{t('适用于首页和所有分类。隐藏不影响历史和进度的保存。')} {t('窄屏时可在收藏和历史之间切换，宽屏时历史始终在侧栏中。')}</small>
+          </fieldset>
+          <PreferenceGroups groups={shelfGroups} settings={settings}
+            onChange={patch => setSettings({ ...settings, ...patch })} />
+          <fieldset className="settings-group preference-group-fields">
+            <legend>{t('同时下载上限')}</legend>
+            <RuntimeSettings settings={settings} onChange={setSettings} section="downloads" />
+          </fieldset>
           {saveButton}
         </section>
       );
@@ -526,10 +604,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               {t('管理站点与验证状态')}
             </a>
           </div>
-          <details className="advanced-options">
-            <summary>{t('详细信息')}</summary>
-            <p>{t('访问边界由各站点声明和宿主校验；代理、数据路径和下载根目录由部署配置管理，重启生效。')}</p>
-          </details>
         </section>
       );
       break;
@@ -547,12 +621,12 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               type="checkbox"
               role="switch"
               checked={settings.incognito === true}
-              disabled={busy || external}
+              {...immediateControl()}
               onChange={(event) => void immediateSetting('incognito', event.target.checked)}
             />
           </label>
-          {field('onlineSearchSuggestions', '在线搜索联想', settings.onlineSearchSuggestions === true)}
-          <p>{t('开启后，输入中的关键词、链接或编号会发送给本实例，并可能发送给站点。无痕模式下暂停。')}</p>
+          {field('onlineSearchSuggestions', '联网获取搜索建议', settings.onlineSearchSuggestions === true,
+            '开启后，输入中的关键词、链接或编号会发送给本实例，并可能发送给站点。无痕模式下暂停。')}
           {field('coverBlur', '模糊封面', settings.coverBlur === true)}
           {field('appLockEnabled', '启用应用锁', settings.appLockEnabled === true)}
           {settings.appLockEnabled === true && (
@@ -570,22 +644,27 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
                   onChange={(event) => setCurrentPin(event.target.value)} />
               </label>
             )}
-            <label style={{ flex: 1 }}>
-              {hasPin ? t('更新应用锁 PIN') : t('设置应用锁 PIN（推荐）')}
-              <input
-                type="password"
-                autoComplete="new-password"
-                minLength={4}
-                maxLength={64}
-                value={pinDraft}
+            <div className="lock-pin-field">
+              <label htmlFor="privacy-pin">
+                {hasPin ? t('更新应用锁 PIN') : pinRequired ? t('应用锁 PIN（必填）') : t('应用锁 PIN')}
+              </label>
+              <input id="privacy-pin" type="password" autoComplete="new-password" required={pinRequired}
+                minLength={4} maxLength={64} disabled={busy} value={pinDraft}
+                aria-describedby="privacy-pin-hint" aria-invalid={pinDraft.length > 0 && pinDraft.trim().length < 4}
                 onChange={(e) => setPinDraft(e.target.value)}
                 placeholder={hasPin ? t('已配置独立 PIN；输入新 PIN 可替换') : t('至少 4 位字符')}
               />
-            </label>
+              <small id="privacy-pin-hint" aria-live="polite">
+                {savePinFirst ? t('请先保存 PIN，再启用应用锁。') + ' ' : ''}
+                {!hasPin && !pinDraft && state.data?.[0].hasInstanceCredential
+                  ? t('留空时，使用实例访问凭据解锁。') : t('应用锁 PIN 至少需要 4 个字符。')}
+              </small>
+            </div>
             <button
               type="button"
               className="chip"
               disabled={busy || pinDraft.trim().length < 4 || (hasPin && !currentPin)}
+              aria-disabled={writing || pinDraft.trim().length < 4 || (hasPin && !currentPin)}
               onClick={() => void saveAppLockPin()}
             >
               {t('保存 PIN')}
@@ -594,9 +673,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               <button
                 type="button"
                 className="chip"
-                disabled={busy}
+                disabled={busy} aria-disabled={writing}
                 onClick={() =>
-                  void api.session.lock().then((session) => {
+                  !writing && void api.session.lock().then((session) => {
                     if (session.locked) window.dispatchEvent(new Event('hp:app-locked'));
                   }).catch((error) => setSaveMessage(errorMessage(error)))
                 }
@@ -606,13 +685,13 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             ) : null}
           </div>
           <p>{t('应用锁触发时以毛玻璃遮罩锁定画面，不会卸载阅读或播放进度。')}</p>
-          {field('ageConfirmed', '已确认18+', settings.ageConfirmed === true)}
+          {field('ageConfirmed', '我已年满 18 周岁', settings.ageConfirmed === true)}
           <div className="action-row">
             {saveButton}
             <button
               className="secondary-link"
-              disabled={busy}
-              onClick={() => void api.session.logout().catch((error) => setSaveMessage(errorMessage(error)))}
+              disabled={busy} aria-disabled={writing}
+              onClick={() => !writing && void api.session.logout().catch((error) => setSaveMessage(errorMessage(error)))}
             >
               {t('退出会话')}
             </button>
@@ -624,9 +703,9 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     case 'subscriptions':
       content = (
         <section className="settings-panel">
-          {field('subscriptionsEnabled', '启用后台订阅检查', settings.subscriptionsEnabled !== false)}
+          {field('subscriptionsEnabled', '自动检查订阅更新', settings.subscriptionsEnabled !== false)}
           <RuntimeSettings settings={settings} onChange={setSettings} section="subscriptions" />
-          {field('notificationsEnabled', '订阅更新通知', settings.notificationsEnabled === true)}
+          {field('notificationsEnabled', '接收订阅更新通知', settings.notificationsEnabled === true)}
           <div className="action-row">
             {saveButton}
             <a className="chip" href="/subscriptions" onClick={link}>
@@ -640,7 +719,14 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
     case 'filter':
       content = (
         <section className="settings-panel">
-          {field('hidePreviews', '隐藏仅预览内容', settings.hidePreviews === true)}
+          <RecentChangesPanel changes={blocks} title={t('近期屏蔽更改')} className="recent-blocks"
+            disabled={busy || external || unsaved.includes('filter')} label={row => row.label}
+            hint={unsaved.includes('filter') ? t('请先保存或撤销本页的编辑，再解除屏蔽。') : undefined}
+            undoRow={async row => {
+              await row.onAction();
+              return t('已解除屏蔽') + ' · ' + row.title;
+            }} />
+          {field('hidePreviews', '隐藏只有预览的作品', settings.hidePreviews === true)}
           <label>
             {t('屏蔽词（每行一个）')}
             <textarea
@@ -671,7 +757,6 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             settings={settings}
             onChange={(patch) => setSettings({ ...settings, ...patch })}
           />
-          <p>{t('缓存和下载文件由当前实例统一管理；清理和离线内容入口分别位于下载页。')}</p>
           {saveButton}
         </section>
       );
@@ -705,6 +790,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
               {t('开源许可与声明')}
             </a>
           </div>
+          <SoftwareUpdates />
           <details>
             <summary>{t('关于与诊断')}</summary>
             <pre className="diagnostics" tabIndex={0} role="region" aria-label={t('详细信息')}>
@@ -721,6 +807,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
       <StateView loading={state.loading} error={state.error} empty={false}>
         {state.data && version !== undefined ? (
           <>
+            <span role="status" className="sr-only">{savingPreference ? t('正在保存…') : ''}</span>
             {external || saveMessage ? (
               <div className="settings-feedback-region">
                 {external ? (
@@ -738,10 +825,12 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
                 ) : null}
               </div>
             ) : null}
-          <SettingsIndex unsaved={unsaved} section={section} active={active} settings={settings} link={link} />
+          <SettingsIndex server={state.data[0].mode === 'server'} keyGroups={settingsKeyGroups} unsaved={unsaved} section={section} active={active} settings={settings} link={link} />
             <div className="settings-section-content">
               {section ? <PageHeader title={t(titles[active])} /> : <h2 className="settings-default-title">{t(titles[active])}</h2>}
               {content}
+              {active === 'network' && <InstanceNetwork session={state.data[0]} />}
+              {active === 'privacy' && <InstanceAccount session={state.data[0]} />}
             </div>
           </>
         ) : null}

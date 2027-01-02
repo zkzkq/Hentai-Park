@@ -12,12 +12,12 @@
 | P1-2 Web 音声 | 加载和错误信息在封面前可见，重试可用键盘聚焦 | 四组视口与主题组合中，模拟 404 后恢复资源并重试，均重新读到 8 秒时长 |
 | P1-3 Web 视频 | 浅深主题均为深色画面单独设置说明和按钮颜色 | 重试文字与背景对比度约 9.5∶1，说明文字约 12.2∶1。四组 404 样本重试后均读到 6 秒时长 |
 | P1-4 Web 筛选 | 发现和站点选项按文字宽度排布，可横滚查看，当前项和焦点随选择移入视野 | 发现页复测八语言和六种宽度，相邻文字交叠从 18/48 降至 0/48。另抽查站点页和设置页 |
-| P1-5 Android 榜单 | 收起时能看到当前选项，展开后有选中勾，补充读屏名称和展开状态 | 离线手机、平板宽窗和深浅色样本均能辨认筛选值。320 dp、1.5 倍字体下可横滚查看。读屏和联网仍待真机验证 |
+| P1-5 Android 榜单 | 收起时能看到当前选项，展开后有选中勾，补充读屏名称和展开状态 | 离线手机、平板宽窗和深浅色样本均能辨认筛选值。可横滚查看全部选项。读屏和联网仍待真机验证 |
 
 ### 其余改动与验证范围
 
 - **Web 移动与桌面**　先给出空库原因和下一步，区分筛选无匹配与确实无内容。320 × 640 下，底栏从 y=573 开始，收藏提示从 y=831 移至 303，下载提示从 881 移至 374，导入从 717 移至 210，站点管理从 740 移至 522。阅读侧栏默认收起，可独立展开。统一设置页标题和引导配色，精简相册与会话重复操作，手机输入框独占一行。类型检查和生产构建通过，使用新构建在 Chromium 抽测，部分接口为模拟数据。
-- **Android 手机与平板**　发现页共用同类错误说明，保留分站重试。大字时标题与动作分行，平板反搜缩短分组与全选的距离。空下载和订阅提供直接入口，新建角色突出保存，备份以时间为主标识并可复制完整文件名。复用已有原生核心构建 x86_64 调试包，在 API 35 隔离模拟器离线抽测。
+- **Android 手机与平板**　发现页共用同类错误说明，保留分站重试。空间不足时标题与动作分行，平板反搜缩短分组与全选的距离。空下载和订阅提供直接入口，新建角色突出保存，备份以时间为主标识并可复制完整文件名。复用已有原生核心构建 x86_64 调试包，在 API 35 隔离模拟器离线抽测。
 - **Windows**　工具栏可换行，收藏、下载和酒馆操作随内容或选择出现。区分可订阅站点与已有订阅，补充搜索空态。窄窗下选集移至画面下方，会话按消息连续展示正文和身份。Release x64 构建通过。隔离副本在 554、784、1424 三种可用宽度对七类页面离屏抽样，未覆盖完整播放与会话分支流程。
 - **Linux**　缺省省流量模式与设置统一为关闭，明确设置的节流模式仍生效。搜索移至站点列表前，共同错误减少重复，空下载可直接导入。精简反搜和会话配置，补齐英文设置等文案。桌面构建通过，在 WSL 的 Xvfb 中抽查英文设置、发现和下载。已加启动重试，原初始化故障未再次复现，未验证该路径的恢复结果。
 - **iPhone、iPad、macOS**　分栏按扣除侧栏后的宽度计算，消除最小宽度大于上限的约束。辅助字号下封面与标题纵排。收藏和下载区分空库与无匹配，下载等待游戏队列结果。会话区分用户与角色，分支操作归入单条消息菜单。仅完成源码和 Swift 语法树对照，本机无 Apple 构建及运行环境。
@@ -72,17 +72,17 @@ P1 表示有实测证据的误操作风险、核心信息缺失或恢复入口�
 
 手机和平板离线进入排行榜，深浅色均只见五个下箭头。点开后能看到选项，收起时无法读出分类、来源板块、类型、具体榜单和内容过滤条件。平板还有大量剩余空间。联网状态待复验。
 
-优先排查[横向滚动行](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/Rankings.kt#L178)中[带权重的标签](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/ParkKit.kt#L186)在宽度不限时的测量结果。建议为当前值保留最小可读宽度，允许横滚。复验联网、断网、空选项、旋转和大字，确保每项收起仍能识别含义与当前值，读屏能读到名称、值和展开状态。
+优先排查[横向滚动行](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/Rankings.kt#L178)中[带权重的标签](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/ParkKit.kt#L186)在宽度不限时的测量结果。建议为当前值保留最小可读宽度，允许横滚。复验联网、断网、空选项和旋转，确保每项收起仍能识别含义与当前值，读屏能读到名称、值和展开状态。
 
 ## 逐端判断与第二批优化
 
 | 平台形态 | 建议保留 | 建议调整与复验 |
 | --- | --- | --- |
-| Android 手机 | 底栏、更多菜单、分组设置和沉浸阅读 | P2 飞行模式首屏连续出现三组域名错误和重试。320 dp、1.5 倍字体下多个同前缀站点难区分。合并公共故障，允许站名换行，保留局部重试。检查[发现分区](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/HomeFeed.kt) |
+| Android 手机 | 底栏、更多菜单、分组设置和沉浸阅读 | P2 飞行模式首屏连续出现三组域名错误和重试。同前缀站点在可用宽度不足时难区分。合并公共故障，允许站名换行，保留局部重试。检查[发现分区](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/HomeFeed.kt) |
 | Android 平板 | 宽屏导航轨、继续看卡片、阅读控制分组 | P2 [图片反搜](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/ReverseSearch.kt)服务名在最左，“全选”在最右。限制表单宽度并靠近分组标题。验证 800 与 1280 dp 切换时不丢选项 |
-| iPhone | 源码中的系统标签栏和大字竖排工具 | 待验 [详情头图](../../clients/apple/App/SourceDirectory.swift#L1681)与长译名并排时，标题和主要动作能否完整显示。优先测小屏和辅助字号 |
+| iPhone | 源码中的系统标签栏和竖排工具 | 待验 [详情头图](../../clients/apple/App/SourceDirectory.swift#L1681)与长译名并排时，标题和主要动作能否完整显示。优先测小屏 |
 | iPad | 宽屏主从浏览和系统分栏 | 待验 740–954 pt 区间中栏最小 420 pt，上限为窗口宽的 44% 且最多 520 pt，可能出现矛盾约束。检查分屏、旋转、选中项与滚动位置 |
-| macOS | 侧栏、菜单、[数字快捷键](../../clients/apple/App/ParkApp.swift#L364) | 待验跨越 1000 pt 时出现 180 pt 侧栏，详情宽度是否突变。辅助字号另测 1024 和 1280 pt 两个断点。与 iPad 共用[布局计算](../../clients/apple/App/ParkApp.swift#L524) |
+| macOS | 侧栏、菜单、[数字快捷键](../../clients/apple/App/ParkApp.swift#L364) | 待验跨越 1000 pt 时出现 180 pt 侧栏，详情宽度是否突变。与 iPad 共用[布局计算](../../clients/apple/App/ParkApp.swift#L524) |
 | Windows | 840 附近收起侧栏，设置正文限宽 760，榜单筛选有名称 | P2 收藏窗口可用宽 554 时第五个操作“切换为列表”被截，784、1424 时完整。将低频操作收进更多或允许换行，确保键盘也可到达。[收藏工具区](../../clients/windows/src/Park.App/Views/FavoriteShelfView.cs#L274) |
 | Linux | GTK 原生控件、独立下载窗口 | P2 缺省节流配置下发现页只列站点与 Expand，设置却显示 Off。显式写入 off 后出现加载与重试。让[首页判断](../../clients/linux/src/app.rs#L136)和[设置回退](../../clients/linux/src/settings.rs#L143)使用同一默认值，复验新环境和升级环境 |
 | Web 移动 | 四个底部入口、详情主操作、可换行标题 | P2 首屏被分区、工具和管理区占满。让用户先看到第一条内容或空态动作。保留当前条件摘要，将低频筛选折叠 |
@@ -232,7 +232,7 @@ P1 表示有实测证据的误操作风险、核心信息缺失或恢复入口�
 | S4 错误反馈、重试与取消 | **调** | **调** | 源 | 源 | 源 | 待 | **调** | **调** | **调** | 重试要就近可见。取消后恢复之前的选择，避免假成功 |
 | S5 长标题、长文件名、混合语言 | **调** | **调** | 险 | 险 | 险 | **调** | **调** | **调** | **调** | 检查按钮、标题与路径的最小宽度，避免破坏关键扩展名与动作名 |
 | S6 主题、对比度与选中状态 | **调** | **调** | 源 | 源 | 源 | 留 | 留 | **调** | **调** | Android 榜单两种主题均缺字。Windows 只看深色，GTK 只看浅色 |
-| S7 大字号、缩放与方向切换 | **调** | 留 | 源 | 险 | 险 | 待 | 待 | 待 | 待 | Android 屏幕与字体联测。窄浏览器视口不能代替真实浏览器缩放 |
+| S7 缩放与方向切换 | **调** | 留 | 源 | 险 | 险 | 待 | 待 | 待 | 待 | Android 检查窗口与方向变化。窄浏览器视口不能代替真实浏览器缩放 |
 | S8 从右到左与双向文本 | 待 | 待 | 待 | 待 | 待 | 待 | 待 | **调** | 待 | Web 阿语窄屏筛选交叠，另验方向键、数字和原译文边界 |
 | S9 权限、隐私遮罩与敏感操作 | 源 | 源 | 源 | 源 | 源 | 源 | 源 | **调** | **调** | 原图回退见 P1-1。后台快照、系统权限和日志脱敏待实际核验 |
 | S10 返回、前后台与中断续接 | 留 | 留 | 源 | 源 | 源 | 待 | 待 | 源 | 源 | Android 已验证阅读后返回。杀进程、外部中断和系统媒体恢复均待验 |
@@ -247,8 +247,8 @@ P1 表示有实测证据的误操作风险、核心信息缺失或恢复入口�
 
 | 环境 | 初评覆盖 | 尚未覆盖 |
 | --- | --- | --- |
-| Android 35，x86_64 模拟器 | 本次构建 debug。手机 1080 × 2400，420 dpi，另测 320 dp、字体 1.5 倍和横屏。平板 1280 × 800 dp 及 800 × 640 dp，另测字体 1.3 倍。中英、深浅色、离线、自绘五页 CBZ 实际导入、阅读和返回 | 首次入口后用隔离测试偏好进入主界面。未完成真机联网、折叠铰链、系统媒体及升级回归 |
-| Apple 共用 SwiftUI | 对照 iPhone 标签栏、iPad 分栏和 macOS 窗口分支，检查字体条件与会话结构 | 无 Apple 构建或运行环境。未验证 Dynamic Type、VoiceOver、窗口缩放、键盘和真实触控 |
+| Android 35，x86_64 模拟器 | 本次构建 debug。手机 1080 × 2400，420 dpi，另测 320 dp 和横屏。平板 1280 × 800 dp 及 800 × 640 dp。中英、深浅色、离线、自绘五页 CBZ 实际导入、阅读和返回 | 首次入口后用隔离测试偏好进入主界面。未完成真机联网、折叠铰链、系统媒体及升级回归 |
+| Apple 共用 SwiftUI | 对照 iPhone 标签栏、iPad 分栏和 macOS 窗口分支，检查字体条件与会话结构 | 无 Apple 构建或运行环境。未验证 VoiceOver、窗口缩放、键盘和真实触控 |
 | WinUI 3，Windows 10.0.26300 | 当前应用源码的隔离副本复用已有 Release 类库。离屏直达页面并用 RenderTargetBitmap 取样。深色中文，窗口可用宽 554、784、1424，高 841 | 未验收安装包、真实导航选中态、合成器材质、键鼠路径、高对比度及多显示器 |
 | GTK 4.22.4，Ubuntu 26.04 | WSL 内构建当前桌面程序，独立配置，Xvfb 1440 × 960 和 940 × 750。英文浅色，缺省配置与显式 off 对照。不可达演示代理用于观察失败 | 未测 Wayland、发行包、深色、系统缩放与真实桌面无障碍 |
 | Chromium 151.0.7922.34 | 本地已有生产前端包，无头浏览器。移动 320、360、390、412、430，桌面及过渡宽度 840、1360、1366、1440 CSS px。部分接口模拟，使用演示作品、自绘图和本地音视频 | 前端包未重新构建。未测移动真机、Safari、Firefox、软键盘、真实网速与外站媒体链路 |
@@ -258,7 +258,7 @@ Web 独立测量包含 99 个静态页面与视口组合、40 个本地服务复
 ### 源码复核入口
 
 - Android 参照[导航与断点](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/RootNavigation.kt)、[阅读工具](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/ComicOptions.kt)、[视频菜单](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/VideoMenu.kt)、[游戏输入](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OnlineGame.kt)和[会话](../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/TavernConversation.kt#L56)。
-- Apple 参照[手机导航](../../clients/apple/App/ParkApp.swift#L636)、[大字工具](../../clients/apple/App/ParkApp.swift#L2153)、[榜单](../../clients/apple/App/ChartPage.swift#L28)、[视频](../../clients/apple/App/MovieReader.swift#L588)和[游戏系统门槛](../../clients/apple/App/SiteGame.swift#L57)。
+- Apple 参照[手机导航](../../clients/apple/App/ParkApp.swift#L636)、[竖排工具](../../clients/apple/App/ParkApp.swift#L2153)、[榜单](../../clients/apple/App/ChartPage.swift#L28)、[视频](../../clients/apple/App/MovieReader.swift#L588)和[游戏系统门槛](../../clients/apple/App/SiteGame.swift#L57)。
 - Windows 参照[侧栏](../../clients/windows/src/Park.App/Shell/MainWindow.cs#L600)、[详情](../../clients/windows/src/Park.App/Views/DetailAndConsumptionViews.cs#L350)、[漫画](../../clients/windows/src/Park.App/Views/ComicReaderView.cs)、[小说](../../clients/windows/src/Park.App/Views/NovelReaderView.cs)、[播放器侧栏](../../clients/windows/src/Park.App/Views/MediaPlayerView.cs)和[录制](../../clients/windows/src/Park.App/Views/MediaPlayerView.cs)。
 - Linux 参照[主界面](../../clients/linux/src/ui/mod.rs)、[订阅与更新](../../clients/linux/src/ui/collections.rs)、[阅读工具](../../clients/linux/src/ui/reader/text/tools.rs)、[短视频](../../clients/linux/src/media/sequence.rs)、[直播](../../clients/linux/src/media/live.rs)、[游戏窗口](../../clients/linux/src/browser/game.rs)和[模型设置](../../clients/linux/src/ui/tavern.rs#L346)。
 - Web 参照[导航](../../clients/web/apps/web/src/main.tsx#L993)、[设置](../../clients/web/apps/web/src/settings-page.tsx#L663)、[游戏与存档](../../clients/web/apps/web/src/extended-pages.tsx#L923)、[系统媒体](../../clients/web/apps/web/src/media-session.ts)、[阅读控制](../../clients/web/apps/web/src/reading-chrome.tsx)和[角色编辑](../../clients/web/apps/web/src/tavern-editor.tsx)。

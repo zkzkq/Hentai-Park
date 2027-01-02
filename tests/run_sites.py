@@ -27,12 +27,12 @@ PACKAGE = "com.hentaipark.hentai_park.sitetests"
 SUITE = PACKAGE + "/com.hentaipark.hentai_park.SiteSuite"
 IMAGE = "system-images;android-35;google_apis;x86_64"
 REPORT = ROOT / "tests/site-report.md"
-STEPS = ("manifest feed ranking filters page2 detail search cover comments comic novel offers game "
-         "card media reverse targets resolve article magnets runner").split()
+STEPS = ("manifest account feed ranking filters page2 detail search cover comments comic novel offers game "
+         "card media reverse targets resolve article magnets subscription entry runner").split()
 STEP_SET = set(STEPS)
-CODES = set("OK WEB_ONLY MANUAL LOGIN NETWORK DNS FIREWALL DENIED BLOCKED TIMEOUT CANCELLED "
+CODES = set("NO_CREDENTIALS INVALID_CREDENTIALS AUTH_UNVERIFIED OK WEB_ONLY MANUAL LOGIN NETWORK DNS FIREWALL DENIED BLOCKED TIMEOUT CANCELLED "
             "UNSUPPORTED UNAVAILABLE CONFIG PARSE LIMIT STORAGE ERROR EMPTY DECODE MISMATCH "
-            "REPEATED NO_MATCH NO_TARGET DEMO_ONLY".split())
+            "REPEATED NO_MATCH NO_TARGET DEMO_ONLY SKIPPED RESOLVED UPLOAD_REQUIRED NO_SAMPLE".split())
 EVENTS = set("WEBVIEW CHALLENGE CONFIRM READY RETRY NET_RETRY".split())
 HIDDEN = sp.CREATE_NO_WINDOW if WIN else 0
 
@@ -167,9 +167,9 @@ def classification(row):
                 has_restricted = True
             else:
                 has_review = True
-        elif code in ("LOGIN", "FIREWALL", "BLOCKED"):
+        elif code in ("LOGIN", "FIREWALL", "BLOCKED", "NO_CREDENTIALS", "INVALID_CREDENTIALS", "AUTH_UNVERIFIED"):
             has_restricted = True
-        elif code in ("WEB_ONLY", "NO_MATCH", "NO_TARGET", "DEMO_ONLY"):
+        elif code in ("WEB_ONLY", "NO_MATCH", "NO_TARGET", "DEMO_ONLY", "SKIPPED", "RESOLVED", "UPLOAD_REQUIRED", "NO_SAMPLE"):
             has_partial = True
         elif code != "OK":
             has_review = True
@@ -270,7 +270,7 @@ def transfer_reverse_image(adb, png):
 
 
 def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown", apk_hash="unknown",
-            reverse_image=None):
+            reverse_image=None, endpoint=None, checks=None):
     selected_indices = {n for n, src in enumerate(index) if not target_keys or src["key"] in target_keys}
     check(selected_indices, "No matching plugin keys")
     name = "ParkSuite" + os.urandom(6).hex()
@@ -321,6 +321,12 @@ def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown
             cmd += ["-e", "reverseImage", "yes"]
         if target_keys:
             cmd += ["-e", "keys", ",".join(sorted(target_keys))]
+        if endpoint or checks:
+            cmd += ["-e", "parkReadOnlyDiagnostics", "yes"]
+            if endpoint:
+                cmd += ["-e", "endpoint", endpoint]
+            if checks:
+                cmd += ["-e", "checks", checks]
         cmd.append(SUITE)
         proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.PIPE, creationflags=HIDDEN)
         watchdog = threading.Timer(3600, proc.kill)
@@ -355,7 +361,7 @@ def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown
             # An older --skip-build APK can ignore the new argument and run the demo instead.
             adb("shell", "run-as", PACKAGE, "test", "!", "-e", "reverse-input",
                 label="confirm image consumption (rebuild the test APK if stale)")
-        if target_keys:
+        if target_keys or endpoint or checks:
             counts = Counter(classification(row) for row in rows.values())
             print("Filtered run (report not overwritten):", dict(counts), flush=True)
             return int(counts["待复查"] > 0)
@@ -378,6 +384,8 @@ def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endpoint", help="Check one manifest endpoint key using the in-app diagnostic runner")
+    parser.add_argument("--checks", help="Comma-separated in-app diagnostic checks (no uploads)")
     parser.add_argument("--keys", help="Comma-separated plugin keys to test (does not overwrite site-report.md)")
     parser.add_argument("--only-review", action="store_true",
                         help="Re-run only plugins currently marked 待复查 in tests/site-report.md")
@@ -393,6 +401,13 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     check(1 <= args.concurrency <= 4, "--concurrency must be between 1 and 4")
+    if args.endpoint is not None or args.checks is not None:
+        check(args.endpoint != "" and args.checks != "", "Empty diagnostic selection")
+        check(args.reverse_image is None, "Diagnostic checks never upload images")
+        check(not args.endpoint or re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.endpoint), "Invalid endpoint")
+        check(not args.checks or (len(args.checks.split(",")) <= 32 and
+              set(args.checks.split(",")) <= STEP_SET - {"manifest", "account", "entry", "runner", "targets", "resolve"}),
+              "Unknown check")
     reverse_image = None
     if args.reverse_image is not None:
         check(not args.only_review, "--reverse-image cannot be combined with --only-review")
@@ -408,6 +423,11 @@ def main(argv=None):
         env.setdefault("LIBCLANG_PATH", str(local_clang))
     print("Verifying existing APK" if args.skip_build else "Building site test APK", flush=True)
     index = build(env, skip_build=args.skip_build)
+    if args.skip_build and (args.endpoint or args.checks):
+        # A legacy test APK ignores the new arguments and could run the regular upload suite.
+        with ZipFile(APK) as apk:
+            check(any(b"parkReadOnlyDiagnostics" in apk.read(name) for name in apk.namelist()
+                      if re.fullmatch(r"classes[0-9]*\.dex", name)), "Stale diagnostics APK; rebuild required")
     target_keys = None
     if args.only_review:
         target_keys = set(review_keys_from_report())
@@ -434,7 +454,7 @@ def main(argv=None):
     try:
         return execute(folder, env, index, target_keys=target_keys,
                        concurrency=args.concurrency, revision=revision, apk_hash=apk_hash,
-                       reverse_image=reverse_image)
+                       reverse_image=reverse_image, endpoint=args.endpoint, checks=args.checks)
     finally:
         for attempt in range(6):
             try:

@@ -26,14 +26,23 @@ extension EnvironmentValues {
     let tr: (String) -> String
     @Environment(\.autoTranslateContent) private var automatic
     var body: some View {
-        Menu {
-            Button(tr((page.override ?? automatic) ? "显示原文（仅当前页面）" : "翻译当前页面")) { page.toggle(automatic: automatic) }
-            if page.failed { Button(tr("翻译失败，请重试")) { page.retry() } }
-        } label: {
-            Image(systemName: (page.override ?? automatic) ? "character.bubble.fill" : "character.bubble")
+        let translated = page.override ?? automatic
+        if page.failed {
+            Menu {
+                Button(tr(translated ? "显示原文（仅当前页面）" : "翻译当前页面")) { page.toggle(automatic: automatic) }
+                Button(tr("翻译失败，请重试")) { page.retry() }
+            } label: {
+                Image(systemName: translated ? "character.bubble.fill" : "character.bubble")
+            }
+            .buttonStyle(ParkCircleGlassButtonStyle())
+            .accessibilityLabel(Text(tr("内容翻译")))
+        } else {
+            Button { page.toggle(automatic: automatic) } label: {
+                Image(systemName: translated ? "character.bubble.fill" : "character.bubble")
+            }
+            .buttonStyle(ParkCircleGlassButtonStyle())
+            .accessibilityLabel(Text(tr(translated ? "显示原文（仅当前页面）" : "翻译当前页面")))
         }
-        .buttonStyle(ParkCircleGlassButtonStyle())
-        .accessibilityLabel(Text(tr("内容翻译")))
     }
 }
 
@@ -94,6 +103,71 @@ extension View {
     }
 }
 
+// Measure the exact translated string with the system font and Dynamic Type.
+// The hidden copies always use the collapsed limits, even while the reader is expanded.
+private struct TitleHeights: PreferenceKey {
+    static let defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+struct DetailTitleStyle {
+    let primary: Bool
+    let expanded: Bool
+    let clipped: Binding<Bool>
+}
+
+private struct MeasuredTitle: View {
+    let text: String
+    let style: DetailTitleStyle
+    @State private var compact = false
+    @State private var long = false
+    @ScaledMetric(relativeTo: .body) private var compactSize: CGFloat = 18
+
+    private var normal: Font { Font.system(compact ? .title2 : .title, design: .serif).weight(.semibold) }
+    private var font: Font {
+        if !style.primary { return .subheadline }
+        if !long { return normal }
+        return (compact ? Font.system(size: compactSize, design: .serif) : .system(.title2, design: .serif)).weight(.semibold)
+    }
+
+    private func sample(_ font: Font, lines: Int?, key: Int) -> some View {
+        Text(verbatim: text).font(font).lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(GeometryReader { g in
+                Color.clear.preference(key: TitleHeights.self, value: [key: g.size.height])
+            })
+    }
+
+    var body: some View {
+        let limit = style.primary ? 4 : 2
+        Text(verbatim: text).font(font).lineLimit(style.expanded ? nil : limit)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GeometryReader { geometry in
+                ZStack(alignment: .topLeading) {
+                    if style.primary {
+                        sample(normal, lines: nil, key: 0)
+                        sample(normal, lines: 2, key: 1)
+                    }
+                    sample(font, lines: nil, key: 2)
+                    sample(font, lines: limit, key: 3)
+                }
+                .frame(width: geometry.size.width, alignment: .leading)
+                .hidden().accessibilityHidden(true)
+                .onAppear { compact = geometry.size.width < 480 }
+                .onChange(of: geometry.size.width) { compact = $0 < 480 }
+            })
+            .onPreferenceChange(TitleHeights.self) { heights in
+                if let full = heights[0], let two = heights[1] { long = full > two + 0.5 }
+                if let full = heights[2], let folded = heights[3] {
+                    style.clipped.wrappedValue = full > folded + 0.5
+                }
+            }
+    }
+}
+
 @MainActor struct RemoteText: View {
     let original: String
     let dictionary: String?
@@ -102,6 +176,7 @@ extension View {
     let locale: String
     @ObservedObject var page: TranslationPage
     var bookTitle = false
+    var detailStyle: DetailTitleStyle? = nil
     @Environment(\.autoTranslateContent) private var automatic
     @Environment(\.privacyObscured) private var obscured
     @State private var result: String?
@@ -120,7 +195,14 @@ extension View {
     }
     var body: some View {
         let showing = page.override == false ? original : dictionary ?? (request.active && received == request.key ? result : nil) ?? original
-        Text(bookTitle ? bookTitleLines(showing) : showing).task(id: request) {
+        let displayed = bookTitle ? bookTitleLines(showing) : showing
+        Group {
+            if let detailStyle {
+                MeasuredTitle(text: displayed, style: detailStyle)
+            } else {
+                Text(verbatim: displayed)
+            }
+        }.task(id: request) {
             let target = request
             guard target.active, received != target.key else { return }
             do {

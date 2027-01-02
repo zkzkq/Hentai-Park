@@ -1,8 +1,9 @@
 Park.register({
-  key: 'trace_moe', name: 'trace.moe', version: '0.0.5', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'trace_moe', name: 'trace.moe', version: '0.0.6', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'anime', homepage: 'https://trace.moe/',
   description: '动画截图定位作品、集数与时间点；免费额度有限',
-  domains: ['trace.moe'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['trace.moe'], network: {endpoints: [{key: 'primary', origin: 'https://trace.moe'}], vpnHint: true },
   i18n: {
     "zh-Hant": {
       "动画截图定位作品、集数与时间点；免费额度有限": "動畫截圖定位作品、集數與時間點；免費額度有限"

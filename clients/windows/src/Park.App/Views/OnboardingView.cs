@@ -43,7 +43,7 @@ internal sealed class OnboardingView : Grid
         _interests = (saved.Count == 0 ? _settings.DomainOrder : saved).ToHashSet(StringComparer.Ordinal);
         Visibility = Visibility.Collapsed;
         Background = colors.Surface;
-        Padding = new Thickness(16, 48, 16, 16);
+        Padding = new Thickness(16, 24, 16, 24);
         ApplyAccent(colors);
 
         // Only the content scrolls. Keep navigation and save errors within reach at large text sizes.
@@ -148,9 +148,7 @@ internal sealed class OnboardingView : Grid
     private Button AddAction(string label, Action click, bool primary = false)
     {
         var button = primary ? ParkKit.PrimaryButton(label) : ParkKit.TonalButton(label);
-        button.Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, FontFamily = ParkTheme.SansFont };
-        button.FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal;
-        button.MinHeight = 40;
+        button.MinHeight = 36;
         button.MinWidth = 96;
         button.Click += (_, _) => { if (_navigation.IsEnabled) click(); };
         _actions.Children.Add(button);
@@ -178,6 +176,10 @@ internal sealed class OnboardingView : Grid
         var covers = AddPreference(L.Tr("模糊作品封面"), L.Tr("在列表与预览中模糊所有封面"), _settings.BlurCovers);
         var capture = AddPreference(L.Tr("防截屏"), L.Tr("在支持的系统上，截图和屏幕共享会隐藏此窗口。"), _settings.SecureScreen);
         var identity = AddPreference(L.Tr("应用锁"), L.Tr("使用 Windows Hello 验证身份后解锁。"), _appLock);
+        var resume = AddPreference(L.Tr("在发现页显示「继续看」"),
+            L.Tr("适用于首页和所有分类。隐藏不影响历史和进度的保存。") + " " + L.Tr("以后可在设置的「收藏与下载」中修改。"),
+            _settings.ShowContinueShelf);
+        resume.Toggled += (_, _) => _settings.ShowContinueShelf = resume.IsOn;
         covers.Toggled += (_, _) => _settings.BlurCovers = covers.IsOn;
         capture.Toggled += (_, _) => _settings.SecureScreen = capture.IsOn;
         AddAction(L.Tr("下一步"), async () =>
@@ -229,13 +231,13 @@ internal sealed class OnboardingView : Grid
     private void ShowInterests()
     {
         BeginStep(3, L.Tr("感兴趣的分类"));
-        _body.Children.Add(Text(L.Tr("发现页会为这些分类放上书架。所有分类仍可在发现页顶部切换。")));
+        _body.Children.Add(Text(L.Tr("在发现页展示这些分类的书架。可在站点管理中隐藏整个分类。")));
         AddAction(L.Tr("上一步"), ShowPrivacy);
         AddAction(L.Tr("跳过"), async () => await CompleteAsync(true));
         var finish = AddAction(L.Tr("开始使用"), async () => await CompleteAsync(false), primary: true);
         var domains = _settings.DomainOrder;
         _interests.IntersectWith(domains);
-        var all = new CheckBox { Content = L.Tr("全选"), MinWidth = 0 };
+        var all = new CheckBox { Content = L.Tr("全选"), MinWidth = 0, VerticalAlignment = VerticalAlignment.Center };
         var count = Text("");
         count.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLiveSetting(count, AutomationLiveSetting.Polite);

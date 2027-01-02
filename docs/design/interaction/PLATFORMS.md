@@ -8,13 +8,13 @@
 
 | 形态 | 选择与命令 | 站内浏览与分类 | 退出、输入和需要补验的场景 |
 | --- | --- | --- | --- |
-| Android 手机 | 明确的选择入口与长按共存。标题显示数量和退出，底部或上下文栏常驻高频命令，危险操作进菜单再确认 | 保持搜索与结果工具可达。目录单页，选叶子进结果。筛选底部面板可滚动，应用和取消避开输入法 | 确认框、面板、选择和页面各退一层。长按有 TalkBack 等价动作。360 dp 大字体、横屏、手势导航和实体返回分别测 |
+| Android 手机 | 明确的选择入口与长按共存。标题显示数量和退出，底部或上下文栏常驻高频命令，危险操作进菜单再确认 | 保持搜索与结果工具可达。目录单页，选叶子进结果。筛选底部面板可滚动，应用和取消避开输入法 | 确认框、面板、选择和页面各退一层。长按有 TalkBack 等价动作。360 dp 窄屏、横屏、手势导航和实体返回分别测 |
 | Android 平板 | 宽栏直接展示动作，窄分屏自动减项。不要把手机的隐藏策略套到有空间的窗格 | 目录与结果可分栏，保留站点内导航。跨铰链按实际连续区域计算可用宽度 | 旋转、分屏和折叠不清选择。使用外接键盘、触笔与触摸后，焦点落在当前栏，抽屉不吞下一次返回 |
-| iPhone | 工具栏提供“选择”与“完成”或“取消”，进入选择后底部工具栏承载常用命令，图标有读屏名称 | 目录用导航栈，搜索可明确结束，分组条件用表单。操作表提供取消和破坏性样式 | 动态字体、VoiceOver、大字横屏、交互式返回取消、下拉关闭未保存表单。最底项不贴安全区 |
+| iPhone | 工具栏提供“选择”与“完成”或“取消”，进入选择后底部工具栏承载常用命令，图标有读屏名称 | 目录用导航栈，搜索可明确结束，分组条件用表单。操作表提供取消和破坏性样式 | VoiceOver、横屏、交互式返回取消、下拉关闭未保存表单。最底项不贴安全区 |
 | iPad | 选择归属当前集合和窗口，工具栏跟随该栏。保留指针、键盘和辅助动作 | 宽窗侧栏或内容列表与详情联动。窄窗收成导航栈，保留两侧位置 | 分屏改宽、浮窗、键盘弹出、应用间切换与通知重入。收栏后返回不能跳过分类或关闭外层任务 |
 | macOS | 原生列表或网格支持连续、离散选择。菜单、工具栏和右键使用同一批目标，快捷键按当前窗口生效 | 侧栏、工具栏搜索、详情窗格分工。筛选可用弹出面板，确认依附所属窗口 | 测 Cmd+A、Cmd 点选、Shift 范围、方向键、Esc、关闭子窗与多窗口。文本编辑时全选只作用于文本 |
 | Windows | 列表或网格原位选择，命令栏按可用宽度转入更多。右键未选项时明确目标，右键已选项时维持多选 | 站内搜索和全局搜索分开。目录可用左列表，真实层级才用树。窄窗把次要命令放进展开区 | 键盘导航、鼠标侧键、Alt+左、Esc、触控、Narrator。调整分屏和显示缩放时核对吸附窗口及命令焦点 |
-| Linux | 大型集合且有多个动作时用 GTK 选择模式，标题显示数量与取消，底部显示动作。只有一两项编辑时可用行内操作 | 频道直接切换，长候选用可搜索列表。少量独立同级视图才用视图切换器 | Ctrl+F 聚焦本页查找，Esc 先收候选或临时编辑，Alt+左退页面。检查系统主题、大字、Orca 和 Wayland |
+| Linux | 大型集合且有多个动作时用 GTK 选择模式，标题显示数量与取消，底部显示动作。只有一两项编辑时可用行内操作 | 频道直接切换，长候选用可搜索列表。少量独立同级视图才用视图切换器 | Ctrl+F 聚焦本页查找，Esc 先收候选或临时编辑，Alt+左退页面。检查系统主题、Orca 和 Wayland |
 | 手机 Web | 标签包含勾选热区。选择栏黏附在实际滚动容器内，和底栏、安全区及软键盘共存。触摸能直接找到动作 | 目录和叶子可通过链接进入。筛选抽屉保留原触发点，已应用条件可见。改视图保留页面身份 | 浏览器后退、前进、旋转、添加到主屏、键盘遮挡及 320 CSS px 回流。避免只在悬停时出现入口 |
 | 桌面 Web | 同一操作组在长列表内持续可达。若采用真正的 `toolbar`，管理组内焦点。普通按钮组可以保持自然 Tab 顺序 | 域和分类可在侧栏，结果保留可复制链接。筛选与返回按历史条目恢复，刷新不重复提交操作 | Tab、Shift+Tab、Space、Enter、Esc、浏览器缩放 200% / 400%、高对比和新标签页。宽度跨 840 px 时验证位置 |
 
@@ -25,7 +25,7 @@
 - [上下文操作模式](https://developer.android.com/develop/ui/views/components/menus)说明多选期间用操作栏承载作用于所选内容的命令。本仓使用 Compose，落实到[应用栏](https://developer.android.com/develop/ui/compose/components/app-bars)和现有 `ParkTool` 等组件即可。保留后续点选，确认仅用于有明确后果的操作。
 - [Compose 无障碍默认值](https://developer.android.com/develop/ui/compose/accessibility/api-defaults)要求关注可交互元素的实际命中范围。优先满足 48 × 48 dp，避免相邻扩大区重叠。勾号图形可小，整行只需一个清楚的可切换语义节点。
 - [自适应典型布局](https://developer.android.com/develop/ui/compose/layouts/adaptive/canonical-layouts)和[筛选芯片](https://developer.android.com/develop/ui/compose/components/chip)分别用于列表详情与少量当前条件。上百个候选、目录导航和底部主命令不宜都堆成芯片。
-- 本仓对照[安卓准则](../ANDROID.md)、[根导航](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/RootNavigation.kt "85eeaea0 · L30")和[折叠区域](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/FoldViewport.kt)。侧栏条件为宽至少 840 dp 且短边至少 600 dp。测试边界两侧，也要单独验证子栏实际宽度和字号。
+- 本仓对照[安卓准则](../ANDROID.md)、[根导航](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/RootNavigation.kt "85eeaea0 · L30")和[折叠区域](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/FoldViewport.kt)。侧栏条件为宽至少 840 dp 且短边至少 600 dp。测试边界两侧，也要验证子栏实际宽度。
 
 ### Apple
 
@@ -38,7 +38,7 @@
 
 - WinUI 的[命令栏](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/command-bar)区分常用与次要动作，强调空间不足时可预期地进入更多。将收藏的命令从“批量选择”下拉与“应用”中拆开，保留原数据上下文。
 - [ListView 和 GridView](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/listview-and-gridview)提供原生集合选择能力。[键盘交互](https://learn.microsoft.com/en-us/windows/apps/develop/input/keyboard-interactions)关注焦点先后、可用性与快捷键。组合框需同时给可见标题和自动化名称。[联想框](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/auto-suggest-box)要区分更新文本、选中候选和提交查询。
-- 对照[Windows 准则](../WINDOWS.md)、[窗口快捷键](../../../clients/windows/src/Park.App/Shell/MainWindow.cs "85eeaea0 · L305")、[站点头部](../../../clients/windows/src/Park.App/Views/SourceHeader.cs)。在 840 epx 前后切换侧栏，紧凑窗与 150% 系统缩放、1.5 倍文字组合复验。物理像素和 epx 分别记录。
+- 对照[Windows 准则](../WINDOWS.md)、[窗口快捷键](../../../clients/windows/src/Park.App/Shell/MainWindow.cs "85eeaea0 · L305")、[站点头部](../../../clients/windows/src/Park.App/Views/SourceHeader.cs)。在 840 epx 前后切换侧栏，在紧凑窗中复核命令位置和焦点。物理像素和 epx 分别记录。
 
 ### Linux
 

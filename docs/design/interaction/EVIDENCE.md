@@ -8,10 +8,10 @@
 
 | 形态 | 本轮环境与操作 | 不能据此认定的结论 |
 | --- | --- | --- |
-| Android 手机 | API 35 x86_64 模拟器，393 × 852 dp、字号 1.0、深色及 360 × 800 dp、字号 1.8、浅色。用触摸事件、界面树和截图复现，另测后台回收再从最近任务恢复 | 大字档复测收藏，未在每档重复全部流程。未覆盖实体机系统手势、TalkBack 语音或厂商后台策略 |
-| Android 平板 | 同 API，800 × 1280 dp 转 1280 × 800 dp，字号 1.0、深色。转屏、站内搜索、详情、下载与文件选择。另测 960 × 640 dp、字号 1.4、浅色阿拉伯语的收藏 | 转屏留存不能证明进程重建后恢复正确。未测全部折叠姿态 |
+| Android 手机 | API 35 x86_64 模拟器，393 × 852 dp 深色及 360 × 800 dp 浅色。用触摸事件、界面树和截图复现，另测后台回收再从最近任务恢复 | 不同窗口的流程覆盖范围有差异。未覆盖实体机系统手势、TalkBack 语音或厂商后台策略 |
+| Android 平板 | 同 API，800 × 1280 dp 转 1280 × 800 dp，深色。转屏、站内搜索、详情、下载与文件选择。另测 960 × 640 dp、浅色阿拉伯语的收藏 | 转屏留存不能证明进程重建后恢复正确。未测全部折叠姿态 |
 | iPhone、iPad、macOS | 逐段检查共享 SwiftUI、条件编译、窗口状态与 ParkCore 调用 | 当前环境没有 Xcode。三种形态均未编译运行，未测系统弹层、VoiceOver、键盘和分屏实际位置 |
-| Windows | x64 Release，隔离桌面中的 WinUI 视图。窗口外框 1440 × 900 和 800 × 720，浅色 100% 应用缩放，深色另测 100% 与 125%。由测试副本调页面入口、自动化调用按钮和设置复选状态，读取可视树与渲染结果 | 未用物理鼠标或 Narrator 测试。未组合验证 150% 系统缩放和 1.5 倍文本 |
+| Windows | x64 Release，隔离桌面中的 WinUI 视图。窗口外框 1440 × 900 和 800 × 720，浅色 100% 应用缩放，深色另测 100% 与 125%。由测试副本调页面入口、自动化调用按钮和设置复选状态，读取可视树与渲染结果 | 未用物理鼠标或 Narrator 测试 |
 | Linux | Ubuntu 26.04，GTK 4.22.4，Xvfb、Openbox、Cairo，1440 × 900、920 × 740 和 750 × 580。另测深色 Sans 16、680 × 530。独立显示内用指针和按键复现 | 不外推到 Wayland、触控、Orca、真实媒体输出和系统文件门户 |
 | 手机 Web、桌面 Web | Chromium 159.0.8154.6，320 / 390 × 800 触控模拟、840 / 1366 × 890 桌面。生产前端、本地 API 和临时 SQLite，读取 DOM、焦点、请求与写入结果 | 触控模拟不代表 Safari、软键盘或 PWA。无真实网络延迟与第三方登录。榜单另用 1280 × 860 和 390 × 844 |
 
@@ -21,7 +21,7 @@
 
 ### Android 的收藏与下载
 
-1. 收藏准备 36 部作品。手机在网格长按第一部，再点第二部，标题变为“已选 2”，两侧只有退出和更多。点击更多才看到分类、标为已读、迁移到其他站点、取消收藏。改为列表再试，大字号窄屏同样需要展开。平板选择两部后旋转，数量保留，宽屏直接出现四个动作。**差异来自宽度策略**。[紧凑判断](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/LibraryFilters.kt "85eeaea0 · L127")把分类文字与内边距合计至少按 48 dp 算，再加 156 dp 与可用宽度的一半比较。可用宽度小于 408 dp 时必然全部折叠，长翻译还会扩大范围。[普通收藏菜单](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L996")与[下载菜单](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L1027")的显式多选入口也不一致。
+1. 收藏准备 36 部作品。手机在网格长按第一部，再点第二部，标题变为“已选 2”，两侧只有退出和更多。点击更多才看到分类、标为已读、迁移到其他站点、取消收藏。改为列表再试，窄屏同样需要展开。平板选择两部后旋转，数量保留，宽屏直接出现四个动作。**差异来自宽度策略**。[紧凑判断](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/LibraryFilters.kt "85eeaea0 · L127")把分类文字与内边距合计至少按 48 dp 算，再加 156 dp 与可用宽度的一半比较。可用宽度小于 408 dp 时必然全部折叠，长翻译还会扩大范围。[普通收藏菜单](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L996")与[下载菜单](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L1027")的显式多选入口也不一致。
 2. 仍选两部，打开“全部分类”，新建一个空分类并保存。标题变成“已选 0”，更多里仍能打开“取消收藏 0 部作品？”确认框。取消并切回全部，原两部重新入选。未执行删除。[筛选修改](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/LibraryFilters.kt "85eeaea0 · L201")改变显示范围，[收藏取当前结果交集，下载取整个标签页交集](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L455")。[传给标题栏](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L990")的条件只判断是否正在批量处理，[确认框](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L535")直接读取当前数量。后台回收后还会丢失勾选，见[选择语义和恢复](#android-的选择语义和恢复)。
 3. 平板空下载页从更多进入“批量选择”。已选 0 时删除不可用，暂停和继续仍展示为可用。返回退出选择。从系统文件选择器导入单个有效演示 CBZ，选中已导入的本地书，点暂停、继续，均停在“已选 1”，书的状态不变。全队列操作也留在选择页。[选中项命令](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L1038")到点击后才按状态过滤，[全队列命令](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L778")事先检查资格，目标还包括游戏任务。不能据此推断按“暂停”已误停其他任务。
 4. 保护现有行为。[逐项执行](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/OfflineLibrary.kt "85eeaea0 · L508")会移出成功项，发生异常时可能还有未执行项。重试文案需区分两者。可参考[历史页](../../../clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/HistoryPage.kt "85eeaea0 · L73")处理退出和空选择。
@@ -34,13 +34,13 @@
 
 ### Apple 的两种工具区
 
-[卡片](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L297")在选择模式切换勾选，[菜单与辅助操作](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L462")也能进入选择。[ShelfControls](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L620")只操作可见交集，空集禁用动作，保留移除确认与保存失败反馈。但它在 [List 的普通行内](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L934")，内部动作横向滚动且隐藏滚动指示，没有常显已选数量。下载控制区在 List 外。存在从长列表尾部进入选择后找不到动作的风险。复验 iPhone 大字、iPad 分栏收窄、Mac 改窗和键盘进入选择时，分别记录数量、焦点与动作位置。[窗口选择](../../../clients/apple/App/WindowLibrary.swift "85eeaea0 · L170")要按窗口隔离，不能把另一窗口的选择带过来。
+[卡片](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L297")在选择模式切换勾选，[菜单与辅助操作](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L462")也能进入选择。[ShelfControls](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L620")只操作可见交集，空集禁用动作，保留移除确认与保存失败反馈。但它在 [List 的普通行内](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L934")，内部动作横向滚动且隐藏滚动指示，没有常显已选数量。下载控制区在 List 外。存在从长列表尾部进入选择后找不到动作的风险。复验 iPhone 紧凑导航、iPad 分栏收窄、Mac 改窗和键盘进入选择时，分别记录数量、焦点与动作位置。[窗口选择](../../../clients/apple/App/WindowLibrary.swift "85eeaea0 · L170")要按窗口隔离，不能把另一窗口的选择带过来。
 
 以下三组是待执行的用例。用相同的长列表、两个同名作品和一个空分类，分别记录确认前后所选作品的来源和标识。
 
 | 形态 | 从哪个状态开始 | 如何判断 |
 | --- | --- | --- |
-| iPhone | [紧凑导航](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L603")中从末卡长按和 VoiceOver 操作分别选两项。打开分类再取消。另从详情开始侧滑返回，先中断手势，再完整返回 | 不回列表顶部也能继续操作。取消面板不清选择。中断手势保留详情，完成才返回原项。大字下能知道总数和每个命令的对象 |
+| iPhone | [紧凑导航](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L603")中从末卡长按和 VoiceOver 操作分别选两项。打开分类再取消。另从详情开始侧滑返回，先中断手势，再完整返回 | 不回列表顶部也能继续操作。取消面板不清选择。中断手势保留详情，完成才返回原项。选中总数和每个命令的作用对象清晰可辨 |
 | iPad | 在[分栏切换点](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L493")两侧缩放窗口，先选两部收藏，再单独测下载选择。分别手动切分区、从系统订阅通知重入，并在锁定时重复 | [手动切换](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L586")会退出两种选择，[通知路径](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L484")直接指定目的地。验证改宽不误退出，切任务和解锁不带入旧命令。[下载类型和状态](../../../clients/apple/App/DownloadQueue.swift "85eeaea0 · L400")改变要重新核实作用对象 |
 | macOS | 双窗口分别展示收藏和另一分区。前窗发起[取消收藏确认](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L813")，后窗修改其中一部的归属或移除它。切换焦点，用[书库菜单与快捷键](../../../clients/apple/App/ParkApp.swift "85eeaea0 · L360")切分区 | [局部刷新](../../../clients/apple/App/WindowLibrary.swift "85eeaea0 · L126")可剔除失效勾选，[执行时](../../../clients/apple/App/FavoriteShelf.swift "85eeaea0 · L895")又读取当前目标。核对提示与实际命令是否一致。目标变化时重新确认，另一窗口不执行该命令，锁定时快捷键不可用 |
 
@@ -175,13 +175,13 @@ Android 在切到空分类后仍可打开“取消收藏 0 部作品？”确认
 
 | 语言 | 320 宽下的文档宽 | 390 宽下的文档宽 | 观察 |
 | --- | ---: | ---: | --- |
-| 简中、繁中、日、韩 | 320 | 390 | 未产生整页溢出。320 下日韩标题被压窄，还要复核大字断行 |
+| 简中、繁中、日、韩 | 320 | 390 | 未产生整页溢出。320 下日韩标题被压窄，还要复核标题断行 |
 | 阿拉伯语 | 369 | 390 | 320 下右到左布局超宽。四档把焦点给继续看轨道后按向左键，轨道均能向后移动 |
 | 英语 | 397 | 397 | 390 下“全部”右边超出 7 px |
 | 西班牙语 | 470 | 470 | 390 下“全部”从 438 px 开始，已完全离开首屏横向范围 |
 | 俄语 | 598 | 598 | 390 下下一页从 378 px 开始，“全部”从 575 px 开始 |
 
-[操作组不收缩](../../../clients/web/apps/web/src/styles.css "85eeaea0 · L243")，[桌面改用轨道侧键](../../../clients/web/apps/web/src/desktop.css "85eeaea0 · L91")。建议在紧凑空间保留标题和“全部”，翻页改有本地化名称的方向按钮或独立一行。第一页和末页同步可用状态。不能简单裁切文档溢出。Android 平板另测 960 × 640 dp、1.4 倍字体、浅色阿拉伯语，侧栏在右侧，长按与点选两部后滚动，数量与四个动作仍在。
+[操作组不收缩](../../../clients/web/apps/web/src/styles.css "85eeaea0 · L243")，[桌面改用轨道侧键](../../../clients/web/apps/web/src/desktop.css "85eeaea0 · L91")。建议在紧凑空间保留标题和“全部”，翻页改有本地化名称的方向按钮或独立一行。第一页和末页同步可用状态。不能简单裁切文档溢出。Android 平板另测 960 × 640 dp、浅色阿拉伯语，侧栏在右侧，长按与点选两部后滚动，数量与四个动作仍在。
 
 ### 音声搜索与紧凑布局试验
 

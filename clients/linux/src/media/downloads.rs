@@ -13,7 +13,7 @@ use std::{
 };
 
 mod actions;
-pub(crate) use actions::limits as download_limits;
+pub(crate) use actions::limit_fields;
 use park_ffi::GameLinks;
 use serde_json::Value;
 type Game = [String; 4];

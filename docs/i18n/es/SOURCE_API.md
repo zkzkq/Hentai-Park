@@ -161,6 +161,8 @@ Elige `defaultFeed` en el orden **recomendados > clasificaciones > populares**; 
 
 Las fuentes que permiten acceso anónimo pero requieren iniciar sesión para las recomendaciones declaran `anonymousDefaultFeed: 'ranking'`. Debe apuntar a una entrada de `feeds` cuyo acceso anónimo se haya verificado, preferiblemente una clasificación. El inicio y la página de la fuente usan esta entrada sin sesión y `defaultFeed` con sesión; se conserva la pestaña elegida explícitamente. No interpretes toda lista vacía o error de red como una sesión anónima.
 
+En la primera página de `feed(key, req)`, el cliente puede ofrecer `req.onFirstBatch`. El complemento puede llamar una vez a `req.onFirstBatch?.(items)` con las primeras obras filtradas en el orden final. Debe devolver la página completa con esas obras. Solo el resultado final determina la paginación y la caché. Propaga los errores de los lotes posteriores como de costumbre.
+
 ### Opciones
 
 El cliente reserva `siteUserAgent`, `siteRequestHeaders` y `siteCookieImport`. Los complementos no declaran estos ajustes ni pueden leerlos mediante `this.config`.
@@ -234,7 +236,7 @@ async filterOptions({scope, feed, filter, keyword, values}) {
   Usa `document: true` para páginas HTML públicas del mismo origen. En modo `auto` o `browser`, Windows puede leer una solicitud GET de texto por HTTPS en el puerto 443 en un documento aislado sin scripts. Debe permitir redirecciones y omitir las cabeceras personalizadas, el cuerpo y la dirección de conexión explícita. Los demás entornos mantienen su comportamiento. No se amplían los dominios permitidos ni los permisos para repetir solicitudes tras la verificación.
 
 - `network.vpnHint: true`: decláralo en sitios que puedan necesitar VPN o proxy en China continental; las esperas de más de 8 segundos y los fallos mencionarán «puede necesitar VPN o proxy». No atribuyas todos los errores a la VPN.
-- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android y Windows comprueban el aviso, el contenido y las cookies necesarias. Tras confirmar la mayoría de edad, la página aislada puede ejecutar las acciones declaradas del mismo origen. También se puede intervenir en el sitio. Si el documento y la URL permanecen estables al menos 500 ms, se puede repetir una vez la lectura original. Un cambio de origen, la caducidad de la sesión o la cancelación impiden repetirla.
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android, Apple, Windows, Linux y Web comprueban el aviso, el contenido y las cookies necesarias. Tras confirmar la mayoría de edad, la página aislada puede ejecutar las acciones declaradas del mismo origen. También se puede intervenir en el sitio. Si el documento y la URL permanecen estables al menos 500 ms, se puede repetir una vez la lectura original. Un cambio de origen, la caducidad de la sesión o la cancelación impiden repetirla. El formulario de fecha de nacimiento declarado solo se puede enviar una vez por proceso de confirmación. Una respuesta JSON activa una nueva comprobación de la página original y por sí sola no demuestra que se haya completado la confirmación.
 - Los errores de red llevan los campos seguros `diagnostics` `host`, `transport` y `reason`, que distinguen certificados TLS, negociación, DNS, conexión y tiempos de espera; los registros automáticos solo guardan esos campos. `reason: 'TLS_HANDSHAKE_TERMINATED'` solo significa que `HandshakeException.message` nativo es exactamente `Connection terminated during handshake` (la conexión se cortó antes de completar la negociación, no un fallo de certificado); solo los GET/HEAD HTTPS sin cuerpo se reintentan una vez, y nada más se reintenta.
 
 ### Imágenes
@@ -267,6 +269,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 ```
 
 - `media.mode` es `'native'` o `'browser'`. `media.origin` debe pertenecer a los sitios del plugin, usar HTTPS en el puerto 443 y no llevar credenciales, consulta ni fragmento.
+- En modo navegador, `videos()` puede indicar en `headers.Origin` el origen de inicio de la sesión HLS. Solo se admite un origen HTTPS sin ruta incluido en `domains`. Si se omite, se usa `media.origin`.
 - `'native'`: Usa un cliente independiente sin cookies, Authorization ni autenticación de proxy; comprueba cada redirección antes de conectar. Permite `Referer`, `Origin`, `Accept`, `Accept-Language`; las dos primeras pertenecen a dominios declarados del sitio, incluidos subdominios de idioma. `Origin` contiene solo el origen.
 - `media.referrerDomains` es opcional, solo para medios de vídeo nativos y con un máximo de 16 dominios públicos válidos (incluidos subdominios). Amplía únicamente los orígenes permitidos de `Referer`, como excepción explícita a los dominios del sitio anteriores. No concede permisos adicionales de `Origin`, URL multimedia, navegación de documentos ni cookies, y no es válido para `imageNetwork` o medios de navegador.
 - Las respuestas se limitan en tamaño mientras llegan y se vuelve a comprobar su dirección final: listas de hasta 2 MiB, segmentos de hasta 32 MiB y claves AES-128 de exactamente 16 bytes. Se rechazan respuestas demasiado grandes o vacías y direcciones no permitidas.
@@ -437,6 +440,8 @@ Devuelve `[{ quality: 1080, label: '1080P', url, headers?, format?, preferred?, 
 - La reproducción usa un puerto aleatorio ligado a `127.0.0.1` y un token aleatorio, y sirve bajo demanda segmentos verificados desde un registro limitado de URL; cerrar la sesión cancela las solicitudes. Las descargas nativas sin conexión verifican cada segmento, guardan su SHA-256, admiten reanudación y cancelación y empaquetan MPEG-TS de una sola pista en fMP4 con índice `sidx` para permitir búsquedas; si `#EXT-X-DISCONTINUITY` cambia la inicialización de forma incompatible, guardan una lista `.m3u8` local descifrada con segmentos TS. fMP4 conserva la inicialización y los medios en orden, y solo los archivos completos llegan a la biblioteca sin conexión.
 
 ### Novelas: `textChapter`
+
+En Web, macOS, Linux y Windows, las fuentes mixtas pueden conservar su tipo y ofrecer novelas con `mediaKind: 'novel'` y `textChapter`. Los ID deben ser únicos entre medios. El campo opcional `characterCount` indica el número de caracteres como entero no negativo. Una obra puede desactivar las interacciones con `interactionAvailable: false` y las recomendaciones remotas con `relatedAvailable: false` sin perder los grupos estáticos. Una sección u opción de búsqueda puede desactivar el álbum con `albumAvailable: false`. Si se omiten estos campos se usan las capacidades de la fuente. Pixiv solo habilita las listas, los filtros, los enlaces y la lectura de novelas cuando el cliente declara `Park.__native.mixedNovel === true`.
 
 Los plugins de novelas declaran `type: 'novel', category: 'novel'`; implementar `textChapter` exporta `capabilities.textChapter: true`. Listas y detalles indican `mediaKind: 'novel'` y `language: 'zh'` o `'en'`. Sin portada real, devuelve `cover: ''` y la app mostrará una portada de texto en lugar de pedir una imagen inventada.
 
@@ -662,6 +667,7 @@ Un repositorio es un solo `index.json` en cualquier alojamiento estático. Los u
 ### Versiones y reglas de actualización
 
 - Los plugins deben declarar minAppVersion (por ejemplo, 0.9.2), coincidente con el índice oficial. El apiVersion actual es 2 y requiere HentaiPark 0.9.2 o posterior. Las actualizaciones y las instalaciones por URL comprueban la compatibilidad antes de sustituir el plugin; si no es compatible, se conserva el instalado. Los avisos automáticos separan las actualizaciones compatibles de las que requieren una app más reciente. Ignorar esta versión solo silencia las versiones de la app o de los plugins indicadas, persiste tras reiniciar y no afecta a las comprobaciones manuales.
+- `minAppVersion <= appVersion < maxAppVersion`. Aumenta la versión mínima solo cuando sea imprescindible una función nueva del entorno de ejecución. Las versiones antiguas pueden ignorar las declaraciones de dominios y diagnóstico. Si se alcanza el límite superior o la API difiere, indica el motivo sin sugerir que actualizar la aplicación resolverá el problema.
 
 - Las versiones son tres enteros no negativos separados por puntos y sin ceros a la izquierda (p. ej. `0.0.1`), comparados numéricamente por partes; se rechazan partes de menos o de más y sufijos de prelanzamiento.
 - Las actualizaciones oficiales deben aportar el `sha256` del texto UTF-8 del script (sin recortar espacios ni convertir saltos de línea), y la `key` y la `version` del script deben coincidir con el índice; `apiVersion` debe ser exactamente la del entorno de la app o se rechaza la actualización.
@@ -731,6 +737,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+Pixiv registra `searchAuthors` y `searchLink` y activa los enlaces de autor solo si el entorno (Web, macOS, Linux o Windows) ofrece `Park.__native.authorSearch === true`. Usa `{keyword, page}` para obtener candidatos o `{url}` para un autor y sus pestañas. Los autores se identifican por su ID en el sitio y se gestionan aparte de las obras. Los avatares usan la autorización de sesión.
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - El campo opcional de nivel superior `commentsAvailable?: boolean` de `WorkItem`, `WorkDetail` y `SubscriptionPost` indica si la obra tiene comentarios habilitados. El booleano estricto `false` oculta la entrada; `true` sigue requiriendo `capabilities.comments` de la fuente. Un valor omitido o no booleano indica un estado desconocido, por lo que la capacidad de la fuente determina su visibilidad. Un recuento de 0 no significa que estén desactivados. Si durante la lectura se descubre que la publicación original desactivó los comentarios, lanza `UNSUPPORTED` en lugar de ocultar ese estado con una lista vacía.
 - `workId` identifica la obra en la fuente; `context` conserva la página original, el episodio o la clasificación. Separe los comentarios por obra y episodio.
 - `id` es una cadena estable y no vacía de la fuente. `author.name` puede estar vacío; no invente nombres. El cuerpo necesita texto no vacío o una imagen válida; conserve los comentarios que solo contienen imágenes. `date` conserva el texto original o la hora ISO. `likes` y `replyCount` no son negativos, `rating` va de 0 a 5 y `spoiler` marca revelaciones.
@@ -794,3 +804,28 @@ Lee acciones de formularios, campos ocultos, paginación y redirecciones del sit
 Una fuente de taberna declara `type: 'tavern', category: 'tavern'` y usa `mediaKind: 'tavern'` y `tavernKind: 'character' | 'lorebook'` en sus elementos. `tavernAsset(id)` publica esa capacidad: devuelve el JSON completo como `{kind, format: 'json', data}`, o un PNG con metadatos de tarjeta como `{kind: 'character', format: 'png', url}`. La URL y cada redirección deben usar HTTPS público sin credenciales dentro de los dominios declarados; límite: 12 MiB. No devuelvas una imagen que solo sea portada ni ejecutes scripts externos.
 
 Los clientes que usan el servicio compartido de Rust y el servidor web también aceptan `{kind: 'character', format: 'charx', url}`. Guardan el archivo `card.json` de la raíz como ficha JSON. El archivo comprimido se guarda en un archivo temporal de hasta 192 MiB. La ficha extraída tiene un límite de 12 MiB.
+
+## Prioridad de dominios y diagnóstico de sitios
+
+Los complementos oficiales declaran estos campos al registrarse. Los antiguos solo prueban la entrada HTTPS existente. Cada clave estable identifica un origen permitido por `domains`. Usa `this.network.origin` y evita cambiarlo si `this.network.pinned` está activo. La regla `auto` selecciona lecturas compatibles.
+
+```js
+({
+  domains: ['example.com'],
+  network: {
+    purpose: 'browse', fallback: 'manual',
+    endpoints: [
+      {key: 'main', origin: 'https://example.com'},
+      {key: 'east', origin: 'https://east.example.com', diagnostics: {exclude: ['search']}}
+    ]
+  },
+  diagnostics: {
+    speed: {method: 'feed', feed: 'recent'},
+    checks: {auto: true, search: {samples: ['workCode', 'tag', 'author', 'title']}, comments: false}
+  }
+})
+```
+
+Guarda la prioridad de los dominios en los ajustes del sitio o restaura el orden inicial. Para uno o varios sitios activos, una sola acción mide el tiempo de respuesta y comprueba las páginas compatibles en todos los dominios declarados. Puedes cancelar la prueba o repetirla en los sitios con errores. La prueba completa consume más datos. Web usa la red del servidor. Obtener una URL no confirma la reproducción. Las pruebas no cambian el orden, desactivan sitios ni suben imágenes automáticamente.
+
+Con `account.required` se consulta primero `account.status()`. Sin credenciales se omite la prueba. Si son inválidas se solicita iniciar sesión de nuevo. Una sesión válida permite continuar. Devuelve `verified:false` si la verificación está pendiente. Los errores de red se distinguen y no hay registro ni inicio de sesión automático.

@@ -17,8 +17,10 @@ rule => {
   const hiddenEl = el => {
     if (!el || el.closest('[hidden]') || el.style?.display === 'none') return true;
     if (view && typeof view.getComputedStyle === 'function') {
-      const style = view.getComputedStyle(el);
-      if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) return true;
+      for (let node = el; node; node = node.parentElement) {
+        const style = view.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return true;
+      }
     }
     if (view && typeof el.getClientRects === 'function') {
       const rects = el.getClientRects();

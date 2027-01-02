@@ -165,6 +165,21 @@ pub fn upsert_summary<'a>(
     if !item.is_object() {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    merge_summary(&mut item, detail);
+    item["source"] = source.into();
+    tx.execute("INSERT INTO works(source,id,title,cover,json) VALUES(?,?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET title=excluded.title,cover=excluded.cover,json=excluded.json",
+        params![source,id,title,item["cover"].as_str().unwrap_or(""),item.to_string()])?;
+    Ok(id)
+}
+
+/// Apply the same projection before sending a detail through the size-limited storage bridge.
+pub fn work_summary(detail: &Value) -> Value {
+    let mut item = serde_json::json!({});
+    merge_summary(&mut item, detail);
+    item
+}
+
+fn merge_summary(item: &mut Value, detail: &Value) {
     for key in [
         "id",
         "title",
@@ -177,6 +192,7 @@ pub fn upsert_summary<'a>(
         "authors",
         "subtitle",
         "mediaKind",
+        "interactionAvailable",
         "contentDomain",
         "singleChapterId",
         "voiceNodeType",
@@ -202,8 +218,4 @@ pub fn upsert_summary<'a>(
             }
         }
     }
-    item["source"] = source.into();
-    tx.execute("INSERT INTO works(source,id,title,cover,json) VALUES(?,?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET title=excluded.title,cover=excluded.cover,json=excluded.json",
-        params![source,id,title,item["cover"].as_str().unwrap_or(""),item.to_string()])?;
-    Ok(id)
 }

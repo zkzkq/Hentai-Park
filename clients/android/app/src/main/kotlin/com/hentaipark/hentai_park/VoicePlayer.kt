@@ -1,15 +1,14 @@
 package com.hentaipark.hentai_park
 
 import android.content.Context
-import android.content.pm.ActivityInfo
-import android.os.Build
+import android.os.SystemClock
 import android.view.LayoutInflater
-import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -19,12 +18,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import androidx.compose.ui.semantics.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -34,9 +33,6 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -97,7 +93,9 @@ private fun VoiceTimeline(
         textDirection = TextDirection.Ltr,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    Slider(
+    val positionLabel = prefs.tr(if (joined) "拼接播放" else "当前曲目")
+    val timeLabel = "${videoTime(displayMs)} / ${if (safeTotal > 0L) videoTime(safeTotal) else "—"}"
+    ParkSlider(
         value = drag ?: if (safeTotal > 0L) (elapsed.toFloat() / safeTotal).coerceIn(0f, 1f) else 0f,
         onValueChange = { if (safeTotal > 0L) drag = it },
         enabled = ready && safeTotal > 0L,
@@ -108,7 +106,10 @@ private fun VoiceTimeline(
                 seek((fraction * safeTotal).roundToLong().coerceIn(0L, safeTotal))
             }
         },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics {
+            contentDescription = positionLabel
+            stateDescription = timeLabel
+        },
     )
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -116,11 +117,11 @@ private fun VoiceTimeline(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "${videoTime(displayMs)} / ${if (safeTotal > 0L) videoTime(safeTotal) else "—"}",
+            text = timeLabel,
             style = numStyle,
         )
         Text(
-            text = prefs.tr(if (joined) "拼接播放" else "当前曲目"),
+            text = positionLabel,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -184,11 +185,9 @@ internal fun VoicePlayer(
     detail: JSONObject? = null,
 ) {
     if (tracks.isEmpty()) return
-    val activity = androidx.activity.compose.LocalActivity.current as? MainActivity
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val appLocked = LocalAppLocked.current
-    val windowFocusCount = LocalWindowFocusCount.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
 
@@ -197,6 +196,7 @@ internal fun VoicePlayer(
     }
     val track = tracks[index.coerceIn(tracks.indices)]
     var wanted by rememberSaveable(source, work) { mutableStateOf(true) }
+    var autoplay by rememberSaveable(source, work) { mutableStateOf(true) }
     var joined by rememberSaveable(source, work) { mutableStateOf(false) }
     var speed by rememberSaveable(source, work) { mutableFloatStateOf(1f) }
     var translation by rememberSaveable(source, work) { mutableStateOf(PageTranslation.Default) }
@@ -227,7 +227,6 @@ internal fun VoicePlayer(
 
     // Video track fullscreen state (only active when track.kind == "video")
     var displayMode by rememberSaveable(source, work) { mutableStateOf(VideoDisplay.Inline) }
-    val barMemory = remember(source, work) { SystemBarMemory() }
     val isVideoTrack = track.kind == "video"
     val fullscreen = isVideoTrack && displayMode != VideoDisplay.Inline
     LaunchedEffect(isVideoTrack) {
@@ -273,7 +272,7 @@ internal fun VoicePlayer(
             VoicePlaybackService.start(
                 context = context,
                 id = lease,
-                text = prefs.tr("后台播放"),
+                text = prefs.tr("在后台继续播放音声"),
                 play = prefs.tr("播放"),
                 pause = prefs.tr("暂停"),
                 result = { started ->
@@ -453,7 +452,7 @@ internal fun VoicePlayer(
                         ready = true
                     }
                     if (state == Player.STATE_ENDED && currentWanted && !currentAppLocked) {
-                        if (index + 1 < tracks.size) currentSelect(index + 1, 0L)
+                        if (autoplay && index + 1 < tracks.size) currentSelect(index + 1, 0L)
                         else wanted = false
                     }
                 }
@@ -615,56 +614,7 @@ internal fun VoicePlayer(
         }
     }
 
-    // Fullscreen orientation & system bars for video voice tracks
-    DisposableEffect(activity, displayMode, windowFocusCount) {
-        if (activity != null && isVideoTrack) {
-            val window = activity.window
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            if (displayMode != VideoDisplay.Inline) {
-                if (!barMemory.recorded) {
-                    val insets = ViewCompatInsetsCompat(window.decorView)
-                    barMemory.status = insets.first
-                    barMemory.navigation = insets.second
-                    barMemory.recorded = true
-                }
-                activity.requestedOrientation = if (displayMode == VideoDisplay.Landscape) {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                }
-                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (displayMode == VideoDisplay.Landscape) {
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    controller.hide(WindowInsetsCompat.Type.statusBars())
-                    controller.show(WindowInsetsCompat.Type.navigationBars())
-                    controller.isAppearanceLightNavigationBars = false
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
-                    if (Build.VERSION.SDK_INT < 35) {
-                        @Suppress("DEPRECATION")
-                        window.navigationBarColor = Color.Black.toArgb()
-                    }
-                }
-            } else if (barMemory.recorded) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                if (barMemory.status) controller.show(WindowInsetsCompat.Type.statusBars())
-                if (barMemory.navigation) controller.show(WindowInsetsCompat.Type.navigationBars())
-                barMemory.recorded = false
-            }
-        }
-        onDispose {}
-    }
-    DisposableEffect(activity) {
-        onDispose {
-            if (activity != null && barMemory.recorded) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-                if (barMemory.status) controller.show(WindowInsetsCompat.Type.statusBars())
-                if (barMemory.navigation) controller.show(WindowInsetsCompat.Type.navigationBars())
-                barMemory.recorded = false
-            }
-        }
-    }
+    if (isVideoTrack) VideoWindowMode(displayMode)
 
     BackHandler {
         when {
@@ -982,45 +932,39 @@ internal fun VoicePlayer(
                         IconButton(onClick = { videoMore = true }) {
                             Icon(painterResource(R.drawable.tune), prefs.tr("播放设置"))
                         }
-                        DropdownMenu(expanded = videoMore, onDismissRequest = { videoMore = false }) {
+                        ParkDropdownMenu(expanded = videoMore, onDismissRequest = { videoMore = false }) {
                             if (tracks.size > 1) {
-                                DropdownMenuItem(
-                                    text = { Text(prefs.tr("分集播放")) },
-                                    trailingIcon = if (!joined) {
-                                        { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                    } else null,
-                                    onClick = { joined = false; videoMore = false },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(prefs.tr("拼接播放")) },
-                                    trailingIcon = if (joined) {
-                                        { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                    } else null,
-                                    onClick = { joined = true; videoMore = false },
-                                )
+                                ParkChoiceMenuItem(
+                                    label = prefs.tr("分集播放"),
+                                    selected = !joined,
+                                    icon = R.drawable.list_action,
+                                ) { joined = false; videoMore = false }
+                                ParkChoiceMenuItem(
+                                    label = prefs.tr("拼接播放"),
+                                    selected = joined,
+                                    icon = R.drawable.playlist_play,
+                                ) { joined = true; videoMore = false }
+                                ParkMenuSection(showDivider = true)
                             }
-                            DropdownMenuItem(
-                                text = { Text(prefs.tr("后台播放")) },
-                                trailingIcon = if (prefs.voiceBackground) {
-                                    { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                } else null,
-                                onClick = {
-                                    videoMore = false
-                                    scope.launch {
-                                        try {
-                                            prefs.setVoiceBackgroundPlayback(!prefs.voiceBackground)
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (_: Exception) {
-                                            showParkToast(context, prefs.tr("后台播放不可用"))
-                                        }
+                            ParkMenuItem(
+                                label = prefs.tr("在后台继续播放音声"),
+                                icon = R.drawable.headphones_action,
+                                trailing = { Switch(checked = prefs.voiceBackground, onCheckedChange = null) },
+                            ) {
+                                videoMore = false
+                                scope.launch {
+                                    try {
+                                        prefs.setVoiceBackgroundPlayback(!prefs.voiceBackground)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        showParkToast(context, prefs.tr("后台播放不可用"))
                                     }
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(prefs.tr("作品详情")) },
-                                onClick = { videoMore = false; showDetails = true },
-                            )
+                                }
+                            }
+                            ParkMenuItem(prefs.tr("作品详情"), R.drawable.settings_info) {
+                                videoMore = false; showDetails = true
+                            }
                         }
                     }
                 }
@@ -1108,42 +1052,38 @@ internal fun VoicePlayer(
                                 IconButton(onClick = { audioMenu = true }) {
                                     Icon(painterResource(R.drawable.more_action), prefs.tr("播放设置"))
                                 }
-                                DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
-                                    DropdownMenuItem(
-                                        text = { Text("${prefs.tr("播放速度")} · ${formatVoiceSpeed(speed)}") },
-                                        onClick = { audioMenu = false; showSpeedSheet = true },
-                                    )
+                                ParkDropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
+                                    ParkMenuItem(
+                                        label = "${prefs.tr("播放速度")} · ${formatVoiceSpeed(speed)}",
+                                        icon = R.drawable.video_speed,
+                                    ) { audioMenu = false; showSpeedSheet = true }
                                     if (tracks.size > 1) {
-                                        DropdownMenuItem(
-                                            text = { Text(prefs.tr("拼接播放")) },
-                                            trailingIcon = if (joined) {
-                                                { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                            } else null,
-                                            onClick = { audioMenu = false; joined = !joined },
-                                        )
+                                        ParkMenuItem(
+                                            label = prefs.tr("拼接播放"),
+                                            icon = R.drawable.playlist_play,
+                                            trailing = { Switch(checked = joined, onCheckedChange = null) },
+                                        ) { audioMenu = false; joined = !joined }
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text(prefs.tr("后台播放")) },
-                                        trailingIcon = if (prefs.voiceBackground) {
-                                            { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                        } else null,
-                                        onClick = {
-                                            audioMenu = false
-                                            scope.launch {
-                                                try {
-                                                    prefs.setVoiceBackgroundPlayback(!prefs.voiceBackground)
-                                                } catch (e: CancellationException) {
-                                                    throw e
-                                                } catch (_: Exception) {
-                                                    showParkToast(context, prefs.tr("后台播放不可用"))
-                                                }
+                                    ParkMenuItem(
+                                        label = prefs.tr("在后台继续播放音声"),
+                                        icon = R.drawable.headphones_action,
+                                        trailing = { Switch(checked = prefs.voiceBackground, onCheckedChange = null) },
+                                    ) {
+                                        audioMenu = false
+                                        scope.launch {
+                                            try {
+                                                prefs.setVoiceBackgroundPlayback(!prefs.voiceBackground)
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {
+                                                showParkToast(context, prefs.tr("后台播放不可用"))
                                             }
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(prefs.tr("作品详情")) },
-                                        onClick = { audioMenu = false; showDetails = true },
-                                    )
+                                        }
+                                    }
+                                    ParkMenuSection(showDivider = true)
+                                    ParkMenuItem(prefs.tr("作品详情"), R.drawable.settings_info) {
+                                        audioMenu = false; showDetails = true
+                                    }
                                 }
                             }
                         }
@@ -1161,6 +1101,15 @@ internal fun VoicePlayer(
 
             Spacer(Modifier.height(ParkGap.s))
 
+            if (tracks.size > 1) {
+                Box(Modifier.padding(horizontal = ParkGap.page)) {
+                    ParkFilterChip(
+                        selected = autoplay,
+                        onClick = { autoplay = !autoplay },
+                        label = { Text(prefs.tr("自动连播")) },
+                    )
+                }
+            }
             // Subtitle Panel (occupies all remaining height)
             VoiceSubtitlesPanel(
                 source = source,
@@ -1193,12 +1142,6 @@ private fun VoiceContent(video: Boolean, content: @Composable ColumnScope.() -> 
         val pane = if (video) Modifier else Modifier.widthIn(max = 760.dp)
         Column(pane.fillMaxSize(), content = content)
     }
-}
-
-private fun ViewCompatInsetsCompat(decorView: View): Pair<Boolean, Boolean> {
-    val insets = androidx.core.view.ViewCompat.getRootWindowInsets(decorView)
-    return (insets?.isVisible(WindowInsetsCompat.Type.statusBars()) ?: true) to
-        (insets?.isVisible(WindowInsetsCompat.Type.navigationBars()) ?: true)
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -1327,16 +1270,14 @@ private fun VoiceSubtitlesPanel(
                     IconButton(onClick = { subMenu = true }) {
                         Icon(painterResource(R.drawable.video_captions), prefs.tr("字幕"))
                     }
-                    DropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
+                    ParkDropdownMenu(expanded = subMenu, onDismissRequest = { subMenu = false }) {
                         activeTrack.captions.forEachIndexed { idx, subId ->
                             val cleanName = subId.substringAfterLast('/')
-                            DropdownMenuItem(
-                                text = { Text(cleanName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                trailingIcon = if (subId == activeSubId) {
-                                    { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                } else null,
-                                onClick = { subMenu = false; onSelectSubtitle(idx) },
-                            )
+                            ParkChoiceMenuItem(
+                                label = cleanName,
+                                selected = subId == activeSubId,
+                                maxLines = 1,
+                            ) { subMenu = false; onSelectSubtitle(idx) }
                         }
                     }
                 }
@@ -1357,6 +1298,14 @@ private fun VoiceSubtitlesPanel(
                 }
             }
             val listState = rememberLazyListState()
+            var lastUserScrollMs by remember { mutableLongStateOf(0L) }
+            LaunchedEffect(listState) {
+                listState.interactionSource.interactions.collect { interaction ->
+                    if (interaction is DragInteraction.Start || interaction is DragInteraction.Stop || interaction is DragInteraction.Cancel) {
+                        lastUserScrollMs = SystemClock.elapsedRealtime()
+                    }
+                }
+            }
             val selectedRow = remember(rows, activeIndex, activeCues) {
                 val cueIdx = activeCues.firstOrNull()
                 if (cueIdx != null) {
@@ -1366,7 +1315,8 @@ private fun VoiceSubtitlesPanel(
                 }
             }
             LaunchedEffect(selectedRow) {
-                if (selectedRow in rows.indices && !listState.isScrollInProgress) {
+                val coolingDown = lastUserScrollMs > 0L && SystemClock.elapsedRealtime() - lastUserScrollMs < 3500L
+                if (selectedRow in rows.indices && !listState.isScrollInProgress && !coolingDown) {
                     val viewport = listState.layoutInfo.viewportSize.height
                     val offset = -(viewport * 0.3f).toInt()
                     runCatching { listState.animateScrollToItem(selectedRow, offset) }
@@ -1456,9 +1406,18 @@ private fun VoiceSubtitlesPanel(
                 }
                 else -> {
                     val listState = rememberLazyListState()
+                    var lastUserScrollMs by remember { mutableLongStateOf(0L) }
+                    LaunchedEffect(listState) {
+                        listState.interactionSource.interactions.collect { interaction ->
+                            if (interaction is DragInteraction.Start || interaction is DragInteraction.Stop || interaction is DragInteraction.Cancel) {
+                                lastUserScrollMs = SystemClock.elapsedRealtime()
+                            }
+                        }
+                    }
                     val firstActive = activeCues.firstOrNull()
                     LaunchedEffect(activeSubId, firstActive) {
-                        if (firstActive != null && firstActive in cues.indices && !listState.isScrollInProgress) {
+                        val coolingDown = lastUserScrollMs > 0L && SystemClock.elapsedRealtime() - lastUserScrollMs < 3500L
+                        if (firstActive != null && firstActive in cues.indices && !listState.isScrollInProgress && !coolingDown) {
                             val viewport = listState.layoutInfo.viewportSize.height
                             val offset = -(viewport * 0.3f).toInt()
                             runCatching { listState.animateScrollToItem(firstActive, offset) }

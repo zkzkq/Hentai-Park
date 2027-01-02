@@ -1,4 +1,5 @@
 use super::{child, downloads, live, voice, App};
+use crate::ui::AdjustmentHint;
 use gst::prelude::*;
 use gtk::gdk::prelude::DeviceExt as _;
 use gtk::{gdk, gio, glib, prelude::*};
@@ -118,14 +119,14 @@ struct Player {
     origin: Origin,
     album: Option<Rc<Album>>,
     captions: Option<Rc<voice::Captions>>,
-    next: Option<Box<dyn Fn()>>,
+    next: Option<SequencePlayback>,
     pipeline: gst::Element,
     speed: Cell<f64>,
     live: Cell<bool>,
     paused: Cell<bool>,
     boosted: Cell<bool>,
     audio_only: Cell<bool>,
-    boost_label: gtk::Label,
+    adjustment: Rc<AdjustmentHint>,
     status: gtk::Label,
     clock: gtk::Label,
     seek: gtk::Scale,
@@ -154,7 +155,7 @@ impl Player {
         system::remove(self);
         self.boosted.set(false);
         self.audio_only.set(false);
-        self.boost_label.set_visible(false);
+        self.adjustment.clear();
         self.save();
         if let (Some(a), Some(c)) = (&self.album, &self.captions) {
             a.cues.borrow_mut()[a.index.get()] = c.lines();
@@ -196,6 +197,7 @@ impl Player {
         self.writes.replace(self.app.playback_writes.borrow().clone());
         let key = self.key.clone();
         let origin = self.origin.clone();
+        let prepared = self.next.as_ref().and_then(|state| state.prepared.take());
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || {
                 let resume = if private {
@@ -211,13 +213,13 @@ impl Player {
                         .map_or(0, |v| v.position_seconds.max(0) as u64)
                 };
                 match origin {
-                    Origin::Recording(id, volume) => Ok((
+                    Origin::Recording(id, volume, position) => Ok((
                         None,
                         Some(MediaRoute::Playback(
                             store.play_recording_volume(id, volume, request)?,
                         )),
-                        true,
-                        0,
+                        private,
+                        if private { 0 } else { position.load(std::sync::atomic::Ordering::Relaxed) },
                     )),
                     Origin::Offline => Ok((
                         None,
@@ -248,12 +250,10 @@ impl Player {
                         resume,
                     )),
                     Origin::Online => Ok((
-                        Some(service.video_lines(
-                            key.source,
-                            key.work_id,
-                            key.chapter_id,
-                            request,
-                        )?),
+                        Some(match prepared {
+                            Some(lines) => lines,
+                            None => service.video_lines(key.source, key.work_id, key.chapter_id, request)?,
+                        }),
                         None,
                         private,
                         resume,
@@ -271,6 +271,7 @@ impl Player {
                         p.album
                             .as_ref()
                             .and_then(|a| a.start.take())
+                            .or_else(|| p.next.as_ref()?.playback.from_start.take().then_some(0))
                             .unwrap_or(resume),
                     );
                     if let Some(route) = route {
@@ -383,7 +384,7 @@ impl Player {
         self.stopped.set(true);
         self.restore_rate.set(true);
         self.boosted.set(false);
-        self.boost_label.set_visible(false);
+        self.adjustment.clear();
         self.preview.set(false);
         self.resume.set(0);
         self.seek.set_value(0.);
@@ -415,6 +416,7 @@ impl Player {
         }
         self.stopped.set(false);
         self.playing.set(play);
+        if let Some(next) = &self.next { next.playback.paused.set(!play); }
         system::publish(self);
         play_icon(&self.toggle, &self.app, play);
         if !play {
@@ -422,9 +424,17 @@ impl Player {
         }
     }
 
+    fn hold_rate(&self) -> f64 {
+        self.app.pref_i64("videoLongPressSpeed").filter(|v| (2..=4).contains(v)).unwrap_or(2) as f64
+    }
+
+    fn tap_seconds(&self) -> i64 {
+        self.app.pref_i64("videoDoubleTapSeekSeconds").filter(|v| [5,10,15,30].contains(v)).unwrap_or(5)
+    }
+
     fn current_rate(&self) -> f64 {
         if self.boosted.get() {
-            2.
+            self.hold_rate()
         } else {
             self.speed.get()
         }
@@ -455,15 +465,33 @@ impl Player {
             return;
         }
         if held {
-            if !self.playing.get() || !self.apply_rate(2.) {
+            if !self.playing.get() || !self.apply_rate(self.hold_rate()) {
                 return;
             }
         } else {
             self.apply_rate(self.speed.get());
         }
         self.boosted.set(held);
-        self.boost_label.set_visible(held);
+        self.adjustment
+            .hold(held.then(|| format!("{}×", self.hold_rate())));
         system::notify_status(self);
+    }
+
+    fn show_volume(&self, level: f64) {
+        let percent = format!("{:.0}", level * 100.);
+        self.adjustment
+            .show(&self.app.tr("音量 {percent}%").replace("{percent}", &percent));
+    }
+
+    fn timeline_position(&self, seconds: u64, duration: u64) -> (u64, u64) {
+        let Some(album) = self.album.as_ref().filter(|a| a.combined()) else {
+            return (seconds, duration);
+        };
+        let times = album.lengths.borrow();
+        (
+            seconds + times[..album.index.get()].iter().sum::<u64>(),
+            times.iter().sum(),
+        )
     }
 
     fn skip(&self, delta: i64) {
@@ -474,11 +502,15 @@ impl Player {
             self.pipeline.query_position::<gst::ClockTime>(),
             self.pipeline.query_duration::<gst::ClockTime>(),
         ) {
-            self.seek_to(
-                pos.seconds()
-                    .saturating_add_signed(delta)
-                    .min(end.seconds()),
-            );
+            let target = pos.seconds().saturating_add_signed(delta).min(end.seconds());
+            if self.seek_to(target) {
+                let (elapsed, total) = self.timeline_position(target, end.seconds());
+                self.adjustment.show(&format!(
+                    "{} / {}",
+                    playback_time(elapsed),
+                    playback_time(total)
+                ));
+            }
         }
     }
 
@@ -550,14 +582,21 @@ impl Player {
                     if let Some(a) = self
                         .album
                         .as_ref()
-                        .filter(|a| a.joined.get() && a.index.get() + 1 < a.tracks.len())
+                        .filter(|a| a.autoplay.get() && a.index.get() + 1 < a.tracks.len()
+                            && a.window.upgrade().is_some_and(|w| w.is_active() ||
+                                (self.app.pref_bool("voiceBackgroundPlayback") && !self.app.incognito())))
                     {
+                        self.save();
+                        a.start_paused.set(false);
                         a.select(a.index.get() + 1, Some(0));
                         return;
                     }
                     if let Some(next) = &self.next {
-                        next();
-                        return;
+                        match (next.ended)() {
+                            EndAction::Advanced => return,
+                            EndAction::Repeat if self.seek_to(0) => return,
+                            _ => {}
+                        }
                     }
                     self.save();
                     let _ = self.pipeline.set_state(gst::State::Paused);
@@ -568,6 +607,9 @@ impl Player {
                     play_icon(&self.toggle, &self.app, false);
                 }
                 gst::MessageView::AsyncDone(_) if !self.stopped.get() => {
+                    if let Some(start) = self.next.as_ref().and_then(|state| state.ready.take()) {
+                        start();
+                    }
                     let restore = self.restore_rate.take();
                     let resume = self.resume.replace(0);
                     if resume > 0 {
@@ -604,22 +646,12 @@ impl Player {
             .query_duration::<gst::ClockTime>()
             .map(|t| t.seconds())
             .unwrap_or(0);
-        let (elapsed, total) = if let Some(a) = &self.album {
+        if let Some(a) = &self.album {
             if duration > 0 {
                 a.lengths.borrow_mut()[a.index.get()] = duration
             }
-            if a.combined() {
-                let times = a.lengths.borrow();
-                (
-                    seconds + times[..a.index.get()].iter().sum::<u64>(),
-                    times.iter().sum(),
-                )
-            } else {
-                (seconds, duration)
-            }
-        } else {
-            (seconds, duration)
-        };
+        }
+        let (elapsed, total) = self.timeline_position(seconds, duration);
         if self.seek.is_sensitive() != (duration > 0) {
             self.seek.set_sensitive(duration > 0);
             system::notify_status(self);
@@ -635,15 +667,57 @@ impl Player {
                 .set_value(if total > 0 { elapsed as f64 } else { 0. });
             elapsed
         };
-        let mut time = format!("{}:{:02}", elapsed / 60, elapsed % 60);
-        if total > 0 {
-            time.push_str(&format!(" / {}:{:02}", total / 60, total % 60));
-        }
+        let time = if total > 0 {
+            format!("{} / {}", playback_time(elapsed), playback_time(total))
+        } else {
+            playback_time(elapsed)
+        };
+        self.seek.update_property(&[gtk::accessible::Property::ValueText(&time)]);
         self.clock.set_text(&time);
         if seconds > 0 && seconds % 5 == 0 {
             self.save();
         }
     }
+}
+
+fn playback_time(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes >= 60 {
+        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
+    } else {
+        format!("{}:{:02}", minutes, seconds % 60)
+    }
+}
+
+pub(super) struct SequenceState {
+    paused: Cell<bool>,
+    volume: Cell<f64>,
+    speed: Cell<f64>,
+    pub from_start: Cell<bool>,
+}
+
+impl Default for SequenceState {
+    fn default() -> Self {
+        Self {
+            paused: Cell::new(false),
+            volume: Cell::new(1.0),
+            speed: Cell::new(1.0),
+            from_start: Cell::new(false),
+        }
+    }
+}
+
+pub(super) struct SequencePlayback {
+    pub playback: Rc<SequenceState>,
+    pub ended: Box<dyn Fn() -> EndAction>,
+    pub ready: RefCell<Option<Box<dyn FnOnce()>>>,
+    pub prepared: RefCell<Option<Arc<VideoLines>>>,
+}
+
+pub(super) enum EndAction {
+    Advanced,
+    Repeat,
+    Stop,
 }
 
 pub fn open_video(parent: &gtk::ApplicationWindow, app: Rc<App>, key: ChapterKey, title: String) {
@@ -665,7 +739,7 @@ pub(super) enum Origin {
     Offline,
     Bundle(ChapterKey),
     Attachment(String),
-    Recording(String, u32),
+    Recording(String, u32, Arc<std::sync::atomic::AtomicU64>),
 }
 
 fn play_icon(button: &gtk::Button, app: &App, playing: bool) {
@@ -812,7 +886,7 @@ pub(super) fn mount(
     title: String,
     origin: Origin,
     subtitles: Vec<(String, String)>,
-    next: Option<Box<dyn Fn()>>,
+    next: Option<SequencePlayback>,
     album: Option<Rc<Album>>,
 ) {
     let ready = gst::init().is_ok();
@@ -843,6 +917,7 @@ pub(super) fn mount(
     toggle.set_sensitive(false);
     let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
     seek.set_draw_value(false);
+    seek.update_property(&[gtk::accessible::Property::Label(&app.tr("播放位置"))]);
     seek.set_direction(gtk::TextDirection::Ltr);
     seek.set_hexpand(true);
     let choice = gtk::DropDown::from_strings(&[]);
@@ -851,7 +926,11 @@ pub(super) fn mount(
     let clock = gtk::Label::new(None);
     clock.set_direction(gtk::TextDirection::Ltr);
     let volume = gtk::VolumeButton::new();
-    let level = album.as_ref().map_or(1., |a| a.volume.get());
+    let guard = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    guard.set_propagation_phase(gtk::PropagationPhase::Capture);
+    guard.connect_scroll(|_, _, _| glib::Propagation::Stop);
+    volume.add_controller(guard);
+    let level = album.as_ref().map(|a| a.volume.get()).or_else(|| next.as_ref().map(|n| n.playback.volume.get())).unwrap_or(1.);
     volume.set_value(level);
     pipeline.set_property("volume", level);
     volume.set_tooltip_text(Some(&app.tr("音量")));
@@ -860,16 +939,7 @@ pub(super) fn mount(
     surfaces.add_named(&picture, Some("video"));
     stage.set_child(Some(&surfaces));
     stage.set_vexpand(true);
-    let boost_label = gtk::Label::builder()
-        .label("2×")
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Start)
-        .margin_top(12)
-        .can_target(false)
-        .visible(false)
-        .build();
-    boost_label.add_css_class("osd");
-    stage.add_overlay(&boost_label);
+    let adjustment = AdjustmentHint::install(&stage, 12);
     outer.append(&stage);
     let captions = (!subtitles.is_empty())
         .then(|| voice::Captions::install(window, outer, &app, &key, &origin, subtitles));
@@ -887,6 +957,23 @@ pub(super) fn mount(
         .label(app.tr("字幕时间轴"))
         .build();
     let track_picker = if let Some(a) = album.clone() {
+        let advance = gtk::CheckButton::with_label(&app.tr("自动连播"));
+        advance.set_active(a.autoplay.get());
+        let state = a.clone();
+        advance.connect_toggled(move |b| state.autoplay.set(b.is_active()));
+        let background = gtk::CheckButton::with_label(&app.tr("在后台继续播放音声"));
+        background.set_active(app.pref_bool("voiceBackgroundPlayback"));
+        let owner = app.clone();
+        background.connect_toggled(move |button| {
+            let value = button.is_active();
+            owner.set_pref_in_memory("voiceBackgroundPlayback", value.into());
+            let store = owner.store.clone();
+            gio::spawn_blocking(move || store.save_preference("voiceBackgroundPlayback".into(), value.to_string()));
+        });
+        let options = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        if a.tracks.len() > 1 { options.append(&advance); }
+        options.append(&background);
+        panel.append(&options);
         let merge = gtk::CheckButton::with_label(&app.tr("合并曲目时间轴与字幕"));
         merge.set_active(a.joined.get());
         merge
@@ -924,7 +1011,7 @@ pub(super) fn mount(
         .build();
     panel.append(&control_strip);
     panel.append(&choice);
-    let speed = album.as_ref().map_or(1., |a| a.speed.get());
+    let speed = album.as_ref().map(|a| a.speed.get()).or_else(|| next.as_ref().map(|n| n.playback.speed.get())).unwrap_or(1.);
     let player = Rc::new(Player {
         root: outer.downgrade(),
         web: Cell::new(false),
@@ -933,14 +1020,14 @@ pub(super) fn mount(
         title,
         origin,
         captions,
-        paused: Cell::new(album.as_ref().is_some_and(|a| a.start_paused.take())),
+        paused: Cell::new(album.as_ref().is_some_and(|a| a.start_paused.take()) || next.as_ref().is_some_and(|n| n.playback.paused.get())),
         album,
         next,
         pipeline,
         live: Cell::new(false),
         boosted: Cell::new(false),
         audio_only: Cell::new(false),
-        boost_label,
+        adjustment,
         speed: Cell::new(speed),
         status,
         clock,
@@ -993,6 +1080,7 @@ pub(super) fn mount(
             p.boost(false);
             if p.apply_rate(value) {
                 p.speed.set(value);
+                if let Some(next) = &p.next { next.playback.speed.set(value); }
                 if let Some(album) = &p.album {
                     album.speed.set(value);
                 }
@@ -1102,6 +1190,8 @@ pub(super) fn mount(
     volume.connect_value_changed(move |_, value| {
         if let Some(p) = weak.upgrade() {
             p.pipeline.set_property("volume", value);
+            p.show_volume(value);
+            if let Some(next) = &p.next { next.playback.volume.set(value); }
             if let Some(album) = &p.album {
                 album.volume.set(value);
             }
@@ -1111,7 +1201,11 @@ pub(super) fn mount(
     let win = window.downgrade();
     let button = full.downgrade();
     let language = player.app.clone();
-    let changed = window.connect_fullscreened_notify(move |window| {
+    picture.set_focusable(true);
+    let overlay = Rc::new(chrome::Chrome::install(&stage, outer, &panel, &picture));
+    let chrome = overlay.clone();
+    let sync_fullscreen = move |window: &gtk::ApplicationWindow| {
+        chrome.set_fullscreen(window.is_fullscreen());
         if window.is_fullscreen() {
             window.add_css_class("park-fullscreen-video");
         } else {
@@ -1127,14 +1221,15 @@ pub(super) fn mount(
             button.set_tooltip_text(Some(&language.tr(label)));
             button.update_property(&[gtk::accessible::Property::Label(&language.tr(label))]);
         }
-    });
-    let changed = RefCell::new(Some(changed));
+    };
+    // A replacement episode can mount in an already full-screen window.
+    sync_fullscreen(window);
+    let changed = RefCell::new(Some(window.connect_fullscreened_notify(sync_fullscreen)));
     full.connect_clicked(move |_| {
         if let Some(w) = win.upgrade() {
             fullscreen(&w);
         }
     });
-    picture.set_focusable(true);
     let tap = gtk::GestureClick::new();
     tap.set_button(1);
     let weak = Rc::downgrade(&player);
@@ -1178,9 +1273,9 @@ pub(super) fn mount(
             }
             let fraction = x / f64::from(area.width().max(1));
             if fraction < 0.2 {
-                p.skip(-5);
+                p.skip(-p.tap_seconds());
             } else if fraction > 0.8 {
-                p.skip(5);
+                p.skip(p.tap_seconds());
             } else {
                 p.toggle();
             }
@@ -1231,6 +1326,10 @@ pub(super) fn mount(
             id.remove();
         }
         if let Some(p) = active.upgrade().filter(|_| !w.is_active()) {
+            if p.album.is_some() && (!p.app.pref_bool("voiceBackgroundPlayback") || p.app.incognito()) {
+                p.paused.set(true);
+                if p.playing.get() { p.toggle(); }
+            }
             p.boost(false);
             p.preview.set(false);
         }
@@ -1251,7 +1350,7 @@ pub(super) fn mount(
         }
         if matches!(
             key,
-            gdk::Key::k | gdk::Key::space | gdk::Key::f | gdk::Key::m | gdk::Key::Escape
+            gdk::Key::k | gdk::Key::space | gdk::Key::f | gdk::Key::F11 | gdk::Key::m | gdk::Key::Escape
         ) && !pressed.borrow_mut().insert(key)
         {
             return glib::Propagation::Stop;
@@ -1261,14 +1360,19 @@ pub(super) fn mount(
         };
         match key {
             gdk::Key::space | gdk::Key::k => p.toggle(),
-            gdk::Key::f if !p.audio_only.get() => fullscreen(&w),
+            gdk::Key::f | gdk::Key::F11 if !p.audio_only.get() => fullscreen(&w),
             gdk::Key::Escape if w.is_fullscreen() => w.unfullscreen(),
             gdk::Key::Escape => w.close(),
             gdk::Key::Left => p.skip(-10),
             gdk::Key::Right => p.skip(10),
             gdk::Key::Up | gdk::Key::Down => {
                 let delta = if key == gdk::Key::Up { 0.05 } else { -0.05 };
-                volume.set_value((volume.value() + delta).clamp(0., 1.));
+                let next = (volume.value() + delta).clamp(0., 1.);
+                if next == volume.value() {
+                    p.show_volume(next);
+                } else {
+                    volume.set_value(next);
+                }
             }
             gdk::Key::m => {
                 if volume.value() == 0. {
@@ -1284,7 +1388,6 @@ pub(super) fn mount(
     });
     outer.add_controller(keys);
     surfaces.add_named(&audio_view(&player), Some("audio"));
-    let overlay = chrome::Chrome::install(&stage, outer, &panel, &picture);
     let surface = surfaces.downgrade();
     let fullscreen_button = full.downgrade();
     let speed_picker = rate.clone();
@@ -1310,18 +1413,30 @@ pub(super) fn mount(
                 p.toggle.set_visible(!audio);
             }
         }
-        overlay.update(!audio && p.playing.get() && !p.retry.is_visible());
+        overlay.update_visibility(!audio && p.playing.get() && !p.retry.is_visible());
         glib::ControlFlow::Continue
     });
     if matches!(player.origin, Origin::Online) {
         let weak = Rc::downgrade(&player);
-        seek.set_visible(false);
-        rate.set_visible(false);
+        // Reserve stable toolbar height so async live/danmaku controls never jump the stage.
+        seek.set_sensitive(false);
+        seek.set_focusable(false);
+        seek.set_can_target(false);
+        seek.set_opacity(0.0);
+        rate.set_sensitive(false);
+        rate.set_focusable(false);
+        rate.set_can_target(false);
+        rate.set_opacity(0.0);
+        let aux_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        aux_bar.add_css_class("park-media-toolbar");
+        aux_bar.set_size_request(-1, 38);
+        aux_bar.set_valign(gtk::Align::Center);
+        panel.append(&aux_bar);
         let timed_stage = stage.clone();
-        let timed_controls = controls.clone();
+        let timed_controls = aux_bar.clone();
         live::install(
             window,
-            &panel,
+            &aux_bar,
             &player.app,
             &player.key,
             &player.title,
@@ -1333,8 +1448,14 @@ pub(super) fn mount(
                     install_messages(&p, &timed_stage, &timed_controls);
                 }
                 p.live.set(live);
-                p.seek.set_visible(!live);
-                rate.set_visible(!live);
+                p.seek.set_sensitive(!live);
+                p.seek.set_focusable(!live);
+                p.seek.set_can_target(!live);
+                p.seek.set_opacity(if live { 0.0 } else { 1.0 });
+                rate.set_sensitive(!live);
+                rate.set_focusable(!live);
+                rate.set_can_target(!live);
+                rate.set_opacity(if live { 0.0 } else { 1.0 });
                 if live {
                     p.clock.set_text(&p.app.tr("直播"));
                 }
@@ -1368,6 +1489,7 @@ pub(super) struct Album {
     lengths: RefCell<Vec<u64>>,
     cues: RefCell<Vec<Vec<(u64, String)>>>,
     joined: Cell<bool>,
+    autoplay: Cell<bool>,
     index: Cell<usize>,
     start: Cell<Option<u64>>,
     start_paused: Cell<bool>,
@@ -1421,6 +1543,7 @@ pub(super) fn open_album(
         tracks,
         lengths,
         joined: Cell::new(false),
+        autoplay: Cell::new(true),
         index: Cell::new(index),
         start: Cell::new(None),
         start_paused: Cell::new(false),

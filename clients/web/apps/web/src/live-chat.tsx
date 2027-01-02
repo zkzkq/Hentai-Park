@@ -194,12 +194,12 @@ export function LiveChat({ source, workId }: { source: string; workId: string })
             hostTarget,
           )
         : null}
+      <h2 id="live-chat-heading">{t('直播聊天')}</h2>
       <label>
         <input type="checkbox" checked={overlay} onChange={(event) => setOverlay(event.target.checked)} />
         {t('显示弹幕')}
       </label>
       <PreferenceFields keys={['danmakuArea']} settings={prefs.settings} onChange={(patch) => void prefs.save(patch)} />
-      <h2 id="live-chat-heading">{t('直播聊天')}</h2>
       <p role="status">
         {status === 'connected'
           ? t('已连接直播间聊天')

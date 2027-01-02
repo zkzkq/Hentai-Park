@@ -14,9 +14,11 @@ mod host_video;
 #[cfg(target_os = "windows")]
 pub use host_live::{host_live_lines, HostLiveGrant, HostLiveRecording};
 #[cfg(target_os = "windows")]
-pub use host_video::host_episode_lines;
+pub use host_video::{host_episode_lines, HostVideoLine};
 pub use host_video::open_host_video;
 mod accounts;
+mod availability;
+mod site_batch;
 pub use accounts::{SiteAccount, SiteCookie, SiteDocumentSession};
 mod game;
 mod tavern_resource;
@@ -54,7 +56,7 @@ mod recordings;
 pub use recordings::LiveRecording;
 mod live_chat;
 pub use live_chat::{ChatMessage, LiveChatOutput};
-pub use plugins::{BundledScripts, PluginChange, PluginOffer, PluginUpdates};
+pub use plugins::{BundledScripts, PluginChange, PluginOffer, PluginUpdates, RepositoryReview};
 pub use updates::{AppRelease, UpdateProgress};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -97,6 +99,8 @@ pub enum SourceFailure {
     AccessDenied,
     #[error("not_found")]
     NotFound,
+    #[error("plugin_version")]
+    PluginVersion { kind: String, version: String },
 }
 type Result<T> = std::result::Result<T, SourceFailure>;
 
@@ -104,6 +108,11 @@ type Result<T> = std::result::Result<T, SourceFailure>;
 pub trait SystemProxyResolver: Send + Sync {
     /// Empty string for DIRECT, HTTP(S) proxy URL for a tunnel, None on failure.
     fn resolve(&self, origin: String) -> Option<String>;
+}
+
+#[uniffi::export]
+pub fn valid_model_endpoint(endpoint: String) -> bool {
+    park_net::valid_model_endpoint(&endpoint)
 }
 
 #[uniffi::export]
@@ -659,7 +668,7 @@ fn open_source_service(
         persistent_cache: Default::default(),
         catalog: Arc::new(catalog),
         routes,
-        translations: Default::default(),
+        translations: std::sync::Mutex::new(translation::TranslationState::new(root)),
         covers: Default::default(),
     }))
 }

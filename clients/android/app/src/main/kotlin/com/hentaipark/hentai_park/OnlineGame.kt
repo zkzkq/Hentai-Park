@@ -2,7 +2,6 @@ package com.hentaipark.hentai_park
 
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
-import android.os.Build
 import android.os.Message
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -22,7 +21,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -40,9 +38,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -333,7 +328,6 @@ internal fun GameBrowser(
     val keys = remember { GameKeys() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val appLocked = LocalAppLocked.current
-    val windowFocusCount = LocalWindowFocusCount.current
 
     var ready by remember { mutableStateOf(false) }
     var controls by rememberSaveable { mutableStateOf(false) }
@@ -350,49 +344,21 @@ internal fun GameBrowser(
 
     SideEffect { keys.ready = ready }
 
-    DisposableEffect(activity) {
-        val prior = activity?.requestedOrientation
-        onDispose {
-            if (prior != null) activity.requestedOrientation = prior
-        }
+    var rotation by rememberSaveable { mutableStateOf<Int?>(null) }
+    if (fullscreen) {
+        if (window != null) FullscreenBars(window, landscape)
+        rotation?.let { WindowOrientation(it) }
     }
 
     fun exitFullscreen() {
+        rotation = null
         fullscreen = false
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
     BackHandler {
         when {
             fullscreen -> exitFullscreen()
             else -> leave()
-        }
-    }
-
-    // System bars: landscape fullscreen hides all; portrait fullscreen hides status & keeps dark nav bar
-    DisposableEffect(window, dialogView, fullscreen, landscape, windowFocusCount) {
-        val w = window
-        val bars = w?.let { WindowCompat.getInsetsController(it, dialogView) }
-        val allBars = WindowInsetsCompat.Type.systemBars()
-        bars?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (fullscreen && landscape) {
-            bars?.hide(allBars)
-        } else if (fullscreen) {
-            bars?.hide(WindowInsetsCompat.Type.statusBars())
-            bars?.show(WindowInsetsCompat.Type.navigationBars())
-            bars?.isAppearanceLightNavigationBars = false
-            if (w != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                w.isNavigationBarContrastEnforced = false
-            }
-            if (w != null && Build.VERSION.SDK_INT < 35) {
-                @Suppress("DEPRECATION")
-                w.navigationBarColor = Color.Black.toArgb()
-            }
-        } else {
-            bars?.show(allBars)
-        }
-        onDispose {
-            bars?.show(allBars)
         }
     }
 
@@ -530,15 +496,13 @@ internal fun GameBrowser(
                 IconButton(enabled = ready && !busy, onClick = { menu = true }) {
                     Icon(painterResource(R.drawable.more_action), tr("游戏存档"), tint = iconTint)
                 }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(tr("导出游戏存档（仅 localStorage）")) },
-                        onClick = { menu = false; startExport() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(tr("导入游戏存档（仅 localStorage）")) },
-                        onClick = { menu = false; importFile.launch(arrayOf("*/*")) },
-                    )
+                ParkDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    ParkMenuItem(tr("导出游戏存档（仅 localStorage）"), R.drawable.save_action) {
+                        menu = false; startExport()
+                    }
+                    ParkMenuItem(tr("导入游戏存档（仅 localStorage）"), R.drawable.folder_action) {
+                        menu = false; importFile.launch(arrayOf("*/*"))
+                    }
                 }
             }
             IconButton(onClick = {
@@ -556,7 +520,7 @@ internal fun GameBrowser(
                 onClick = {
                     keys.release()
                     fullscreen = true
-                    activity?.requestedOrientation = if (landscape) {
+                    rotation = if (landscape) {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -755,7 +719,7 @@ internal fun GameBrowser(
             title = { Text(tr("导入游戏存档")) },
             text = { Text(tr("将替换此游戏的 localStorage；IndexedDB 存档不包含在内。导入前会保留当前数据。")) },
             confirmButton = {
-                Button(onClick = {
+                ParkButton(onClick = {
                     selected = null
                     saveAction { view ->
                         importGameSave(context, view, source, game, data)

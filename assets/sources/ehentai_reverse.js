@@ -29,11 +29,12 @@ Park.register({
       "成人画廊图片反搜；返回匹配画廊与原站标签": "بحث عكسي في معارض البالغين مع المعارض المطابقة والوسوم الأصلية"
     }
   },
-  key: 'ehentai_reverse', name: 'E-Hentai', version: '0.0.5', minAppVersion: '0.9.2', apiVersion: 2,
+  key: 'ehentai_reverse', name: 'E-Hentai', version: '0.0.6', minAppVersion: '0.9.2', apiVersion: 2,
   type: 'comic', category: 'other', reverseSearchCategory: 'gallery',
   homepage: 'https://e-hentai.org/',
   description: '成人画廊图片反搜；返回匹配画廊与原站标签',
-  domains: ['e-hentai.org'], network: { vpnHint: true },
+  diagnostics: {checks: {auto: true}},
+  domains: ['e-hentai.org'], network: {endpoints: [{key: 'primary', origin: 'https://e-hentai.org'}], vpnHint: true },
   parseResults(html) {
     const doc = Park.html.parse(html);
     if (/No hits found|No unfiltered results/i.test(html)) return [];

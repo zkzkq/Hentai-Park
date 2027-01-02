@@ -161,6 +161,8 @@ return { browser: {
 
 익명 접근은 가능하지만 추천에 로그인이 필요한 소스는 `anonymousDefaultFeed: 'ranking'`을 선언합니다. `feeds`에서 실제 익명 접근이 확인된 항목을 지정하고 순위를 우선합니다. 홈과 사이트 화면은 로그아웃 상태에서 이 항목을, 로그인 상태에서 `defaultFeed`를 사용하며 사용자가 직접 선택한 탭은 유지합니다. 빈 목록이나 네트워크 오류를 무조건 익명 상태로 판단하지 마세요.
 
+`feed(key, req)`의 첫 페이지에서 호스트가 `req.onFirstBatch`를 제공할 수 있습니다. 플러그인은 필터링된 목록의 앞부분을 최종 순서대로 `req.onFirstBatch?.(items)`에 한 번 전달할 수 있습니다. 해당 작품을 포함한 전체 페이지를 반환하세요. 페이지 이동과 캐시에는 최종 결과만 사용합니다. 이후 요청이 실패하면 평소처럼 오류를 전달하세요.
+
 ### 옵션 정의
 
 `siteUserAgent`, `siteRequestHeaders`, `siteCookieImport`는 클라이언트의 예약 키입니다. 플러그인은 이 사이트 설정을 선언하지 않으며 `this.config`로 값을 읽을 수 없습니다.
@@ -223,7 +225,7 @@ async filterOptions({scope, feed, filter, keyword, values}) {
   동일 출처의 공개 HTML 페이지에 `document: true`를 지정할 수 있습니다. Windows의 `auto` 또는 `browser` 모드에서는 스크립트를 끈 격리 문서에서 HTTPS 443 텍스트 GET을 읽을 수 있습니다. 리디렉션을 허용하고 사용자 지정 헤더, 본문 및 연결 주소 재지정을 생략해야 합니다. 다른 호스트의 동작은 유지됩니다. 도메인 및 인증 후 재요청 권한은 확장되지 않습니다.
 
 - `network.vpnHint: true`: 중국 본토에서 VPN이나 프록시가 필요할 수 있는 사이트에 선언합니다. 8초 넘게 기다리거나 실패하면 'VPN 또는 프록시가 필요할 수 있습니다'라고 안내합니다. 모든 오류를 VPN 탓으로 돌리지 마세요.
-- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android와 Windows는 확인 화면, 본문과 필수 쿠키를 확인합니다. 사용자가 성인임을 확인하면 격리된 페이지에서 선언된 동일 출처 확인 동작을 수행할 수 있습니다. 사이트에서 직접 조작할 수도 있습니다. 문서와 URL이 500ms 이상 안정되면 원래 읽기 요청을 한 번만 재시도합니다. 다른 출처로 이동하거나 세션이 만료되거나 취소하면 재시도하지 않습니다.
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android, Apple, Windows, Linux 및 Web은 확인 화면, 본문과 필수 쿠키를 확인합니다. 사용자가 성인임을 확인하면 격리된 페이지에서 선언된 동일 출처 확인 동작을 수행할 수 있습니다. 사이트에서 직접 조작할 수도 있습니다. 문서와 URL이 500ms 이상 안정되면 원래 읽기 요청을 한 번만 재시도합니다. 다른 출처로 이동하거나 세션이 만료되거나 취소하면 재시도하지 않습니다. 선언된 생년월일 양식은 확인 절차마다 한 번만 제출할 수 있습니다. JSON 응답을 받으면 원래 페이지를 다시 확인하며 응답만으로 성공을 판단하지 않습니다.
 - 네트워크 오류에는 안전한 `diagnostics` 필드 `host`, `transport`, `reason`이 붙어 TLS 인증서, 핸드셰이크, DNS, 연결, 시간 초과를 구분합니다. 자동 로그에는 이 허용된 필드만 기록합니다. `reason: 'TLS_HANDSHAKE_TERMINATED'`는 네이티브 `HandshakeException.message`가 정확히 `Connection terminated during handshake`일 때만이며 (핸드셰이크 완료 전에 연결이 끊긴 것으로 인증서 실패가 아님), 본문이 없는 HTTPS GET / HEAD만 한 번 다시 시도하고 나머지는 다시 시도하지 않습니다.
 
 ### 이미지
@@ -256,6 +258,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 ```
 
 - `media.mode`는 `'native'` 또는 `'browser'`입니다. `media.origin`은 플러그인의 소속 사이트에 속해야 하고, HTTPS 기본 포트 443을 쓰며, 인증 정보·쿼리·프래그먼트를 포함하지 않습니다.
+- 브라우저 모드에서는 `videos()`가 반환하는 `headers.Origin`으로 HLS 재생을 시작할 출처를 지정할 수 있습니다. `domains`에 속한 HTTPS 출처만 입력하며, 생략하면 `media.origin`을 사용합니다.
 - `'native'`: 사이트 Cookie, Authorization, 프록시 인증을 쓰지 않는 별도 클라이언트로 연결 전에 각 리디렉션을 검사합니다. `Referer`, `Origin`, `Accept`, `Accept-Language`만 허용합니다. 앞의 둘은 언어 하위 도메인을 포함한 선언된 사이트에 속하며 `Origin`에는 origin만 포함합니다.
 - 선택 항목인 `media.referrerDomains`는 네이티브 동영상 미디어에서만 사용하며 유효한 공개 도메인을 최대 16개 지정합니다(하위 도메인 포함). 위 사이트 도메인 제한의 예외로 `Referer` 허용 출처만 추가합니다. `Origin`, 미디어 URL, 문서 탐색 또는 Cookie 권한은 확장하지 않으며 `imageNetwork`나 브라우저 미디어에는 사용할 수 없습니다.
 - 응답은 스트리밍 중에 크기를 제한하고 최종 주소를 다시 확인합니다. 재생목록 최대 2 MiB, 세그먼트 최대 32 MiB, AES-128 키는 정확히 16바이트입니다. 초과, 빈 응답, 허용되지 않은 주소는 모두 거부합니다.
@@ -426,6 +429,8 @@ WorkItem의 모든 필드에 더해:
 - 재생할 때는 `127.0.0.1`에만 바인딩된 무작위 포트와 무작위 토큰을 쓰며, 제한된 URL 등록부에서 검증된 세그먼트를 필요할 때 읽습니다. 세션을 닫으면 요청이 취소됩니다. 네이티브 오프라인 다운로드는 세그먼트마다 검증하고 SHA-256을 저장하며 이어받기와 취소가 가능하고, 단일 트랙 MPEG-TS는 탐색용 `sidx` 인덱스가 있는 fMP4로 저장합니다. `#EXT-X-DISCONTINUITY` 전후 초기화 매개변수가 호환되지 않으면 복호화된 로컬 `.m3u8`과 TS 세그먼트로 저장합니다. fMP4는 초기화와 미디어를 순서대로 저장하며 완전한 파일만 오프라인 라이브러리에 들어갑니다.
 
 ### 소설: `textChapter`
+
+Web, macOS, Linux, Windows에서는 혼합 소스가 기존 유형을 유지하면서 작품의 `mediaKind: 'novel'` 및 `textChapter`로 소설을 제공할 수 있습니다. 매체 간 작품 ID는 중복되지 않아야 합니다. 선택 항목 `characterCount`는 0 이상의 정수인 글자 수입니다. 작품에서 `interactionAvailable: false`로 원본 사이트 상호작용을, `relatedAvailable: false`로 원격 추천을 끌 수 있습니다. 정적 관련 그룹은 유지됩니다. 피드 또는 검색 필터 선택지에서 `albumAvailable: false`로 앨범을 끌 수 있습니다. 생략하면 소스 기능을 따릅니다. Pixiv는 호스트가 `Park.__native.mixedNovel === true`를 선언한 경우에만 소설 목록, 검색 필터, 링크 및 본문을 제공합니다.
 
 소설 플러그인은 `type: 'novel', category: 'novel'`을 선언하고, `textChapter`를 구현하면 `capabilities.textChapter: true`가 나옵니다. 목록과 상세에는 `mediaKind: 'novel'`과 `language: 'zh'` 또는 `'en'`을 지정합니다. 실제 표지가 없으면 `cover: ''`를 반환하며, 앱은 가짜 이미지를 요청하지 않고 글자 표지를 보여 줍니다.
 
@@ -651,6 +656,7 @@ Park.register({
 ### 버전과 업데이트 규칙
 
 - 플러그인은 공식 목록과 일치하는 minAppVersion(예: 0.9.2)을 선언해야 합니다. 현재 apiVersion은 2이며 HentaiPark 0.9.2 이상이 필요합니다. 업데이트와 URL 설치는 교체 전에 호환성을 확인하며, 호환되지 않으면 기존 플러그인을 유지합니다. 자동 알림은 바로 업데이트할 수 있는 항목과 앱 업데이트가 필요한 항목을 구분합니다. 이 버전 알림 끄기는 표시된 앱 또는 플러그인 버전에만 적용되며 재시작 후에도 유지됩니다. 수동 확인에는 영향을 주지 않습니다.
+- `minAppVersion <= appVersion < maxAppVersion`. 새 런타임 기능이 꼭 필요할 때만 최소 버전을 올리세요. 이전 버전은 도메인 및 진단 선언을 무시할 수 있습니다. 버전 상한에 도달하거나 API가 다르면 앱 업데이트로 해결된다고 안내하지 않고 원인을 표시합니다.
 
 - 버전은 점으로 구분하고 앞에 0이 없는 음이 아닌 정수 세 개 (예: `0.0.1`)이며 부분마다 숫자로 비교합니다. 빠진 부분, 남는 부분, 프리릴리스 접미사는 받지 않습니다.
 - 공식 업데이트에는 스크립트 UTF-8 원문의 `sha256` (공백 정리나 줄바꿈 변환 없음)이 있어야 하고, 스크립트가 선언한 `key`, `version`은 인덱스와 같아야 합니다. `apiVersion`이 현재 앱 런타임과 정확히 같지 않으면 업데이트를 거부합니다.
@@ -720,6 +726,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+호스트(Web, macOS, Linux, Windows)가 `Park.__native.authorSearch === true`를 제공할 때만 Pixiv가 `searchAuthors`와 `searchLink`를 등록하고 작가 링크를 활성화합니다. 후보는 `{keyword, page}`, 작가 한 명과 탭은 `{url}`로 조회합니다. 작가는 작품과 구분하고 사이트 ID로 식별합니다. 아바타는 세션 권한을 사용합니다.
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - `WorkItem`, `WorkDetail`, `SubscriptionPost`의 선택적 최상위 필드 `commentsAvailable?: boolean`은 해당 작품의 댓글 활성화 여부를 나타냅니다. 엄격한 불리언 값 `false`이면 댓글 진입 버튼을 숨기며, `true`여도 소스의 `capabilities.comments`가 필요합니다. 생략하거나 불리언이 아니면 알 수 없는 상태로 보고 소스 기능에 따라 표시합니다. 댓글 수 0은 댓글이 비활성화되었다는 뜻이 아닙니다. 읽는 중 원본 게시물의 댓글이 비활성화된 것으로 확인되면 빈 목록으로 감추지 말고 `UNSUPPORTED`를 발생시킵니다.
 - `workId`는 소스의 작품 식별자이며 `context`는 원본 페이지, 회차 또는 순위 정보를 담습니다. 작품과 회차별 댓글을 분리하세요.
 - `id`는 소스 내에서 안정적인 비어 있지 않은 문자열입니다. `author.name`은 비워 둘 수 있지만 이름을 지어내면 안 됩니다. 본문에는 비어 있지 않은 텍스트나 유효한 이미지가 필요하며 이미지 전용 댓글도 보존합니다. `date`는 원본 표시 또는 ISO 시각, `likes`와 `replyCount`는 음수가 아닌 수, `rating`은 0–5, `spoiler`는 스포일러 표시입니다.
@@ -783,3 +793,28 @@ liveChatEvent(state, event) {
 선술집 소스는 `type: 'tavern', category: 'tavern'`을 선언하고 목록 항목에 `mediaKind: 'tavern'`과 `tavernKind: 'character' | 'lorebook'`을 지정합니다. `tavernAsset(id)`을 구현하면 해당 기능이 자동으로 공개됩니다. 전체 JSON은 `{kind, format: 'json', data}`, 표준 카드 메타데이터가 포함된 PNG는 `{kind: 'character', format: 'png', url}`을 반환합니다. URL과 모든 리디렉션은 선언된 도메인의 자격 증명이 없는 공개 HTTPS여야 하며 최대 12 MiB입니다. 표지만 있는 이미지나 외부 스크립트를 사용하지 마세요.
 
 공용 Rust 서비스를 쓰는 클라이언트와 Web 서버는 `{kind: 'character', format: 'charx', url}`도 지원합니다. 압축 파일 루트의 `card.json`을 JSON 캐릭터 카드로 저장합니다. 압축 파일은 최대 192 MiB까지 임시 파일에 저장합니다. 추출한 카드의 크기 제한은 12 MiB입니다.
+
+## 도메인 우선순위 및 사이트 진단
+
+공식 플러그인은 등록 시 다음 필드를 선언합니다. 기존 플러그인은 원래 HTTPS 진입점만 확인합니다. 후보는 `domains` 권한 범위 내로 제한하며 `this.network.origin`을 사용합니다. `this.network.pinned`가 켜지면 전환하지 않습니다. `auto`는 지원하는 읽기만 선택합니다.
+
+```js
+({
+  domains: ['example.com'],
+  network: {
+    purpose: 'browse', fallback: 'manual',
+    endpoints: [
+      {key: 'main', origin: 'https://example.com'},
+      {key: 'east', origin: 'https://east.example.com', diagnostics: {exclude: ['search']}}
+    ]
+  },
+  diagnostics: {
+    speed: {method: 'feed', feed: 'recent'},
+    checks: {auto: true, search: {samples: ['workCode', 'tag', 'author', 'title']}, comments: false}
+  }
+})
+```
+
+사이트 설정에서 도메인 우선순위를 저장하거나 기본값으로 복원하세요. 한 사이트 또는 활성 사이트 여러 개에서 한 번에 모든 도메인의 응답 시간을 측정하고 지원되는 페이지의 연결을 확인합니다. 검사를 취소하거나 실패한 사이트만 다시 확인할 수 있습니다. 전체 검사는 데이터 사용량이 늘며 웹에서는 서버 네트워크를 사용합니다. URL 확인만으로는 재생을 검증할 수 없습니다. 검사 시 자동으로 순서를 바꾸거나 사이트를 비활성화하거나 이미지를 업로드하지 않습니다.
+
+`account.required` 사이트는 먼저 `account.status()`를 확인합니다. 로그인 정보가 없으면 건너뛰고 유효하지 않으면 재로그인을 안내합니다. 유효한 경우 계속하며 미확인 상태에는 `verified:false`를 반환합니다. 네트워크 오류는 구분하고 자동 로그인이나 가입은 하지 않습니다.

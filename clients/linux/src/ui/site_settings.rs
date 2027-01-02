@@ -1,6 +1,209 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+fn diagnostic_text(key: &str) -> &str {
+    match key {
+        "feed" => "首页",
+        "ranking" => "排行榜",
+        "search" => "搜索",
+        "filters" => "筛选",
+        "page2" => "第二页",
+        "detail" => "详情",
+        "cover" => "封面",
+        "comments" => "评论",
+        "comic" => "漫画",
+        "novel" => "小说",
+        "article" => "图文",
+        "media" => "媒体",
+        "game" => "游戏",
+        "offers" => "游戏资源",
+        "card" => "角色卡",
+        "magnets" => "磁链",
+        "subscription" => "订阅",
+        "reverse" => "图片反搜",
+        "speed" => "响应测速",
+        "entry" => "当前首选域名",
+        "OK" => "检查通过",
+        "SKIPPED" => "未执行",
+        "RESOLVED" => "仅解析地址",
+        "UPLOAD_REQUIRED" => "需要手动上传",
+        "account" => "站点账号",
+        "NO_CREDENTIALS" => "未配置登录凭证，已跳过检查",
+        "INVALID_CREDENTIALS" => "登录凭证无效或已过期，请重新登录",
+        "AUTH_UNVERIFIED" => "无法确认登录状态，请先登录后重试",
+        "LOGIN_REQUIRED" => "需要登录",
+        "NO_SAMPLE" => "无可用样本",
+        "ERROR" => "连通性检查失败",
+        "CONFIG" => "站点配置无效",
+        _ => key,
+    }
+}
+
+type ReviewOrder = Rc<dyn Fn(String)>;
+
+pub(super) fn diagnose(
+    shell: Rc<Shell>,
+    keys: Vec<String>,
+    names: HashMap<String, String>,
+    review: Option<ReviewOrder>,
+) {
+    let page = shell.page(&shell.tr("站点诊断"), false);
+    let header = row(12);
+    header.add_css_class("park-section");
+    let spinner = gtk::Spinner::new();
+    header.append(&spinner);
+    let description = column(4);
+    description.set_hexpand(true);
+    let status = section_heading("");
+    description.append(&status);
+    description.append(&dim_label(&shell.tr("检查所有域名的响应时间和页面连通性")));
+    header.append(&description);
+    let start = gtk::Button::with_label(&shell.tr("开始检查"));
+    start.set_valign(gtk::Align::Center);
+    let output = column(8);
+    let scope = page.scope.clone();
+    let retry = gtk::Button::with_label(&shell.tr("复查失败站点"));
+    retry.set_valign(gtk::Align::Center);
+    retry.add_css_class("suggested-action");
+    retry.set_visible(false);
+    header.append(&retry);
+    header.append(&start);
+    page.body.append(&header);
+    page.body.append(&dim_label(
+        &shell.tr("仅解析地址不代表已播放。检查不会自动上传图片。"),
+    ));
+    page.body.append(&output);
+    if keys.is_empty() {
+        status.set_text(&shell.tr("未检测"));
+        start.set_sensitive(false);
+        return;
+    }
+    let failed = Rc::new(RefCell::new(Vec::<String>::new()));
+    let retrying = Rc::new(Cell::new(false));
+    let (retry_flag, begin) = (retrying.clone(), start.downgrade());
+    retry.connect_clicked(move |_| {
+        if let Some(b) = begin.upgrade() {
+            retry_flag.set(true);
+            b.emit_clicked();
+        }
+    });
+    start.connect_clicked(move |b| {
+        if spinner.is_spinning() {
+            scope.cancel();
+            spinner.stop();
+            spinner.set_visible(false);
+            status.set_text(&shell.tr("已取消"));
+            b.set_label(&shell.tr("重新检查"));
+            return;
+        }
+        let source_count = keys.len();
+        let targets = if retrying.replace(false) {
+            failed.borrow().clone()
+        } else {
+            keys.clone()
+        };
+        clear(&output);
+        spinner.set_visible(true);
+        spinner.start();
+        status.set_text(&format!("{} · {}", shell.tr("正在检查"), targets.len()));
+        retry.set_visible(false);
+        b.set_label(&shell.tr("取消"));
+        let plan = json!({"speed":true, "all":true, "pages":true, "full":true});
+        let (spinner, status, names) = (spinner.clone(), status.clone(), names.clone());
+        let service = shell.app.service.clone();
+        let (b, s, out) = (b.clone(), shell.clone(), output.clone());
+        let (failed, retry, review) = (failed.clone(), retry.clone(), review.clone());
+        scope.run(
+            move |r| {
+                parse(
+                    &service
+                        .diagnose_sites(targets, plan.to_string(), r)
+                        .map_err(source_error)?,
+                )
+            },
+            move |result| {
+                spinner.stop();
+                spinner.set_visible(false);
+                b.set_label(&s.tr("重新检查"));
+                let value = match result {
+                    Err(e) => {
+                        status.set_text(&s.tr(e));
+                        return;
+                    }
+                    Ok(value) => value,
+                };
+                status.set_text(&format!("{} · {}", s.tr("已完成"), rows(&value).len()));
+                failed.borrow_mut().clear();
+                for site in rows(&value) {
+                    if site["failed"] == true {
+                        failed.borrow_mut().push(string(site, "source"));
+                    }
+                    let routes = rows(&site["routes"]);
+                    let steps = || routes.iter().flat_map(|route| rows(&route["steps"]));
+                    let key = string(site, "source");
+                    let title = names.get(&key).filter(|s| !s.is_empty()).unwrap_or(&key);
+                    let note = if let Some(issue) = steps()
+                        .find(|v| v["name"] == "account" || v["code"] == "INVALID_CREDENTIALS")
+                    {
+                        s.tr(diagnostic_text(&string(issue, "code")))
+                    } else if site["failed"] == true || routes.is_empty() {
+                        s.tr(if steps().any(|v| v["code"] == "OK") {
+                            "部分可用"
+                        } else {
+                            "连通性检查失败"
+                        })
+                    } else {
+                        s.tr("检查通过")
+                    };
+                    let block = column(8);
+                    block.add_css_class("park-section");
+                    let head = column(4);
+                    head.append(&section_heading(title));
+                    head.append(&dim_label(&note));
+                    out.append(&block);
+                    if steps().all(|v| v["name"] == "account") {
+                        block.append(&head);
+                        continue;
+                    }
+                    let expander = gtk::Expander::new(None);
+                    expander.set_label_widget(Some(&head));
+                    expander.set_expanded(rows(&value).len() == 1);
+                    let detail = column(8);
+                    detail.set_margin_top(12);
+                    expander.set_child(Some(&detail));
+                    block.append(&expander);
+                    for route in routes {
+                        detail.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                        detail.append(&section_heading(
+                            string(route, "origin").trim_start_matches("https://"),
+                        ));
+                        for step in rows(&route["steps"]) {
+                            let line = row(12);
+                            let name = label(&s.tr(diagnostic_text(&string(step, "name"))));
+                            name.set_hexpand(true);
+                            line.append(&name);
+                            line.append(&dim_label(&s.tr(diagnostic_text(&string(step, "code")))));
+                            if let Some(ms) = step["ms"].as_u64() {
+                                line.append(&label(&format!("{ms} ms")));
+                            }
+                            detail.append(&line);
+                        }
+                    }
+                    if let (Some(apply), Some(order)) = (review.clone(), site["order"].as_str()) {
+                        let (order, parent) = (order.to_string(), s.clone());
+                        detail.append(&button(&s.tr("按结果排序"), move || {
+                            apply(order.clone());
+                            parent.pop();
+                        }));
+                    }
+                }
+                retry.set_visible(!failed.borrow().is_empty() && failed.borrow().len() < source_count);
+            },
+        );
+    });
+    start.emit_clicked();
+}
+
 pub(super) fn open(shell: Rc<Shell>, manifest: Rc<Value>) {
     let title = format!("{} · {}", string(&manifest, "name"), shell.tr("站点设置"));
     let page = shell.page(&title, false);
@@ -21,6 +224,7 @@ pub(super) fn open(shell: Rc<Shell>, manifest: Rc<Value>) {
             let copy =
                 park_ffi::CopyCatalog::new(shell.app.locale(), Some(manifest["i18n"].to_string()))
                     .ok();
+            let mut review: Option<ReviewOrder> = None;
             let card = column(12);
             card.add_css_class("park-section");
 
@@ -46,53 +250,147 @@ pub(super) fn open(shell: Rc<Shell>, manifest: Rc<Value>) {
                     || shell.tr(&string(spec, "label")),
                     |c| c.text(string(spec, "label"), Default::default()),
                 );
+                if key == "siteEndpointOrder" && spec["endpoints"].is_array() {
+                    let mut choices = rows(&spec["endpoints"]).to_vec();
+                    let order = value.as_str().unwrap_or("");
+                    choices.sort_by_key(|v| {
+                        order
+                            .split(',')
+                            .position(|id| v["key"] == id)
+                            .unwrap_or(usize::MAX)
+                    });
+                    let keys = Rc::new(RefCell::new(
+                        choices.iter().map(|v| string(v, "key")).collect::<Vec<_>>(),
+                    ));
+                    let dirty = Rc::new(Cell::new(false));
+                    let restored = Rc::new(Cell::new(false));
+                    let defaults = rows(&spec["endpoints"])
+                        .iter()
+                        .map(|v| string(v, "key"))
+                        .collect::<Vec<_>>();
+                    let header = row(8);
+                    let title = section_heading(&name);
+                    title.set_hexpand(true);
+                    header.append(&title);
+                    card.append(&header);
+                    let mut labels = Vec::new();
+                    let mut buttons = Vec::new();
+                    for i in 0..choices.len() {
+                        let line = row(8);
+                        line.append(&dim_label(&(i + 1).to_string()));
+                        let host = label("");
+                        host.set_hexpand(true);
+                        line.append(&host);
+                        labels.push(host);
+                        for (offset, icon, text) in [
+                            (-1, "go-up-symbolic", "上移"),
+                            (1, "go-down-symbolic", "下移"),
+                        ] {
+                            let btn = gtk::Button::from_icon_name(icon);
+                            btn.add_css_class("flat");
+                            btn.set_tooltip_text(Some(&shell.tr(text)));
+                            let target = i
+                                .checked_add_signed(offset)
+                                .filter(|to| *to < choices.len());
+                            btn.set_sensitive(target.is_some());
+                            line.append(&btn);
+                            if let Some(to) = target {
+                                buttons.push((btn, i, to));
+                            }
+                        }
+                        card.append(&line);
+                    }
+                    let refresh = Rc::new(move |list: &[String]| {
+                        for (key, host) in list.iter().zip(&labels) {
+                            if let Some(entry) = choices.iter().find(|v| v["key"] == key.as_str()) {
+                                host.set_text(
+                                    string(entry, "origin").trim_start_matches("https://"),
+                                );
+                            }
+                        }
+                    });
+                    refresh(&keys.borrow());
+                    let update = {
+                        let (keys, dirty, restored) =
+                            (keys.clone(), dirty.clone(), restored.clone());
+                        Rc::new(move |order: Vec<String>, reset: bool| {
+                            dirty.set(true);
+                            restored.set(reset);
+                            refresh(&order);
+                            *keys.borrow_mut() = order;
+                        })
+                    };
+                    for (btn, i, to) in buttons {
+                        let (keys, update) = (keys.clone(), update.clone());
+                        btn.connect_clicked(move |_| {
+                            let mut list = keys.borrow().clone();
+                            list.swap(i, to);
+                            update(list, false);
+                        });
+                    }
+                    let reset = update.clone();
+                    let restore = button(&shell.tr("恢复默认"), move || {
+                        reset(defaults.clone(), true)
+                    });
+                    restore.add_css_class("flat");
+                    header.append(&restore);
+                    let selected = keys.clone();
+                    review = Some(Rc::new(move |order| {
+                        let mut list = selected.borrow().clone();
+                        list.sort_by_key(|key| {
+                            order
+                                .split(',')
+                                .position(|id| id == key)
+                                .unwrap_or(usize::MAX)
+                        });
+                        update(list, false);
+                    }));
+                    deferred_fields.push((
+                        key,
+                        dirty,
+                        Box::new(move || {
+                            if restored.get() {
+                                json!("")
+                            } else {
+                                json!(keys.borrow().join(","))
+                            }
+                        }),
+                    ));
+                    continue;
+                }
                 match spec["type"].as_str() {
                     Some("switch") => {
                         // Instant-save switches without needing a per-field save button.
                         let toggle = gtk::CheckButton::with_label(&name);
                         let initial = value == true;
                         toggle.set_active(initial);
-                        let reverting = Rc::new(Cell::new(false));
-                        let (site_key, s, p, k) = (
-                            string(&manifest, "key"),
-                            shell.clone(),
-                            page.clone(),
-                            key.clone(),
-                        );
-                        toggle.connect_toggled(move |b| {
-                            if reverting.get() {
-                                return;
-                            }
-                            let next = b.is_active();
-                            let (site, key, service, b_ref, s_ref, rev) = (
-                                site_key.clone(),
-                                k.clone(),
-                                s.app.service.clone(),
-                                b.clone(),
-                                s.clone(),
-                                reverting.clone(),
-                            );
-                            b.set_sensitive(false);
-                            p.scope.run(
-                                move |r| {
-                                    service
-                                        .set_source_option(site, key, json!(next).to_string(), r)
-                                        .map_err(source_error)
-                                },
-                                move |res| {
-                                    b_ref.set_sensitive(true);
-                                    match res {
-                                        Ok(_) => s_ref.toast(&s_ref.tr("已保存")),
-                                        Err(e) => {
-                                            rev.set(true);
-                                            b_ref.set_active(!next);
-                                            rev.set(false);
-                                            s_ref.toast(&s_ref.tr(e));
-                                        }
+                        let site = string(&manifest, "key");
+                        let service = shell.app.service.clone();
+                        let (s, button) = (shell.clone(), toggle.downgrade());
+                        let save = page.scope.choice(
+                            initial,
+                            move |next, r| {
+                                service
+                                    .set_source_option(
+                                        site.clone(),
+                                        key.clone(),
+                                        json!(next).to_string(),
+                                        r,
+                                    )
+                                    .map(|_| ())
+                                    .map_err(source_error)
+                            },
+                            move |saved, result| match result {
+                                Ok(()) => s.toast(&s.tr("已保存")),
+                                Err(e) => {
+                                    if let Some(b) = button.upgrade() {
+                                        b.set_active(saved);
                                     }
-                                },
-                            );
-                        });
+                                    s.toast(&s.tr(e));
+                                }
+                            },
+                        );
+                        toggle.connect_toggled(move |b| save(b.is_active()));
                         card.append(&toggle);
                     }
                     Some("select") => {
@@ -210,21 +508,40 @@ pub(super) fn open(shell: Rc<Shell>, manifest: Rc<Value>) {
                 card.append(&save_bar);
             }
 
+            let (s, id, spec) = (shell.clone(), string(&manifest, "key"), manifest.clone());
+            let check = button(&shell.tr("站点诊断"), move || {
+                diagnose(
+                    s.clone(),
+                    vec![id.clone()],
+                    HashMap::from([(id.clone(), string(&spec, "name"))]),
+                    review.clone(),
+                )
+            });
+            check.add_css_class("suggested-action");
+            check.set_valign(gtk::Align::Center);
+            let diagnostics = row(12);
+            diagnostics.add_css_class("park-section");
+            let hint = dim_label(&shell.tr("检查所有域名的响应时间和页面连通性"));
+            hint.set_hexpand(true);
+            diagnostics.append(&hint);
+            diagnostics.append(&check);
+            page.body.append(&diagnostics);
             if card.first_child().is_some() {
                 page.body.append(&card);
             }
 
             let danger_box = row(8);
             let (s, p, m) = (shell.clone(), page.clone(), manifest.clone());
-            let clear_btn = button(&shell.tr("清除某个站点的 Cookie"), move || {
+            let clear_btn = button(&shell.tr("清除站点 Cookie"), move || {
                 let (s, p, site) = (s.clone(), p.clone(), string(&m, "key"));
                 let confirm = gtk::AlertDialog::builder()
                     .modal(true)
                     .message(format!(
                         "{} · {}",
                         string(&m, "name"),
-                        s.tr("清除某个站点的 Cookie")
+                        s.tr("清除站点 Cookie")
                     ))
+                    .detail(s.tr("清除后可能需要重新登录或再次通过站点验证。"))
                     .buttons([s.tr("取消"), s.tr("确定")])
                     .cancel_button(0)
                     .default_button(0)
@@ -604,6 +921,7 @@ struct FavoritesFeed {
     cursor: RefCell<Value>,
     visited_cursors: RefCell<HashSet<String>>,
     seen_ids: RefCell<HashSet<String>>,
+    playback: browse::ShortList,
     card_size: Cell<Option<(i32, i32)>>,
     empty_streak: Cell<u8>,
     total_shown: Cell<usize>,
@@ -626,12 +944,19 @@ fn start_favorites_feed(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, folde
     search.set_placeholder_text(Some(&shell.tr("搜索已加载的收藏")));
     let query = search.downgrade();
     grid.set_filter_func(move |child| {
-        let Some(query) = query.upgrade() else { return true };
-        child.widget_name().to_lowercase().contains(&query.text().trim().to_lowercase())
+        let Some(query) = query.upgrade() else {
+            return true;
+        };
+        child
+            .widget_name()
+            .to_lowercase()
+            .contains(&query.text().trim().to_lowercase())
     });
     let target = grid.downgrade();
     search.connect_search_changed(move |_| {
-        if let Some(grid) = target.upgrade() { grid.invalidate_filter(); }
+        if let Some(grid) = target.upgrade() {
+            grid.invalidate_filter();
+        }
     });
     page.body.append(&search);
     page.body.append(&grid);
@@ -650,6 +975,7 @@ fn start_favorites_feed(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, folde
         cursor: RefCell::new(Value::Null),
         visited_cursors: RefCell::new(HashSet::new()),
         seen_ids: RefCell::new(HashSet::new()),
+        playback: Default::default(),
         card_size: Cell::new(None),
         empty_streak: Cell::new(0),
         total_shown: Cell::new(0),
@@ -692,7 +1018,7 @@ impl FavoritesFeed {
             self.page.clone(),
             source.clone(),
             park_ffi::BrowseMethod::Favorites,
-            json!([args]),
+            json!([args.clone()]),
             move |result| {
                 state.loading.set(false);
                 clear(&state.footer);
@@ -749,6 +1075,7 @@ impl FavoritesFeed {
                 };
 
                 let covers = browse::Covers::default();
+                state.playback.borrow_mut().0.extend_from_slice(&visible);
                 for item in &visible {
                     let card = browse::build_work_card(
                         &state.shell,
@@ -758,9 +1085,10 @@ impl FavoritesFeed {
                         h,
                         false,
                         &covers,
+                        &state.playback,
                     );
                     let child = gtk::FlowBoxChild::new();
-                    child.set_widget_name(&string(item,"title"));
+                    child.set_widget_name(&string(item, "title"));
                     child.set_child(Some(&card));
                     state.grid.insert(&child, -1);
                 }
@@ -792,6 +1120,11 @@ impl FavoritesFeed {
                     state.visited_cursors.borrow_mut().insert(next.to_string())
                 };
                 let more = data["hasNext"] == true && cursor_ok;
+                state.playback.borrow_mut().1 = more.then(|| {
+                    json!({
+                        "method":"favorites", "args":[args], "cursor":next
+                    })
+                });
                 state.has_next.set(more);
                 state.next_page.set(page_num + 1);
                 *state.cursor.borrow_mut() = next;

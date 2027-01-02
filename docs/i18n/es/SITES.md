@@ -8,6 +8,8 @@
 
 La lectura, reproducción, comentarios, suscripciones y descargas dependen de cada sitio. Consulta las opciones disponibles en la app. Las actualizaciones de sitios pueden exigir actualizar la app.
 
+Las actualizaciones incompatibles se muestran por separado y se excluyen de Actualizar todo. Si la aplicación es antigua, se indica la versión mínima y se pueden buscar actualizaciones de software. Los complementos instalados que pierden la compatibilidad se pausan y conservan sus ajustes y datos de inicio de sesión.
+
 La comprobación de actualizaciones pide confirmación para eliminar plugins oficiales retirados, sus ajustes, sesiones y archivos guardados. Se conserva el contenido descargado y no se afectan los plugins personales.
 
 Activa **Recordar filtros** y aplica la selección para recuperarla al volver a la misma búsqueda de sitio o sección. El intervalo incluye ambos días y solo muestra obras con fecha reconocible. itch.io permite filtrar por autor y género. KUN Galgame permite filtrar por plataforma e idioma del recurso. E-Hentai permite filtrar por una puntuación mínima de 0 a 5 estrellas.
@@ -23,6 +25,10 @@ En dispositivos Apple, inicia sesión y abre los favoritos del sitio en la bibli
 En los ajustes del sitio puedes definir el User-Agent y las cabeceras de las solicitudes HTTPS que el complemento envía al sitio. Introduce las cabeceras como objeto JSON, por ejemplo `{"Accept-Language":"es"}`. Para importar cookies, introduce `name=value; theme=dark`. Al guardar, se combinan con las del dominio de la página de inicio (o del origen declarado si la página de inicio es externa) y se actualizan las del mismo nombre y ruta raíz (`/`). Las copias con cuentas de sitios o cookies requieren cifrado.
 
 Al iniciar sesión manualmente en PicACG (哔咔漫画), la aplicación conserva el token y descarta la contraseña. Cuando caduque el token, vuelve a iniciar sesión. Solo si activas la cuenta administrada se guardarán cifradas las credenciales de acceso automático.
+
+## Prioridad de dominios y diagnóstico de sitios
+
+Guarda la prioridad de los dominios en los ajustes del sitio o restaura el orden inicial. Para uno o varios sitios activos, una sola acción mide el tiempo de respuesta y comprueba las páginas compatibles en todos los dominios declarados. Puedes cancelar la prueba o repetirla en los sitios con errores. La prueba completa consume más datos. Web usa la red del servidor. Obtener una URL no confirma la reproducción. Las pruebas no cambian el orden, desactivan sitios ni suben imágenes automáticamente.
 
 ## Sitios compatibles
 
@@ -45,6 +51,10 @@ Al iniciar sesión manualmente en PicACG (哔咔漫画), la aplicación conserva
 | Taberna | Chub AI · Character Tavern · RisuRealm |
 | Recursos de juegos | KUN Galgame · GalgameX · 次元茶馆 · Juegos Shuishi |
 | Juegos en línea | itch.io · Gamcore |
+
+Abre Pixiv en Comunidades de creadores y elige Novelas, o selecciona Novelas en el filtro Tipo de obra. En Web, macOS, Linux y Windows, pega el enlace de una novela en el buscador de Pixiv para abrir su ficha. Los favoritos y el progreso se guardan por obra. En la ficha puedes abrir la entrega anterior o siguiente si está disponible. El lector muestra texto sin formato. Consulta las ilustraciones en el original. Se aplican la misma sesión y los permisos de Pixiv.
+
+En Web, macOS, Linux y Windows, selecciona Autor en Pixiv para buscar por autor. Para buscar por apodo debes iniciar sesión en Pixiv. Puedes usar un UID numérico o pegar un enlace a un perfil público sin iniciar sesión. Pulsa el nombre del autor en la ficha de una obra para abrir la pestaña correspondiente y explorar por páginas sus ilustraciones, mangas y novelas. En instalaciones existentes, revisa la actualización de Pixiv en Sitios.
 
 Rule34Video muestra primero los vídeos mejor valorados. También puedes ver los más recientes, los más populares o explorar por categoría.
 

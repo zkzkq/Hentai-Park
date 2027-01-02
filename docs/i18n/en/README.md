@@ -18,11 +18,11 @@
 
 ## Download and platforms
 
-HentaiPark started as an app just for Android phones. **The Android phone app is still the only version I recommend for everyday use.** It’s the only one whose layout and interactions I’ve tested and fine-tuned on real devices. The Android tablet experience and every other client are still prototypes.
+**For everyday use, I recommend Android and Windows.** I’ve fine-tuned the layout and controls on both platforms. The other versions are still in testing.
 
 - **Android phones and tablets** can both use the Android 7.0+ APK. Most devices take `arm64-v8a`. The tablet layout and controls are still being tried out.
-- **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
 - **Windows** has x64 and ARM64 installers and portable ZIPs.
+- **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
 - **macOS** 12 or later supports the universal ZIP for Apple silicon and Intel.
 - **Linux** users on Ubuntu 26.04 x86_64 can download the preview DEB or [build and install it locally](../../linux/DEVELOPMENT.md).
 - **Web** can be [self-hosted](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires an instance credential. Use HTTPS or connect over HTTP on a trusted private network. Data doesn’t sync automatically across clients.
@@ -122,7 +122,7 @@ Use Issues and include the app version, site and steps to reproduce. Redact acco
 
 It started when a friend complained about how much trouble it was to find things. I thought I’d build them a little toy, and I didn’t expect so many people to take an interest.
 
-The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit. For now, I recommend starting with the Android app.
+The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit.
 
 If you run into a problem, please open an [issue](https://github.com/twobirdsfly/Hentai-Park/issues). [PRs](https://github.com/twobirdsfly/Hentai-Park/pulls) to improve the project are welcome too.
 

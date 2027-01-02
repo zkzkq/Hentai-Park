@@ -29,7 +29,8 @@ fn service_header(shell: &Shell, title: &str, choices: &[gtk::ToggleButton]) -> 
     let header = row(8);
     let title = label(&shell.tr(title));
     title.add_css_class("heading");
-    title.set_hexpand(true);
+    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    title.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
     header.append(&title);
     let all = shell.tr("全选");
     let none = shell.tr("取消全选");
@@ -63,14 +64,78 @@ fn service_header(shell: &Shell, title: &str, choices: &[gtk::ToggleButton]) -> 
     header
 }
 
+pub(super) fn open_from_sidebar(shell: Rc<Shell>) {
+    let page = shell.page(&shell.tr("图片反搜"), true);
+    loading(&page.body, &shell.app);
+    let service = shell.app.service.clone();
+    let p = page.clone();
+    page.scope.clone().run(
+        move |r| parse(&service.discovery_sources(r).map_err(source_error)?),
+        move |result| {
+            clear(&p.body);
+            let data = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    let s = shell.clone();
+                    failure(&p.body, &shell.app, e, move || open_from_sidebar(s.clone()));
+                    return;
+                }
+            };
+            let services: Vec<Value> = rows(&data)
+                .iter()
+                .filter(|v| v["enabled"] != false && v["reverse"] == true)
+                .cloned()
+                .collect();
+            if services.is_empty() {
+                p.body.append(&crate::ui::page_message(
+                    "image-x-generic-symbolic",
+                    &shell.tr("还没有启用的站点"),
+                ));
+                let s = shell.clone();
+                let manage = pill_button(&shell.tr("站点管理"), move || {
+                    s.switch_tab(Tab::Sites);
+                    s.reset_tab(Tab::Reverse);
+                });
+                manage.set_halign(gtk::Align::Center);
+                p.body.append(&manage);
+                return;
+            }
+            mount(shell, p, &services);
+        },
+    );
+}
+
 pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
     let page = shell.page(&shell.tr("图片反搜"), false);
+    mount(shell, page, sites);
+}
+
+fn mount(shell: Rc<Shell>, page: Page, sites: &[Value]) {
     let title = label(&shell.tr("寻找图片出处"));
     title.add_css_class("park-hero-title");
     page.body.append(&title);
     page.body.append(&dim_label(
         &shell.tr("从截图或插画查找出处，再用作品名或番号搜索资源"),
     ));
+    let form = column(16);
+    let image_tools = column(10);
+    image_tools.set_valign(gtk::Align::Start);
+    let services = column(8);
+    form.append(&image_tools);
+    form.append(&services);
+    let weak = form.downgrade();
+    page.body.append(&responsive(&form, move |width, _| {
+        if let Some(form) = weak.upgrade() {
+            let wide = width >= 820;
+            form.set_homogeneous(wide);
+            form.set_spacing(if wide { 24 } else { 16 });
+            form.set_orientation(if wide {
+                gtk::Orientation::Horizontal
+            } else {
+                gtk::Orientation::Vertical
+            });
+        }
+    }));
     let preview = gtk::Picture::new();
     preview.set_visible(false);
     preview.set_size_request(100, 220);
@@ -78,6 +143,7 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
     preview.set_can_shrink(true);
     let pick = gtk::Button::new();
     pick.add_css_class("park-reverse-picker");
+    pick.set_vexpand(false);
     pick.set_tooltip_text(Some(&shell.tr("选择图片")));
     let area = column(0);
     let empty = column(6);
@@ -100,9 +166,16 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
     search.add_css_class("suggested-action");
     let out = column(6);
     let bytes = Rc::new(RefCell::new(Vec::new()));
-    page.body.append(&pick);
+    image_tools.append(&pick);
     let crop = gtk::Button::with_label(&shell.tr("裁剪图片"));
-    let actions = row(8);
+    let actions = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .column_spacing(8)
+        .row_spacing(6)
+        .halign(gtk::Align::Start)
+        .build();
     let edits = row(8);
     edits.append(&crop);
     edits.set_visible(false);
@@ -116,8 +189,10 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
         }
     });
     let paste = gtk::Button::with_label(&shell.tr("粘贴图片"));
-    actions.append(&paste);
-    actions.append(&edits);
+    wrap_chip(&paste);
+    wrap_chip(&crop);
+    append_chip(&actions, &paste);
+    append_chip(&actions, &edits);
     {
         let (s, p, preview, bytes, out) = (
             shell.clone(),
@@ -202,7 +277,7 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
             search.set_sensitive(false);
         }));
     }
-    page.body.append(&actions);
+    image_tools.append(&actions);
     let mut choices = Vec::new();
     let options = column(8);
     for (kind, title) in [
@@ -231,8 +306,7 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
             .build();
         let mut members = Vec::new();
         for site in group {
-            let check = gtk::ToggleButton::with_label(&string(site, "name"));
-            check.add_css_class("park-service");
+            let check = choice_button(&string(site, "name"));
             let mut note = string(site, "description");
             if site["vpnHint"] == true {
                 if !note.is_empty() {
@@ -251,7 +325,7 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
                     clear(&o);
                 }
             });
-            flow.insert(&check, -1);
+            append_chip(&flow, &check);
             choices.push((string(site, "key"), string(site, "name"), check));
         }
         options.append(&service_header(&shell, title, &members));
@@ -259,11 +333,11 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
     }
     let buttons: Vec<_> = choices.iter().map(|(_, _, c)| c.clone()).collect();
     if buttons.is_empty() {
-        page.body.append(&label(&shell.tr("没有启用的反搜服务")));
+        services.append(&label(&shell.tr("没有启用的反搜服务")));
     } else {
-        page.body
+        services
             .append(&service_header(&shell, "选择服务（可多选）", &buttons));
-        page.body.append(&options);
+        services.append(&options);
     }
     let refresh = {
         let (search, preview) = (search.downgrade(), preview.downgrade());
@@ -284,7 +358,7 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
         button.connect_toggled(move |_| update());
     }
     preview.connect_paintable_notify(move |_| refresh());
-    page.body.append(&label(
+    services.append(&dim_label(
         &shell.tr("点击搜索后，图片会上传至所选服务；请勿上传私人或敏感图片"),
     ));
     let cancel = gtk::Button::with_label(&shell.tr("取消"));
@@ -294,8 +368,10 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
         .invert_boolean()
         .sync_create()
         .build();
-    page.body.append(&search);
-    page.body.append(&cancel);
+    for action in [&search, &cancel] {
+        action.set_halign(gtk::Align::Start);
+        services.append(action);
+    }
     {
         let (scope, out) = (page.scope.clone(), out.clone());
         cancel.connect_clicked(move |cancel| {
@@ -321,25 +397,40 @@ pub(super) fn open(shell: Rc<Shell>, sites: &[Value]) {
             choices.clone(),
             out.clone(),
         );
+        let panel = column(8);
+        panel.set_visible(false);
+        image_tools.append(&panel);
+        let toggle = gtk::ToggleButton::with_label(&s.tr("反搜历史"));
+        wrap_chip(&toggle);
+        append_chip(&actions, &toggle);
+        // Browsing local history must not cancel a search or replace its results.
+        let history_scope = Scope::default();
+        let cleanup = history_scope.clone();
+        panel.connect_unrealize(move |_| cleanup.cancel());
         let stop = cancel.clone();
-        actions.append(&button(&s.tr("反搜历史"), move || {
-            stop.set_visible(false);
-            let (s, preview, bytes, choices, out) = (
-                s.clone(),
-                preview.clone(),
-                bytes.clone(),
-                choices.clone(),
-                out.clone(),
+        toggle.connect_toggled(move |toggle| {
+            history_scope.cancel();
+            clear(&panel);
+            panel.set_visible(toggle.is_active());
+            if !toggle.is_active() { return; }
+            let (preview, bytes, choices, out, scope, stop, toggle) = (
+                preview.clone(), bytes.clone(), choices.clone(), out.clone(),
+                scope.clone(), stop.clone(), toggle.downgrade(),
             );
-            scope.cancel();
-            history(s, scope.clone(), out, move |image, png, sources| {
+            history(s.clone(), history_scope.clone(), panel.clone(), move |image, png, sources| {
+                scope.cancel();
+                stop.set_visible(false);
+                clear(&out);
                 for (key, _, check) in &choices {
                     check.set_active(sources.iter().any(|source| source == key));
                 }
                 preview.set_paintable(Some(&image));
                 *bytes.borrow_mut() = png;
+                if let Some(toggle) = toggle.upgrade() {
+                    toggle.set_active(false);
+                }
             });
-        }));
+        });
     }
     page.body.append(&out);
     {
@@ -640,11 +731,18 @@ fn history(
     scope.clone().run(
         move |_| {
             let saved = store.reverse_history().map_err(source_error)?;
-            Ok((parse(&saved.entries())?, saved))
+            let entries = parse(&saved.entries())?;
+            // Decode off the UI thread and retain only small previews.
+            let previews: Vec<_> = rows(&entries).iter().map(|entry| {
+                let bytes = saved.picture(string(entry, "id")).ok()?;
+                let image = image::load_from_memory(&bytes).ok()?.thumbnail(96, 72);
+                Some(image.to_rgba8())
+            }).collect();
+            Ok((entries, saved, previews))
         },
         move |res| {
             clear(&out);
-            let (entries, saved) = match res {
+            let (entries, saved, previews) = match res {
                 Ok(pair) => pair,
                 Err(e) => return out.append(&label(&shell.tr(e))),
             };
@@ -655,9 +753,20 @@ fn history(
                 ));
             }
             out.append(&label(&shell.tr("载入图片后可重新搜索")));
-            for entry in rows(&entries) {
+            let remaining = Rc::new(std::cell::Cell::new(rows(&entries).len()));
+            for (entry, preview) in rows(&entries).iter().zip(previews) {
                 let line = row(6);
                 out.append(&line);
+                if let Some(image) = preview {
+                    let (width, height) = image.dimensions();
+                    let texture = gdk::MemoryTexture::new(
+                        width as i32, height as i32, gdk::MemoryFormat::R8g8b8a8,
+                        &glib::Bytes::from_owned(image.into_raw()), width as usize * 4,
+                    );
+                    let picture = gtk::Picture::for_paintable(&texture);
+                    picture.set_size_request(96, 72);
+                    line.append(&picture);
+                }
                 let id = string(entry, "id");
                 let sources = rows(&entry["sources"]).to_vec();
                 let (s, scope_load, saved, image_id, choose, output) = (
@@ -668,7 +777,13 @@ fn history(
                     select.clone(),
                     out.downgrade(),
                 );
-                let load = button(&string(entry, "time"), move || {
+                let raw = string(entry, "time");
+                let date = glib::DateTime::from_iso8601(&raw, None)
+                    .and_then(|date| date.to_local())
+                    .and_then(|date| date.format("%x %H:%M"))
+                    .map(|date| date.to_string())
+                    .unwrap_or(raw);
+                let load = button(&date, move || {
                     let (saved, id, s, choose, sources, output) = (
                         saved.clone(),
                         image_id.clone(),
@@ -684,7 +799,6 @@ fn history(
                             let Some(out) = output.upgrade() else {
                                 return;
                             };
-                            clear(&out);
                             match res.and_then(|png| {
                                 let texture = gdk::Texture::from_bytes(&glib::Bytes::from(&png))
                                     .map_err(|_| "图片无法处理")?;
@@ -696,24 +810,56 @@ fn history(
                         },
                     );
                 });
+                wrap_chip(&load);
                 load.set_hexpand(true);
                 line.append(&load);
-                let (s, scope_remove, weak) = (shell.clone(), scope.clone(), line.downgrade());
-                line.append(&button(&shell.tr("删除"), move || {
-                    let (store, id, s, weak) =
-                        (s.app.store.clone(), id.clone(), s.clone(), weak.clone());
-                    scope_remove.run(
-                        move |_| store.remove_reverse_images(vec![id]).map_err(source_error),
-                        move |res| {
-                            if let Some(line) = weak.upgrade() {
-                                match res {
-                                    Ok(()) => line.set_visible(false),
-                                    Err(e) => line.append(&label(&s.tr(e))),
+                let (s, scope, weak, panel, count) = (
+                    shell.clone(), scope.clone(), line.downgrade(), out.downgrade(), remaining.clone(),
+                );
+                let remove_btn = button(&shell.tr("删除"), move || {
+                    let (Some(line), Some(panel)) = (weak.upgrade(), panel.upgrade()) else {
+                        return;
+                    };
+                    let (s, scope, id, count) = (s.clone(), scope.clone(), id.clone(), count.clone());
+                    let token = scope.token();
+                    let prompt = gtk::AlertDialog::builder()
+                        .message(s.tr("删除这条反搜历史？"))
+                        .detail(format!("{}\n{}", date, s.tr("将同时删除保存的查询图片副本，原图不受影响。")))
+                        .buttons([s.tr("取消"), s.tr("删除")])
+                        .default_button(0)
+                        .cancel_button(0)
+                        .build();
+                    glib::spawn_future_local(async move {
+                        if prompt.choose_future(Some(&s.window)).await != Ok(1)
+                            || !scope.current(&token) || line.parent().is_none()
+                        {
+                            return;
+                        }
+                        line.set_sensitive(false);
+                        let store = s.app.store.clone();
+                        scope.run(
+                            move |_| store.remove_reverse_images(vec![id]).map_err(source_error),
+                            move |result| match result {
+                                Ok(()) => {
+                                    panel.remove(&line);
+                                    count.set(count.get() - 1);
+                                    if count.get() == 0 {
+                                        clear(&panel);
+                                        panel.append(&crate::ui::page_message(
+                                            "document-open-recent-symbolic", &s.tr("暂无反搜历史"),
+                                        ));
+                                    }
                                 }
-                            }
-                        },
-                    );
-                }));
+                                Err(e) => {
+                                    line.set_sensitive(true);
+                                    show_toast(&s.window, &s.tr(e));
+                                }
+                            },
+                        );
+                    });
+                });
+                remove_btn.add_css_class("park-danger");
+                line.append(&remove_btn);
             }
         },
     );
@@ -780,13 +926,11 @@ fn render(shell: &Rc<Shell>, group: &gtk::Box, items: &Value) {
             link.set_halign(gtk::Align::Start);
             group.append(&link);
         }
-        for key in ["keyword", "description"] {
-            if let Some(value) = item[key].as_str().filter(|s| !s.is_empty()) {
-                let sub = label(value);
-                sub.set_selectable(true);
-                sub.add_css_class("dim-label");
-                group.append(&sub);
-            }
+        if let Some(value) = item["keyword"].as_str().filter(|s| !s.is_empty()) {
+            let sub = label(value);
+            sub.set_selectable(true);
+            sub.add_css_class("dim-label");
+            group.append(&sub);
         }
     }
 }
@@ -816,49 +960,223 @@ fn crop_editor(
         .default_width(720)
         .default_height(580)
         .build();
-    window.set_titlebar(Some(&gtk::HeaderBar::new()));
-    let body = column(8);
+    let header = gtk::HeaderBar::new();
+    let heading = label(&title);
+    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    heading.set_max_width_chars(12);
+    heading.add_css_class("title");
+    header.set_title_widget(Some(&heading));
+    window.set_titlebar(Some(&header));
+    let esc = gtk::EventControllerKey::new();
+    let win = window.downgrade();
+    esc.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            if let Some(win) = win.upgrade() {
+                win.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(esc);
+    let shell_box = column(8);
+    let body = column(10);
     margins(&body, 12);
-    body.append(&label(
-        &shell.tr("在图片上拖动选择区域；保留需要识别的画面"),
-    ));
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&body)
+        .build();
+    shell_box.append(&scroll);
+    let help = label(&shell.tr("拖动选区或调整四条边界，只保留要搜索的部分。"));
+    help.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     let overlay = gtk::Overlay::new();
     let stage = gtk::Picture::for_paintable(&image);
     stage.set_content_fit(gtk::ContentFit::Contain);
     stage.set_can_shrink(true);
+    overlay.set_height_request(144);
     overlay.set_child(Some(&stage));
     let canvas = gtk::DrawingArea::new();
     overlay.add_overlay(&canvas);
     overlay.set_vexpand(true);
     body.append(&overlay);
-    let apply = gtk::Button::with_label(&shell.tr("应用裁剪"));
-    apply.set_sensitive(false);
-    body.append(&apply);
-    let region = Rc::new(Cell::new((0., 0., 0., 0.)));
-    let area = region.clone();
-    canvas.set_draw_func(move |_, ctx, w, h| {
-        let (x, y, dx, dy) = area.get();
-        if dx == 0. || dy == 0. {
-            return;
+    body.append(&help);
+
+    let bounds = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(8)
+        .build();
+    body.append(&bounds);
+    let status = label("");
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    let sides = [
+        ("裁剪左边界", width, 0.),
+        ("裁剪右边界", width, width),
+        ("裁剪上边界", height, 0.),
+        ("裁剪下边界", height, height),
+    ];
+    let edges = std::array::from_fn::<_, 4, _>(|i| {
+        let (name, limit, initial) = sides[i];
+        let input = gtk::SpinButton::with_range(0., limit, 1.);
+        input.set_value(initial);
+        input.set_width_chars(4);
+        input.set_numeric(false);
+        if let Some(text) = input.delegate().and_downcast::<gtk::Text>() {
+            text.set_input_purpose(gtk::InputPurpose::Digits);
         }
+        input.set_valign(gtk::Align::Center);
+        let name = shell.tr(name);
+        let title = label(&name);
+        title.set_hexpand(true);
+        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        title.set_mnemonic_widget(Some(&input));
+        input.update_property(&[gtk::accessible::Property::Label(&name)]);
+        input.update_relation(&[gtk::accessible::Relation::ErrorMessage(&[
+            status.upcast_ref()
+        ])]);
+        // GtkSpinButton normally clamps an invalid draft on Tab, silently
+        // enlarging the region. Keep the draft visible until corrected.
+        let invalid = Rc::new(Cell::new(false));
+        let keep = invalid.clone();
+        input.connect_input(move |field| {
+            let number = crop_number(field);
+            keep.set(number.is_none());
+            Some(Ok(number.map_or_else(|| field.value(), f64::from)))
+        });
+        input.connect_output(move |_| invalid.replace(false).into());
+        bounds.attach(&title, 0, i as i32, 1, 1);
+        bounds.attach(&input, 1, i as i32, 1, 1);
+        input
+    });
+    let footer = column(8);
+    margins(&footer, 12);
+    footer.set_margin_top(0);
+    footer.append(&status);
+    let reset = gtk::Button::with_label(&shell.tr("重置"));
+    wrap_chip(&reset);
+    body.append(&reset);
+    let apply = gtk::Button::with_label(&shell.tr("应用裁剪"));
+    apply.add_css_class("suggested-action");
+    wrap_chip(&apply);
+    footer.append(&apply);
+    shell_box.append(&footer);
+
+    let selection = Rc::new(Cell::new(None));
+    let fields = edges.each_ref().map(|e| e.downgrade());
+    let refresh = {
+        let (area, enable, drawing) = (selection.clone(), apply.downgrade(), canvas.downgrade());
+        let (status, shell) = (status.clone(), shell.clone());
+        Rc::new(move || {
+            let (Some(btn), Some(canvas)) = (enable.upgrade(), drawing.upgrade()) else {
+                return;
+            };
+            let [Some(left), Some(right), Some(top), Some(bottom)] =
+                fields.each_ref().map(|f| f.upgrade())
+            else {
+                return;
+            };
+            if btn.label().as_deref() == Some(&shell.tr("重试")) {
+                btn.set_label(&shell.tr("应用裁剪"));
+            }
+            let fields = [left, right, top, bottom];
+            let draft = fields.each_ref().map(crop_number);
+            let mut error = draft
+                .iter()
+                .position(Option::is_none)
+                .map(|i| (i, 0, sides[i].1 as u32));
+            let [x, right, y, bottom] = draft.map(Option::unwrap_or_default);
+            if error.is_none() {
+                for (i, start, end) in [(0, x, right), (2, y, bottom)] {
+                    if start >= end {
+                        let limit = sides[i].1 as u32;
+                        error = Some(if start < limit {
+                            (i + 1, start + 1, limit)
+                        } else {
+                            (i, 0, end.saturating_sub(1))
+                        });
+                        break;
+                    }
+                }
+            }
+            for (i, field) in fields.iter().enumerate() {
+                let invalid = draft[i].is_none() || error.is_some_and(|(index, _, _)| i == index);
+                let state = if invalid {
+                    field.add_css_class("error");
+                    gtk::AccessibleInvalidState::True
+                } else {
+                    field.remove_css_class("error");
+                    gtk::AccessibleInvalidState::False
+                };
+                field.update_state(&[gtk::accessible::State::Invalid(state)]);
+            }
+            let message = if let Some((i, min, max)) = error {
+                area.set(None);
+                status.add_css_class("error");
+                let hint = shell
+                    .tr("请输入 {min} 到 {max} 之间的整数像素值。")
+                    .replace("{min}", &min.to_string())
+                    .replace("{max}", &max.to_string());
+                status.update_property(&[gtk::accessible::Property::Description(&hint)]);
+                status.set_tooltip_text(Some(&hint));
+                format!("{} · \u{2066}{min}–{max}\u{2069}", shell.tr(sides[i].0))
+            } else {
+                status.set_tooltip_text(None);
+                status.update_property(&[gtk::accessible::Property::Description("")]);
+                area.set(Some((x, y, right - x, bottom - y)));
+                status.remove_css_class("error");
+                // Keep width × height in physical order inside right-to-left text.
+                shell
+                    .tr("选区 {width} × {height} 像素")
+                    .replace("{width}", &format!("\u{2066}{}", right - x))
+                    .replace("{height}", &format!("{}\u{2069}", bottom - y))
+            };
+            status.set_text(&message);
+            btn.set_sensitive(error.is_none());
+            canvas.queue_draw();
+        })
+    };
+    // A single refresh also avoids announcing intermediate rectangles during a drag.
+    let updating = Rc::new(Cell::new(false));
+    for input in &edges {
+        let (refresh, updating) = (refresh.clone(), updating.clone());
+        input.connect_changed(move |_| {
+            if !updating.get() {
+                refresh();
+            }
+        });
+    }
+    refresh();
+    let set_edges = Rc::new(move |values: [f64; 4]| {
+        updating.set(true);
+        for (field, value) in edges.iter().zip(values) {
+            field.set_value(value);
+        }
+        updating.set(false);
+        refresh();
+    });
+    let reset_edges = set_edges.clone();
+    reset.connect_clicked(move |_| reset_edges([0., width, 0., height]));
+    let area = selection.clone();
+    canvas.set_draw_func(move |_, ctx, w, h| {
+        let Some((x, y, dx, dy)) = area.get() else {
+            return;
+        };
+        let scale = (w as f64 / width).min(h as f64 / height);
+        let left = (w as f64 - width * scale) / 2. + x as f64 * scale;
+        let top = (h as f64 - height * scale) / 2. + y as f64 * scale;
         ctx.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
         ctx.rectangle(0., 0., w as f64, h as f64);
-        ctx.rectangle(x, y, dx, dy);
+        ctx.rectangle(left, top, dx as f64 * scale, dy as f64 * scale);
         ctx.set_source_rgba(0., 0., 0., 0.55);
-        let _ = ctx.fill();
-        ctx.rectangle(x, y, dx, dy);
+        let _ = ctx.fill_preserve();
         ctx.set_source_rgb(1., 1., 1.);
         ctx.set_line_width(2.);
         let _ = ctx.stroke();
     });
     let drag = gtk::GestureDrag::new();
-    let selection = Rc::new(Cell::new((0, 0, 0, 0)));
-    let rect = selection.clone();
-    let enable = apply.downgrade();
     drag.connect_drag_update(move |drag, dx, dy| {
-        let (Some((x, y)), Some(canvas), Some(apply)) =
-            (drag.start_point(), drag.widget(), enable.upgrade())
-        else {
+        let (Some((x, y)), Some(canvas)) = (drag.start_point(), drag.widget()) else {
             return;
         };
         let w = canvas.width() as f64;
@@ -872,56 +1190,104 @@ fn crop_editor(
         let x1 = x.max(x + dx).clamp(left, w - left);
         let y0 = y.min(y + dy).clamp(top, h - top);
         let y1 = y.max(y + dy).clamp(top, h - top);
-        region.set((x0, y0, x1 - x0, y1 - y0));
-        let sw = ((x1 - x0) / scale) as u32;
-        let sh = ((y1 - y0) / scale) as u32;
-        rect.set((
-            ((x0 - left) / scale) as u32,
-            ((y0 - top) / scale) as u32,
-            sw,
-            sh,
-        ));
-        apply.set_sensitive(sw > 0 && sh > 0);
-        canvas.queue_draw();
+        set_edges([x0 - left, x1 - left, y0 - top, y1 - top].map(|v| (v / scale).round()));
     });
     canvas.add_controller(drag);
+
+    // Closing the editor cancels only this operation, not the page's search.
+    let job = Scope::default();
+    let cancel = job.clone();
+    window.connect_hide(move |_| cancel.cancel());
     let win = window.downgrade();
     let token = scope.token();
-    apply.connect_clicked(move |_| {
-        if let Some(win) = win.upgrade() {
-            win.close();
-        }
-        if !scope.current(&token) {
+    apply.connect_clicked(move |apply| {
+        let Some((x, y, w, h)) = selection.get().filter(|_| apply.is_sensitive()) else {
+            return;
+        };
+        if !scope.current(&token) || preview.paintable().as_ref() != Some(&image) {
+            if let Some(win) = win.upgrade() {
+                win.close();
+            }
+            show_toast(&shell.window, &shell.tr("选择已变化，请重新确认。"));
             return;
         }
-        let (preview, bytes, out, s) = (preview.clone(), bytes.clone(), out.clone(), shell.clone());
+        apply.set_sensitive(false);
+        body.set_sensitive(false);
+        reset.set_sensitive(false);
+        status.remove_css_class("error");
+        status.set_tooltip_text(None);
+        status.update_property(&[gtk::accessible::Property::Description("")]);
+        status.set_text(&shell.tr("正在保存…"));
         let png = bytes.borrow().clone();
-        let (x, y, w, h) = selection.get();
-        let pending = scope.clone();
-        scope.run(
+        let (preview, bytes, out, s) = (preview.clone(), bytes.clone(), out.clone(), shell.clone());
+        let (scope, token, source) = (scope.clone(), token.clone(), image.clone());
+        let (win, status, apply) = (win.clone(), status.clone(), apply.clone());
+        let (body, reset) = (body.clone(), reset.clone());
+        job.run(
             move |_| {
                 let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
                     .map_err(|_| "图片无法处理")?;
-                if w == 0 || h == 0 || x + w > image.width() || y + h > image.height() {
+                if x + w > image.width() || y + h > image.height() {
                     return Err("图片无法处理");
                 }
                 compress(image.crop_imm(x, y, w, h))
             },
-            move |result| match result.and_then(|png| {
-                let image = gdk::Texture::from_bytes(&glib::Bytes::from(&png))
-                    .map_err(|_| "图片无法处理")?;
-                Ok((image, png))
-            }) {
-                Ok((image, png)) => {
-                    pending.cancel();
-                    clear(&out);
-                    preview.set_paintable(Some(&image));
-                    *bytes.borrow_mut() = png;
+            move |result| {
+                let Some(win) = win.upgrade().filter(|w| w.is_visible()) else {
+                    return;
+                };
+                if !scope.current(&token) || preview.paintable().as_ref() != Some(&source) {
+                    win.close();
+                    show_toast(&s.window, &s.tr("选择已变化，请重新确认。"));
+                    return;
                 }
-                Err(e) => out.append(&label(&s.tr(e))),
+                let cropped = result.and_then(|png| {
+                    let texture = gdk::Texture::from_bytes(&glib::Bytes::from(&png))
+                        .map_err(|_| "图片无法处理")?;
+                    Ok((texture, png))
+                });
+                match cropped {
+                    Ok((texture, png)) => {
+                        scope.cancel();
+                        clear(&out);
+                        *bytes.borrow_mut() = png;
+                        preview.set_paintable(Some(&texture));
+                        win.close();
+                    }
+                    Err(_) => {
+                        status.add_css_class("error");
+                        let hint = s.tr("无法生成裁剪图片。请缩小选区后重试。");
+                        status.set_text(&s.tr("图片无法处理"));
+                        status.set_tooltip_text(Some(&hint));
+                        status.update_property(&[gtk::accessible::Property::Description(&hint)]);
+                        apply.set_label(&s.tr("重试"));
+                        body.set_sensitive(true);
+                        reset.set_sensitive(true);
+                        apply.set_sensitive(true);
+                        apply.grab_focus();
+                    }
+                }
             },
         );
     });
-    window.set_child(Some(&body));
+    window.set_child(Some(&shell_box));
     window.present();
+}
+
+fn crop_number(field: &gtk::SpinButton) -> Option<u32> {
+    let text = field.text();
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 8 {
+        return None;
+    }
+    let number = text.chars().try_fold(0, |n, digit| {
+        let value = match digit {
+            '٠'..='٩' => digit as u32 - '٠' as u32,
+            '۰'..='۹' => digit as u32 - '۰' as u32,
+            '０'..='９' => digit as u32 - '０' as u32,
+            _ => digit.to_digit(10)?,
+        };
+        Some(n * 10 + value)
+    })?;
+    (number <= field.adjustment().upper() as u32).then_some(number)
 }

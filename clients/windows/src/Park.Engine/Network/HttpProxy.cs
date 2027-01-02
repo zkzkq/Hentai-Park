@@ -62,7 +62,7 @@ public sealed class HttpProxy : Park.Native.Bindings.SystemProxyResolver
         return AppPaths.WriteTextAtomicAsync(LocalFile, value);
     }
 
-    // Keep CONNECT under SiteConnection's control so the origin is still IP-validated.
+    // SiteConnection selects the validated CONNECT target for each origin.
     internal static Uri? SystemProxy(Uri destination)
     {
         if (destination.IsLoopback) return null;
@@ -84,8 +84,14 @@ public sealed class HttpProxy : Park.Native.Bindings.SystemProxyResolver
         catch (Exception) { return null; }
     }
 
-    internal static async Task<Stream> TunnelAsync(Uri address, IPEndPoint target, CancellationToken ct)
+    internal static async Task<Stream> TunnelAsync(Uri address, EndPoint endpoint, CancellationToken ct)
     {
+        var target = endpoint switch
+        {
+            IPEndPoint ip => ip.ToString(),
+            DnsEndPoint dns => $"{dns.Host}:{dns.Port}",
+            _ => throw new ArgumentException(nameof(endpoint)),
+        };
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         Stream? stream = null;
         try

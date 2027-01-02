@@ -25,7 +25,9 @@ export function SearchScope({ navigate, sources, excluded, empty, summary }: {
   const current = new URLSearchParams(location.search);
   const requested = current.getAll('sources');
   const single = current.get('source');
-  const [category, setCategory] = useState(current.get('category') ?? '');
+  const requestedCategory = current.get('category');
+  const [category, setCategory] = useState(requestedCategory && sources.some(item => item.manifest?.category === requestedCategory)
+    ? requestedCategory : '');
   const [kind, setKind] = useState(current.get('mediaKind') ?? '');
   const [selected, setSelected] = useState(() => single ? [single] : requested.length ? requested :
     sources.filter(item => !excluded.includes(item.source)).map(item => item.source));

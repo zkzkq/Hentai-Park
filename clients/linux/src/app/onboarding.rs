@@ -89,6 +89,10 @@ pub(super) fn show(application: gtk::Application, window: gtk::ApplicationWindow
     let lock = option(&app.tr("应用锁"), app.pref_bool("appLock"));
     // A restored profile can still require age confirmation. Keep its lock intact.
     lock.set_sensitive(!existing_lock);
+    let resume = option(
+        &app.tr("在发现页显示「继续看」"),
+        app.pref("showContinueShelf") != false,
+    );
     privacy.append(&blur);
     privacy.append(&secure);
     privacy.append(&lock);
@@ -106,11 +110,14 @@ pub(super) fn show(application: gtk::Application, window: gtk::ApplicationWindow
                 .build();
         }
     }
+    privacy.append(&resume);
+    privacy.append(&label(&app.tr("适用于首页和所有分类。隐藏不影响历史和进度的保存。")));
+    privacy.append(&label(&app.tr("以后可在设置的「收藏与下载」中修改。")));
     stack.add_named(&privacy, Some("privacy"));
 
     let interests = page(&app.tr("感兴趣的分类"));
     interests.append(&label(
-        &app.tr("发现页会为这些分类放上书架。所有分类仍可在发现页顶部切换。"),
+        &app.tr("在发现页展示这些分类的书架。可在站点管理中隐藏整个分类。"),
     ));
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let all = gtk::Button::new();
@@ -205,7 +212,7 @@ pub(super) fn show(application: gtk::Application, window: gtk::ApplicationWindow
             stack.set_visible_child_name(name);
             scroll.vadjustment().set_value(0.0);
             exit.set_visible(stage == 1);
-            back.set_visible(stage == 3);
+            back.set_visible(stage > 1);
             skip.set_visible(stage == 3);
             next.set_label(&app.tr(action));
             if stage == 3 {
@@ -223,7 +230,12 @@ pub(super) fn show(application: gtk::Application, window: gtk::ApplicationWindow
         }
     });
     let previous = navigate.clone();
-    back.connect_clicked(move |_| previous(2));
+    let steps = stack.downgrade();
+    back.connect_clicked(move |_| {
+        if let Some(stack) = steps.upgrade() {
+            previous(if stack.visible_child_name().as_deref() == Some("privacy") { 1 } else { 2 });
+        }
+    });
     let save = {
         let blur = blur.clone();
         let (win, app, error, lock, pin) = (
@@ -257,6 +269,7 @@ pub(super) fn show(application: gtk::Application, window: gtk::ApplicationWindow
                 ("onboarded".into(), json!(true)),
                 ("homeCategories".into(), json!(categories)),
                 ("blurCovers".into(), json!(blur.is_active())),
+                ("showContinueShelf".into(), json!(resume.is_active())),
                 ("secureScreen".into(), json!(secure.is_active())),
                 ("appLock".into(), json!(lock.is_active())),
             ];

@@ -4,6 +4,30 @@ use park_ffi::{BackupScope, Request};
 use serde_json::{json, Value};
 use std::rc::Rc;
 
+fn restore_summary(app: &App, file_name: &str, sections: park_ffi::BackupSections) -> String {
+    let mut lines = vec![file_name.to_string()];
+    if sections.credentials {
+        lines.push(app.tr("可能替换对应站点的登录与确认状态。"));
+    }
+    if sections.settings || sections.sources {
+        lines.push(app.tr("可能覆盖本机设置"));
+        if sections.settings { lines.push(format!("• {}", app.tr("应用设置"))); }
+        if sections.sources { lines.push(format!("• {}", app.tr("站点列表与站点设置"))); }
+    }
+    if sections.library || sections.notes || sections.subscriptions || sections.tavern {
+        lines.push(app.tr("将与本机数据合并"));
+        for (present, key) in [
+            (sections.library, "书库"),
+            (sections.notes, "书签与标注"),
+            (sections.subscriptions, "订阅"),
+            (sections.tavern, "酒馆"),
+        ] {
+            if present { lines.push(format!("• {}", app.tr(key))); }
+        }
+    }
+    lines.join("\n")
+}
+
 fn section(body: &gtk::Box, title: &str) -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
     card.add_css_class("park-section");
@@ -43,6 +67,232 @@ fn stacked_row(container: &gtk::Box, name: &str, widget: &impl IsA<gtk::Widget>)
     container.append(&field);
 }
 
+// The outer Option distinguishes cancellation from a passwordless restore.
+async fn backup_password(parent: &gtk::Window, app: &App, restore: bool) -> Option<Option<String>> {
+    let dialog = gtk::Window::builder().modal(true).transient_for(parent)
+        .destroy_with_parent(true).title(app.tr("备份密码")).default_width(360).build();
+    dialog.set_titlebar(Some(&gtk::HeaderBar::new()));
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+    body.set_margin_top(16);
+    body.set_margin_bottom(16);
+    let password = gtk::PasswordEntry::new();
+    let confirmation = gtk::PasswordEntry::new();
+    stacked_row(&body, &app.tr(if restore { "备份密码（本机或未加密备份留空）" } else { "需要备份密码" }), &password);
+    if restore {
+        let hint = gtk::Label::new(Some(&app.tr("预览不会更改本机数据。")));
+        hint.set_wrap(true);
+        hint.set_xalign(0.);
+        body.append(&hint);
+    } else {
+        stacked_row(&body, &app.tr("确认备份密码"), &confirmation);
+    }
+    let error = gtk::Label::new(None);
+    error.set_wrap(true);
+    error.add_css_class("error");
+    body.append(&error);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label(&app.tr("取消"));
+    let accept = gtk::Button::with_label(&app.tr(if restore { "预览" } else { "创建备份" }));
+    actions.append(&cancel);
+    actions.append(&accept);
+    body.append(&actions);
+    dialog.set_child(Some(&body));
+    dialog.set_default_widget(Some(&cancel));
+    let weak = dialog.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(dialog) = weak.upgrade() { dialog.close(); }
+    });
+    let keys = gtk::EventControllerKey::new();
+    let weak = dialog.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            if let Some(dialog) = weak.upgrade() { dialog.close(); }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    dialog.add_controller(keys);
+    let (tx, rx) = futures_channel::oneshot::channel();
+    let sender = Rc::new(std::cell::RefCell::new(Some(tx)));
+    let answer = sender.clone();
+    let (first, repeat) = (password.clone(), confirmation.clone());
+    let missing = app.tr("需要备份密码");
+    let mismatch = app.tr("两次输入的密码不一致");
+    accept.connect_clicked(move |_| {
+        let text = first.text();
+        if !restore && text.is_empty() {
+            error.set_label(&missing);
+            first.grab_focus();
+        } else if !restore && text != repeat.text() {
+            error.set_label(&mismatch);
+            repeat.grab_focus();
+        } else if let Some(tx) = answer.borrow_mut().take() {
+            let _ = tx.send((!text.is_empty()).then(|| text.to_string()));
+        }
+    });
+    // Destroying a GtkWindow may unmap it without emitting hide. Resolve the
+    // pending future on either close request or teardown with its parent.
+    let closing = sender.clone();
+    dialog.connect_close_request(move |_| {
+        closing.borrow_mut().take();
+        glib::Propagation::Proceed
+    });
+    dialog.connect_unmap(move |_| { sender.borrow_mut().take(); });
+    dialog.present();
+    password.grab_focus();
+    let result = rx.await.ok();
+    password.set_text("");
+    confirmation.set_text("");
+    dialog.close();
+    result
+}
+
+// Keep validation beside the input. Drop stale errors as soon as the value changes.
+fn field_feedback(
+    section: &gtk::Box, field: &(impl IsA<gtk::Widget> + IsA<gtk::Editable>),
+) -> Rc<dyn Fn(&str)> {
+    let message = gtk::Label::builder().wrap(true).xalign(0.).visible(false).build();
+    message.add_css_class("error");
+    section.append(&message);
+    let widget: &gtk::Widget = field.upcast_ref();
+    widget.update_relation(&[gtk::accessible::Relation::ErrorMessage(&[message.upcast_ref()])]);
+    let weak = widget.downgrade();
+    let show = Rc::new(move |text: &str| {
+        let Some(widget) = weak.upgrade() else { return };
+        let invalid = !text.is_empty();
+        message.set_text(text);
+        message.set_visible(invalid);
+        let state = if invalid {
+            widget.add_css_class("error");
+            gtk::AccessibleInvalidState::True
+        } else {
+            widget.remove_css_class("error");
+            gtk::AccessibleInvalidState::False
+        };
+        widget.update_state(&[gtk::accessible::State::Invalid(state)]);
+    });
+    let reset = show.clone();
+    field.connect_changed(move |_| reset(""));
+    show
+}
+
+// Compare the editable values, including collapsed fields. Navigation, expansion
+// state and one-off backup options are deliberately outside this snapshot.
+fn form_values(sections: &[gtk::Box], automatic: &gtk::DropDown) -> Vec<Value> {
+    fn visit(widget: &gtk::Widget, out: &mut Vec<Value>) {
+        if let Some(field) = widget.downcast_ref::<gtk::PasswordEntry>() {
+            // PIN fields always start empty. Never retain their contents here.
+            out.push(json!(!field.text().is_empty()));
+        } else if let Some(field) = widget.downcast_ref::<gtk::Entry>() {
+            out.push(json!(field.text().as_str()));
+        } else if let Some(field) = widget.downcast_ref::<gtk::SpinButton>() {
+            out.push(json!(field.text().as_str()));
+        } else if let Some(field) = widget.downcast_ref::<gtk::DropDown>() {
+            out.push(json!(field.selected()));
+        } else if let Some(field) = widget.downcast_ref::<gtk::CheckButton>() {
+            out.push(json!(field.is_active()));
+        } else if let Some(field) = widget.downcast_ref::<gtk::TextView>() {
+            let buf = field.buffer();
+            out.push(json!(buf.text(&buf.start_iter(), &buf.end_iter(), false).as_str()));
+        } else if let Some(panel) = widget.downcast_ref::<gtk::Expander>() {
+            if let Some(child) = panel.child() { visit(&child, out); }
+        } else {
+            let mut next = widget.first_child();
+            while let Some(child) = next {
+                next = child.next_sibling();
+                visit(&child, out);
+            }
+        }
+    }
+    let mut values = vec![json!(automatic.selected())];
+    for section in sections { visit(section.upcast_ref(), &mut values); }
+    values
+}
+
+fn guard_edits(
+    win: &gtk::Window, app: &App, changed: impl Fn() -> bool + 'static,
+) -> Rc<std::cell::Cell<bool>> {
+    let confirmed = Rc::new(std::cell::Cell::new(false));
+    let saved = confirmed.clone();
+    let asking = Rc::new(std::cell::Cell::new(false));
+    let dialog = gtk::AlertDialog::builder()
+        .modal(true)
+        .message(app.tr("放弃未保存的更改？"))
+        .buttons([app.tr("继续编辑"), app.tr("放弃更改")])
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    win.connect_close_request(move |win| {
+        if !win.is_sensitive() || asking.get() {
+            return glib::Propagation::Stop;
+        }
+        if confirmed.get() || !changed() {
+            return glib::Propagation::Proceed;
+        }
+        asking.set(true);
+        let (win, dialog) = (win.clone(), dialog.clone());
+        let (confirmed, asking) = (confirmed.clone(), asking.clone());
+        glib::spawn_future_local(async move {
+            let discard = dialog.choose_future(Some(&win)).await == Ok(1);
+            asking.set(false);
+            if discard {
+                confirmed.set(true);
+                win.close();
+            }
+        });
+        glib::Propagation::Stop
+    });
+    saved
+}
+
+// Only inspect the static captions of settings rows. In particular, don't
+// descend into expandable site lists, history, diagnostics or editable fields.
+fn setting_caption(widget: &gtk::Widget) -> String {
+    if let Some(field) = widget.downcast_ref::<gtk::CheckButton>() {
+        return format!("{} {}", field.label().unwrap_or_default(), field.tooltip_text().unwrap_or_default());
+    }
+    if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+        return button.label().unwrap_or_default().into();
+    }
+    if let Some(panel) = widget.downcast_ref::<gtk::Expander>() {
+        return format!("{} {}", panel.label().unwrap_or_default(), panel.tooltip_text().unwrap_or_default());
+    }
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        return label.text().into();
+    }
+    if widget.is::<gtk::Box>() {
+        return std::iter::successors(widget.first_child(), |child| child.next_sibling())
+            .map(|child| setting_caption(&child)).collect::<Vec<_>>().join("\n");
+    }
+    String::new()
+}
+
+struct SearchRow {
+    caption: String,
+    widgets: Vec<gtk::Widget>,
+}
+
+fn settings_rows(card: &gtk::Box) -> Vec<SearchRow> {
+    let mut rows: Vec<SearchRow> = Vec::new();
+    for widget in std::iter::successors(card.first_child(), |child| child.next_sibling()).skip(1) {
+        let caption = setting_caption(&widget).to_lowercase();
+        // Standalone notes and validation feedback belong to the preceding editor.
+        if widget.is::<gtk::Label>() {
+            if let Some(row) = rows.last_mut() {
+                row.caption.push('\n');
+                row.caption.push_str(&caption);
+                row.widgets.push(widget);
+                continue;
+            }
+        }
+        rows.push(SearchRow { caption, widgets: vec![widget] });
+    }
+    rows
+}
+
 pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     let win = gtk::Window::builder()
         .transient_for(parent)
@@ -71,6 +321,13 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     win.set_titlebar(Some(&header));
 
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let lookup = gtk::SearchEntry::new();
+    lookup.set_placeholder_text(Some(&app.tr("搜索设置")));
+    lookup.update_property(&[gtk::accessible::Property::Label(&app.tr("搜索设置"))]);
+    lookup.set_margin_top(12);
+    lookup.set_margin_start(16);
+    lookup.set_margin_end(16);
+    outer.append(&lookup);
     let split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     split.set_vexpand(true);
 
@@ -87,8 +344,8 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     split.append(&divider);
 
     // Keep the whole width for the current pane in a narrow window.
-    let sections = gtk::StringList::new(&[]);
-    let picker = gtk::DropDown::builder().model(&sections).build();
+    let menu_titles = gtk::StringList::new(&[]);
+    let picker = gtk::DropDown::builder().model(&menu_titles).build();
     picker.set_margin_start(16);
     picker.set_margin_end(16);
     picker.set_margin_top(12);
@@ -110,34 +367,48 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     stack.set_hexpand(true);
     stack.set_vexpand(true);
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    stack.set_transition_duration(120);
-    split.append(&stack);
+    stack.set_transition_duration(0);
+    let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    pane.append(&stack);
+    split.append(&pane);
     outer.append(&split);
 
-    let status = gtk::Label::new(None);
+    // Reserve feedback space in the current section only. Displaying an
+    // error must not push the selected sidebar row out of view.
+    let status = gtk::Label::builder().accessible_role(gtk::AccessibleRole::Status).build();
     status.set_xalign(0.0);
     status.set_wrap(true);
     status.set_margin_start(16);
     status.set_margin_end(16);
     status.set_margin_top(6);
     status.set_margin_bottom(8);
-    status.add_css_class("dim-label");
     status.set_visible(false);
     status.connect_label_notify(|lbl| {
         lbl.set_visible(!lbl.text().is_empty());
     });
-    outer.append(&status);
+    pane.append(&status);
     win.set_child(Some(&outer));
 
     let nav_buttons: Rc<std::cell::RefCell<Vec<gtk::Button>>> = Rc::default();
-    let group = |key: &str| {
+    let mut cards = Vec::new();
+    let menu_indices = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut headers: Vec<gtk::Label> = Vec::new();
+    let mut page = |category: &str, key: &str| {
+        let category = app.tr(category);
+        if headers.last().is_none_or(|label| label.text() != category) {
+            let header = gtk::Label::new(Some(&category));
+            header.set_xalign(0.0);
+            header.set_wrap(true);
+            header.add_css_class("park-sidebar-section");
+            nav_items.append(&header);
+            headers.push(header);
+        }
         let title = app.tr(key);
         let page_body = gtk::Box::new(gtk::Orientation::Vertical, 14);
         page_body.set_margin_start(22);
         page_body.set_margin_end(22);
         page_body.set_margin_top(18);
         page_body.set_margin_bottom(22);
-        let card = section(&page_body, &title);
         let page_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -148,12 +419,19 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
 
         let nav_lbl = gtk::Label::new(Some(&title));
         nav_lbl.set_xalign(0.0);
+        nav_lbl.set_margin_start(16);
+        nav_lbl.set_wrap(true);
+        nav_lbl.set_lines(2);
         nav_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let jump = gtk::Button::builder().child(&nav_lbl).build();
         jump.add_css_class("flat");
         jump.add_css_class("park-sidebar-row");
         let index = nav_buttons.borrow().len() as u32;
-        sections.append(&title);
+        let menu_title = format!("{category} · {title}");
+        menu_titles.append(&menu_title);
+        cards.push((headers.len() - 1, menu_title, page_body.clone()));
+        menu_indices.borrow_mut().push(index);
+        let indices = menu_indices.clone();
         let menu = picker.downgrade();
         let is_first = index == 0;
         if is_first {
@@ -172,8 +450,9 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             }
             clicked.add_css_class("park-sidebar-active");
             if let Some(menu) = menu.upgrade() {
-                if menu.selected() != index {
-                    menu.set_selected(index);
+                let pos = indices.borrow().iter().position(|&i| i == index);
+                if let Some(pos) = pos {
+                    if menu.selected() != pos as u32 { menu.set_selected(pos as u32); }
                 }
             }
             if let (Some(page), Some(stack)) = (target_page.upgrade(), target_stack.upgrade()) {
@@ -181,14 +460,46 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             }
         });
         nav_items.append(&jump);
-        card
+        page_body
     };
+
+    // Keep navigation, the compact picker and validation targets in the same order.
+    let appearance = section(&page("界面与浏览", "外观"), &app.tr("外观与浏览"));
+    let search = section(&page("界面与浏览", "搜索与翻译"), &app.tr("搜索与翻译"));
+    let filter = section(&page("界面与浏览", "内容过滤"), &app.tr("内容过滤"));
+    let reader_page = page("阅读与播放", "阅读");
+    let comic_fields = section(&reader_page, &app.tr("漫画"));
+    let novel_fields = section(&reader_page, &app.tr("小说"));
+    let player_page = page("阅读与播放", "播放设置");
+    let playback = section(&player_page, &app.tr("视频"));
+    let shorts = section(&player_page, &app.tr("短视频"));
+    let downloads = section(&page("书库", "书架与下载"), &app.tr("书架与下载"));
+    let subscriptions = section(&page("书库", "订阅与通知"), &app.tr("订阅与通知"));
+    let network = section(&page("站点与服务", "网络"), &app.tr("网络"));
+    let privacy = section(&page("应用与数据", "隐私与安全"), &app.tr("隐私与安全"));
+    let maintenance_sec = section(&page("应用与数据", "存储"), &app.tr("存储空间"));
+    let backup_sec = section(&page("应用与数据", "备份"), &app.tr("备份与恢复"));
+    let about = section(&page("应用与数据", "关于"), &app.tr("关于"));
 
     // Close on Escape
     let keys = gtk::EventControllerKey::new();
     let weak_esc = win.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
+    let search_esc = lookup.downgrade();
+    keys.connect_key_pressed(move |_, key, _, flags| {
+        if flags == gtk::gdk::ModifierType::CONTROL_MASK
+            && matches!(key.to_unicode(), Some('f' | 'F' | 'k' | 'K'))
+        {
+            if let Some(input) = search_esc.upgrade() {
+                input.grab_focus();
+                input.select_region(0, -1);
+                return glib::Propagation::Stop;
+            }
+        }
         if key == gtk::gdk::Key::Escape {
+            if let Some(input) = search_esc.upgrade().filter(|entry| !entry.text().is_empty()) {
+                input.set_text("");
+                return glib::Propagation::Stop;
+            }
             if let Some(w) = weak_esc.upgrade() {
                 w.close();
                 return glib::Propagation::Stop;
@@ -197,9 +508,6 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
         glib::Propagation::Proceed
     });
     win.add_controller(keys);
-
-    // --- Section 1: 外观与浏览 ---
-    let appearance = group("外观与浏览");
 
     let locales: Value =
         serde_json::from_str(&park_ffi::public_contract()).expect("packaged contract");
@@ -236,7 +544,7 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
         gtk::DropDown::from_strings(&col_labels.iter().map(String::as_str).collect::<Vec<_>>());
     let cur_cols = app.pref_i64("gridColumns").unwrap_or(0);
     grid_cols.set_selected(col_choices.iter().position(|&c| c == cur_cols).unwrap_or(0) as u32);
-    field_row(&appearance, &app.tr("每行列数"), &grid_cols);
+    field_row(&appearance, &app.tr("每行封面数"), &grid_cols);
 
     let preview = gtk::SpinButton::with_range(2., 8., 1.);
     let current_preview = app
@@ -244,13 +552,13 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
         .filter(|n| (2..=8).contains(n))
         .unwrap_or(6);
     preview.set_value(current_preview as f64);
-    field_row(&appearance, &app.tr("每行预览数"), &preview);
+    field_row(&appearance, &app.tr("详情页每行预览图数"), &preview);
 
-    let prefer_latest = gtk::CheckButton::with_label(&app.tr("优先最新"));
+    let prefer_latest = gtk::CheckButton::with_label(&app.tr("优先显示站点的最新作品"));
     prefer_latest.set_active(app.pref("homePreferLatest") == true);
     appearance.append(&prefer_latest);
 
-    let interests = gtk::Expander::new(Some(&app.tr("首页兴趣")));
+    let interests = gtk::Expander::new(Some(&app.tr("发现首页显示的分类")));
     let flow = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .min_children_per_line(1)
@@ -273,15 +581,44 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     interests.set_child(Some(&flow));
     appearance.append(&interests);
 
-    let reading = group("漫画");
-    let comic_awake = gtk::CheckButton::with_label(&app.tr("阅读时保持屏幕常亮"));
+    let modes = ["ask", "standard", "immersive"];
+    let names = ["首次播放时询问", "标准模式", "沉浸模式"].map(|name| app.tr(name));
+    let vertical_mode = gtk::DropDown::from_strings(&names.each_ref().map(String::as_str));
+    let old_vertical = modes.iter().position(|&m| m == app.pref_str("verticalPlaybackMode")).unwrap_or(0);
+    vertical_mode.set_selected(old_vertical as u32);
+    field_row(&shorts, &app.tr("竖屏播放模式"), &vertical_mode);
+    let seconds = [5_i64, 10, 15, 30];
+    let seek_names = seconds.map(|n| app.tr("{seconds}秒").replace("{seconds}", &n.to_string()));
+    let seek = gtk::DropDown::from_strings(&seek_names.each_ref().map(String::as_str));
+    seek.set_selected(
+        seconds
+            .iter()
+            .position(|&v| Some(v) == app.pref_i64("videoDoubleTapSeekSeconds"))
+            .unwrap_or(0) as u32,
+    );
+    field_row(&playback, &app.tr("双击快进或快退的时长"), &seek);
+    let hold = gtk::DropDown::from_strings(&["2×", "3×", "4×"]);
+    hold.set_selected(
+        app.pref_i64("videoLongPressSpeed")
+            .filter(|v| (2..=4).contains(v))
+            .unwrap_or(2) as u32
+            - 2,
+    );
+    field_row(&playback, &app.tr("长按时的播放速度"), &hold);
+
+    let reading = comic_fields;
+    let comic_awake = gtk::CheckButton::with_label(&format!(
+        "{} · {}",
+        app.tr("漫画"),
+        app.tr("阅读时保持屏幕常亮")
+    ));
     comic_awake.set_active(app.pref_bool("keepScreenOn"));
     reading.append(&comic_awake);
 
     let crop = gtk::CheckButton::with_label(&app.tr("裁剪白边"));
     crop.set_active(app.pref_bool("readerCrop"));
     reading.append(&crop);
-    let split = gtk::CheckButton::with_label(&app.tr("拆分宽页"));
+    let split = gtk::CheckButton::with_label(&app.tr("将宽图拆成左右两页"));
     split.set_active(app.pref_bool("readerSplitWide"));
     reading.append(&split);
     let tap = gtk::CheckButton::with_label(&app.tr("点击翻页"));
@@ -299,9 +636,9 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     let tap_layout =
         gtk::DropDown::from_strings(&layouts.iter().map(String::as_str).collect::<Vec<_>>());
     tap_layout.set_selected(app.pref_i64("readerTapLayout").unwrap_or(0).clamp(0, 5) as u32);
-    field_row(&reading, &app.tr("点击区域"), &tap_layout);
-    let invert_h = gtk::CheckButton::with_label(&app.tr("左右反转点击区域"));
-    let invert_v = gtk::CheckButton::with_label(&app.tr("上下反转点击区域"));
+    field_row(&reading, &app.tr("点击翻页区域"), &tap_layout);
+    let invert_h = gtk::CheckButton::with_label(&app.tr("左右对调翻页区域"));
+    let invert_v = gtk::CheckButton::with_label(&app.tr("上下对调翻页区域"));
     invert_h.set_active(app.pref_bool("readerTapInvertH"));
     invert_v.set_active(app.pref_bool("readerTapInvertV"));
     for control in [&invert_h, &invert_v] {
@@ -321,10 +658,10 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     reading.append(&invert);
     let dim = gtk::SpinButton::with_range(0., 80., 5.);
     dim.set_value(app.pref_f64("readerDim").unwrap_or_default() * 100.);
-    field_row(&reading, &format!("{} (%)", app.tr("调暗")), &dim);
+    field_row(&reading, &format!("{} (%)", app.tr("画面调暗程度")), &dim);
     let warm = gtk::SpinButton::with_range(0., 50., 5.);
     warm.set_value(app.pref_f64("readerWarm").unwrap_or_default() * 100.);
-    field_row(&reading, &format!("{} (%)", app.tr("护眼（暖色）")), &warm);
+    field_row(&reading, &format!("{} (%)", app.tr("暖色滤镜强度")), &warm);
     let reset = gtk::Button::with_label(&app.tr("重置滤镜"));
     {
         let (gray, inverse, d, w) = (grayscale.clone(), invert.clone(), dim.clone(), warm.clone());
@@ -344,22 +681,27 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     let reader_mode =
         gtk::DropDown::from_strings(&reader_modes.iter().map(String::as_str).collect::<Vec<_>>());
     reader_mode.set_selected(app.pref_u64("readerMode").unwrap_or(1).min(2) as u32);
-    field_row(&reading, &app.tr("默认阅读模式"), &reader_mode);
+    field_row(&reading, &app.tr("漫画默认翻页方式"), &reader_mode);
 
     let preload = gtk::SpinButton::with_range(0.0, 10.0, 1.0);
     preload.set_value(app.pref_u64("preloadPages").unwrap_or(2).min(10) as f64);
-    field_row(&reading, &app.tr("预加载页数"), &preload);
+    field_row(&reading, &app.tr("提前加载的漫画页数"), &preload);
 
-    let reading = group("小说");
-    let novel_awake = gtk::CheckButton::with_label(&app.tr("阅读时保持屏幕常亮"));
+    let comic = reading;
+    let reading = novel_fields;
+    let novel_awake = gtk::CheckButton::with_label(&format!(
+        "{} · {}",
+        app.tr("小说"),
+        app.tr("阅读时保持屏幕常亮")
+    ));
     novel_awake.set_active(app.pref_bool("novelKeepScreenOn"));
     reading.append(&novel_awake);
     let speed = gtk::SpinButton::with_range(0.4, 1.6, 0.1);
     speed.set_value(app.pref_f64("novelSpeechRate").unwrap_or(0.5) * 2.);
-    field_row(&reading, &app.tr("朗读速度"), &speed);
+    field_row(&reading, &format!("{} (×)", app.tr("朗读速度")), &speed);
     let pixels = gtk::SpinButton::with_range(10., 100., 5.);
     pixels.set_value(app.pref_f64("novelAutoScroll").unwrap_or(30.));
-    field_row(&reading, &app.tr("自动滚动速度"), &pixels);
+    field_row(&reading, &format!("{} (px/s)", app.tr("自动滚动速度")), &pixels);
     let novel_size = gtk::SpinButton::with_range(12.0, 42.0, 1.0);
     novel_size.set_value(
         app.pref_f64("novelFontSize")
@@ -381,25 +723,30 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     );
     field_row(&reading, &app.tr("小说主题"), &novel_theme);
 
-    let downloads = group("书架与下载");
-    let limits = gtk::Button::with_label(&app.tr("下载并发设置"));
-    {
-        let app = app.clone();
-        let parent = parent.downgrade();
-        limits.connect_clicked(move |_| {
-            if let Some(parent) = parent.upgrade() {
-                crate::media::download_limits(&parent, app.clone());
-            }
-        });
-    }
-    downloads.append(&limits);
+    let resume = gtk::CheckButton::with_label(&app.tr("在发现页显示「继续看」"));
+    resume.set_active(app.pref("showContinueShelf") != false);
+    downloads.append(&resume);
+    let note = gtk::Label::builder()
+        .label(app.tr("适用于首页和所有分类。隐藏不影响历史和进度的保存。"))
+        .xalign(0.)
+        .wrap(true)
+        .build();
+    note.add_css_class("dim-label");
+    downloads.append(&note);
+
+    let limits = crate::media::limit_fields(&downloads, &app);
+    let limits: Vec<_> = limits.into_iter().map(|(key, field, default)| {
+        let initial = app.pref_u64(key).unwrap_or(default).clamp(1, 8) as i32;
+        field.set_value(initial as f64);
+        (key, field, initial)
+    }).collect();
     let pdf = gtk::SpinButton::with_range(0., 5000., 1.);
     pdf.set_value(app.pref_i64("pdfPagesPerFile").unwrap_or(0) as f64);
     field_row(
         &downloads,
         &format!(
             "PDF · {} (0 = {})",
-            app.tr("每个文件最多页数"),
+            app.tr("每个 PDF 的页数上限"),
             app.tr("不限")
         ),
         &pdf,
@@ -411,7 +758,7 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     destination.set_hexpand(true);
     destination.set_placeholder_text(Some(&app.download_dir().to_string_lossy()));
     destination.set_text(&app.pref_str("downloadDirectory"));
-    let folder = gtk::Button::with_label(&app.tr("下载位置"));
+    let folder = gtk::Button::with_label(&app.tr("浏览"));
     {
         let (win, entry) = (win.downgrade(), destination.clone());
         folder.connect_clicked(move |_| {
@@ -433,24 +780,22 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     dest_line.append(&destination);
     dest_line.append(&folder);
     stacked_row(&downloads, &app.tr("下载位置"), &dest_line);
+    let directory_error = field_feedback(&downloads, &destination);
 
-    let search = group("搜索");
     let search_sites = search_choices(&search, &app);
-    let network = group("网络");
     let data_modes = ["off", "standard", "super"];
-    let data_labels = [app.tr("关"), app.tr("普通省流"), app.tr("超级省流")];
+    let data_labels = [app.tr("关"), app.tr("首页只显示站点入口"), app.tr("首页和站点页均不自动加载作品")];
     let data_saving =
         gtk::DropDown::from_strings(&data_labels.iter().map(String::as_str).collect::<Vec<_>>());
     let cur_data = app.pref_str("dataSavingMode");
     data_saving.set_selected(data_modes.iter().position(|&m| m == cur_data).unwrap_or(0) as u32);
     field_row(&network, &app.tr("省流量模式"), &data_saving);
 
-    let privacy = group("隐私与安全");
 
     let private = gtk::CheckButton::with_label(&app.tr("无痕模式"));
     private.set_active(app.incognito());
     privacy.append(&private);
-    let suggestions = gtk::CheckButton::with_label(&app.tr("在线搜索联想"));
+    let suggestions = gtk::CheckButton::with_label(&app.tr("联网获取搜索建议"));
     suggestions.set_active(app.pref_bool("onlineSearchSuggestions"));
     privacy.append(&suggestions);
     let hint=gtk::Label::new(Some(&app.tr("开启后，输入中的关键词可能发送给多个站点。无痕模式下暂停。")));
@@ -474,9 +819,9 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     let lock_after_values = [0_i64, 60, 300, 900];
     let lock_after_labels = [
         app.tr("立即"),
-        format!("{} 60", app.tr("后台自动锁定（秒）")),
-        format!("{} 300", app.tr("后台自动锁定（秒）")),
-        format!("{} 900", app.tr("后台自动锁定（秒）")),
+        app.tr("1 分钟"),
+        app.tr("5 分钟"),
+        app.tr("15 分钟"),
     ];
     let lock_after = gtk::DropDown::from_strings(
         &lock_after_labels
@@ -491,18 +836,23 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             .position(|value| *value == current_lock_after)
             .unwrap_or(0) as u32,
     );
-    field_row(&privacy, &app.tr("后台自动锁定（秒）"), &lock_after);
+    field_row(&privacy, &app.tr("离开多久后重新锁定"), &lock_after);
 
     let lock_pin = gtk::PasswordEntry::new();
     lock_pin.set_show_peek_icon(true);
     lock_pin.set_placeholder_text(Some(&app.tr("应用锁 PIN")));
     stacked_row(&privacy, &app.tr("应用锁 PIN"), &lock_pin);
+    let pin_error = field_feedback(&privacy, &lock_pin);
     let lock_pin_confirmation = gtk::PasswordEntry::new();
     lock_pin_confirmation.set_show_peek_icon(true);
     lock_pin_confirmation.set_placeholder_text(Some(&app.tr("确认应用锁 PIN")));
     stacked_row(&privacy, &app.tr("确认应用锁 PIN"), &lock_pin_confirmation);
+    let confirmation_error = field_feedback(&privacy, &lock_pin_confirmation);
+    let reset = confirmation_error.clone();
+    lock_pin.connect_changed(move |_| reset(""));
+    let reset = pin_error.clone();
+    app_lock.connect_toggled(move |_| reset(""));
 
-    let filter = group("内容过滤");
     let blocked_works = blocked_items(&app, &filter, "blockedWorks", "已屏蔽作品");
     let blocked_authors = blocked_items(&app, &filter, "blockedAuthors", "已屏蔽作者");
     let presets = edit_presets(&app, &filter);
@@ -524,14 +874,21 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     blocked.buffer().set_text(&words);
     stacked_row(&filter, &app.tr("屏蔽标签"), &blocked_scroll);
 
-    let auto_new = gtk::CheckButton::with_label(&app.tr("自动下载新章节"));
+    let auto_app = gtk::CheckButton::with_label(&app.tr("启动时检查软件更新"));
+    let auto_sources = gtk::CheckButton::with_label(&app.tr("启动时检查插件更新"));
+    auto_app.set_active(app.pref("autoAppUpdates") != false);
+    auto_sources.set_active(app.pref("autoSourceUpdates") != false);
+    let auto_controls = [auto_app.clone(), auto_sources.clone()];
+    let auto_new = gtk::CheckButton::with_label(&app.tr("自动下载收藏作品的新章节"));
     auto_new.set_active(app.pref_bool("autoDownloadNew"));
     downloads.append(&auto_new);
-    let subscriptions = group("订阅与通知");
+    let queue_hint = gtk::Label::builder().xalign(0.).wrap(true).label(app.tr("书库更新发现新章节后自动加入下载队列")).build();
+    queue_hint.add_css_class("dim-label");
+    downloads.append(&queue_hint);
     let checks = gtk::CheckButton::with_label(&app.tr("自动检查订阅更新"));
     checks.set_active(app.pref_i64("subscriptionUpdateHours") != Some(0));
     subscriptions.append(&checks);
-    let notify = gtk::CheckButton::with_label(&app.tr("订阅通知"));
+    let notify = gtk::CheckButton::with_label(&app.tr("接收订阅更新通知"));
     notify.set_active(app.pref_bool("subscriptionNotifications"));
     subscriptions.append(&notify);
     let proxy = gtk::Entry::new();
@@ -539,6 +896,7 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     proxy.set_text(&saved_proxy);
     proxy.set_placeholder_text(Some("192.168.1.1:8080"));
     stacked_row(&network, &app.tr("HTTP 代理"), &proxy);
+    let proxy_error = field_feedback(&network, &proxy);
     let proxy_note = gtk::Label::new(Some(&app.tr("填写主机:端口，留空跟随系统。重启应用后生效。")));
     proxy_note.set_wrap(true);
     network.append(&proxy_note);
@@ -546,13 +904,14 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     let saved_doh = crate::app::saved_doh();
     doh.set_text(&saved_doh);
     doh.set_placeholder_text(Some("https://dns.google/dns-query"));
-    stacked_row(&network, &app.tr("自定义 DoH"), &doh);
+    stacked_row(&network, &app.tr("自定义加密 DNS 地址（DoH）"), &doh);
+    let doh_error = field_feedback(&network, &doh);
     let hint = gtk::Label::new(Some(
         &app.tr("优先通过此服务解析站点和媒体域名，失败时不回退。留空恢复默认。"),
     ));
     hint.set_wrap(true);
     network.append(&hint);
-    let dns = gtk::CheckButton::with_label(&app.tr("备用 DNS"));
+    let dns = gtk::CheckButton::with_label(&app.tr("解析失败时使用 Google DNS"));
     dns.set_active(app.pref_bool("siteDnsFallback"));
     dns.set_sensitive(saved_doh.is_empty());
     let fallback = dns.clone();
@@ -566,13 +925,44 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     let translate_search = gtk::CheckButton::with_label(&app.tr("自动翻译搜索关键词"));
     translate_search.set_active(app.pref_bool("autoTranslateSearch"));
     translate_search.set_tooltip_text(Some(&app.tr("按站点语言补充译词，无痕模式下暂停")));
-    network.append(&translate_search);
+    search.append(&translate_search);
     let auto_translate = gtk::CheckButton::with_label(&app.tr("自动翻译可见内容"));
     auto_translate.set_active(app.pref_bool("autoTranslateContent"));
-    network.append(&auto_translate);
+    search.append(&auto_translate);
     let translation_note = gtk::Label::new(Some(&app.tr("内置翻译会将所选标题、简介、标签、评论、正文、字幕、弹幕及搜索词发送至 Google 翻译。若遇限流或连接故障，相关文字会发送至微软翻译。命中当前语言词包的内容、账号凭据、Cookie 和阅读记录不会发送。")));
     translation_note.set_wrap(true);
-    network.append(&translation_note);
+    translation_note.set_xalign(0.0);
+    translation_note.add_css_class("dim-label");
+    search.append(&translation_note);
+    let intervals = [0_i64, 12, 24, 72, 168];
+    let choices = ["关", "每 12 小时", "每天", "每 3 天", "每周"].map(|key| app.tr(key));
+    let automatic = gtk::DropDown::from_strings(&choices.each_ref().map(String::as_str));
+    let original_hours = app.pref_i64("autoBackupHours").unwrap_or(24);
+    automatic.set_selected(
+        intervals
+            .iter()
+            .position(|&h| h == original_hours)
+            .unwrap_or(2) as u32,
+    );
+    let sections = [
+        appearance,
+        playback,
+        comic,
+        reading,
+        downloads,
+        search,
+        network,
+        privacy,
+        filter,
+        subscriptions,
+    ];
+    let initial = form_values(&sections, &automatic);
+    let sites = search_sites.clone();
+    let interval = automatic.clone();
+    let saved = guard_edits(&win, &app, move || {
+        form_values(&sections, &interval) != initial
+            || sites.borrow().iter().any(|(_, field, active)| field.is_active() != *active)
+    });
     // Save button handler (live in-place save, NO app force-quit!)
     {
         let (app, win, status, parent_weak) = (
@@ -582,8 +972,32 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             parent.downgrade(),
         );
         let old_lang = current_lang;
+        let automatic = automatic.clone();
+        let pages = nav_buttons.clone();
+        let lookup = lookup.downgrade();
+        let reveal = Rc::new(move |field: &gtk::Widget| {
+            if let Some(input) = lookup.upgrade() { input.set_text(""); }
+            if let Some(page) = field.ancestor(gtk::ScrolledWindow::static_type()) {
+                let mut widget = page;
+                while let Some(parent) = widget.parent() {
+                    if let Ok(stack) = parent.clone().downcast::<gtk::Stack>() {
+                        if let Some(index) = (0..stack.pages().n_items()).find(|&i| {
+                            stack.pages().item(i).and_downcast::<gtk::StackPage>()
+                                .is_some_and(|p| p.child() == widget)
+                        }) {
+                            let jump = pages.borrow().get(index as usize).cloned();
+                            if let Some(jump) = jump { jump.emit_clicked(); }
+                        }
+                        break;
+                    }
+                    widget = parent;
+                }
+            }
+            field.grab_focus();
+        });
         save.connect_clicked(move |_| {
             let Some(win) = win.upgrade() else { return };
+            status.set_label("");
             let buf = blocked.buffer();
             let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
             let tags = text
@@ -597,12 +1011,16 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 .any(|tag| park_ffi::block_rule_error(tag.clone()).is_some())
             {
                 status.set_label(&app.tr("屏蔽规则无效"));
-                blocked.grab_focus();
+                reveal(blocked.upcast_ref());
                 return;
             }
-            let Ok(rules) = presets() else {
-                status.set_label(&app.tr("屏蔽规则无效"));
-                return;
+            let rules = match presets() {
+                Ok(rules) => rules,
+                Err(field) => {
+                    status.set_label(&app.tr("屏蔽规则无效"));
+                    reveal(&field);
+                    return;
+                }
             };
             let new_lang = ids[language.selected() as usize].clone();
             let mode = data_modes[data_saving.selected() as usize];
@@ -617,25 +1035,25 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             let pin = lock_pin.text().as_str().trim().to_owned();
             let pin_confirmation = lock_pin_confirmation.text().as_str().trim().to_owned();
             if app_lock_enabled && pin.is_empty() && !crate::app::has_lock_pin() {
-                status.set_label(&app.tr("应用锁需要设置 PIN"));
-                lock_pin.grab_focus();
+                pin_error(&app.tr("应用锁需要设置 PIN"));
+                reveal(lock_pin.upcast_ref());
                 return;
             }
             if !pin.is_empty() && pin != pin_confirmation {
-                status.set_label(&app.tr("两次输入的密码不一致"));
-                lock_pin_confirmation.grab_focus();
+                confirmation_error(&app.tr("两次输入的密码不一致"));
+                reveal(lock_pin_confirmation.upcast_ref());
                 return;
             }
             let endpoint = doh.text().trim().to_owned();
             if !park_ffi::valid_site_doh(endpoint.clone()) {
-                status.set_label(&app.tr("请输入有效的公网 HTTPS DoH 地址"));
-                doh.grab_focus();
+                doh_error(&app.tr("请输入有效的公网 HTTPS DoH 地址"));
+                reveal(doh.upcast_ref());
                 return;
             }
             let address = proxy.text().trim().to_owned();
             if crate::app::parse_proxy(&address).is_err() {
-                status.set_label(&app.tr("代理地址格式无效，请填写主机:端口"));
-                proxy.grab_focus();
+                proxy_error(&app.tr("代理地址格式无效，请填写主机:端口"));
+                reveal(proxy.upcast_ref());
                 return;
             }
             let proxy_changed = address != saved_proxy;
@@ -652,6 +1070,11 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 ("gridColumns".into(), json!(chosen_cols)),
                 ("dataSavingMode".into(), json!(mode)),
                 ("readerCrop".into(), json!(crop.is_active())),
+                (
+                    "videoDoubleTapSeekSeconds".into(),
+                    json!(seconds[seek.selected() as usize]),
+                ),
+                ("videoLongPressSpeed".into(), json!(hold.selected() + 2)),
                 ("readerSplitWide".into(), json!(split.is_active())),
                 ("tapToPage".into(), json!(tap.is_active())),
                 ("readerTapLayout".into(), json!(tap_layout.selected())),
@@ -678,6 +1101,8 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                     "subscriptionNotifications".into(),
                     json!(notify.is_active()),
                 ),
+                ("autoAppUpdates".into(), json!(auto_app.is_active())),
+                ("autoSourceUpdates".into(), json!(auto_sources.is_active())),
                 ("autoDownloadNew".into(), json!(auto_new.is_active())),
                 ("siteDnsFallback".into(), json!(dns.is_active())),
                 (
@@ -686,6 +1111,14 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 ),
                 ("autoTranslateContent".into(), json!(auto_translate.is_active())),
             ];
+            if old_vertical != vertical_mode.selected() as usize {
+                prefs.push(("verticalPlaybackMode".into(), json!(modes[vertical_mode.selected() as usize])));
+            }
+            if let Some(&hours) = intervals.get(automatic.selected() as usize) {
+                if hours != original_hours {
+                    prefs.push(("autoBackupHours".into(), json!(hours)));
+                }
+            }
             if categories
                 .iter()
                 .any(|(_, choice, active)| choice.is_active() != *active)
@@ -698,6 +1131,7 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 if selected.is_empty() {
                     status.set_label(&app.tr("选择分类"));
                     interests.set_expanded(true);
+                    reveal(interests.upcast_ref());
                     return;
                 }
                 prefs.push(("homeCategories".into(), json!(selected)));
@@ -710,6 +1144,9 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             }
             if i64::from(preview.value_as_int()) != current_preview {
                 prefs.push(("previewColumns".into(), json!(preview.value_as_int())));
+            }
+            if resume.is_active() != (app.pref("showContinueShelf") != false) {
+                prefs.push(("showContinueShelf".into(), json!(resume.is_active())));
             }
             if prefer_latest.is_active() != (app.pref("homePreferLatest") == true) {
                 prefs.push(("homePreferLatest".into(), json!(prefer_latest.is_active())));
@@ -735,8 +1172,18 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
             if let Some(update) = blocked_authors() {
                 prefs.push(update);
             }
+            let mut limits_changed = false;
+            for (key, field, initial) in &limits {
+                let value = field.value_as_int();
+                if value != *initial {
+                    prefs.push(((*key).into(), json!(value)));
+                    limits_changed = true;
+                }
+            }
             let prefs_for_disk = prefs.clone();
             let pin_for_disk = pin.clone();
+            let directory_error = directory_error.clone();
+            let (saved, reveal, destination) = (saved.clone(), reveal.clone(), destination.clone());
             let root = app.data.join("park");
             let (app_ref, status, parent_weak) = (app.clone(), status.clone(), parent_weak.clone());
             win.set_sensitive(false);
@@ -756,25 +1203,13 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                     {
                         return Err("操作失败，请重试");
                     }
-                    if app_lock_enabled {
-                        if !pin_for_disk.is_empty() {
-                            crate::app::save_lock_pin(&pin_for_disk)
-                                .map_err(|_| "操作失败，请重试")?;
-                        } else if !crate::app::has_lock_pin() {
-                            return Err("应用锁需要设置 PIN");
-                        }
-                    } else {
-                        crate::app::clear_lock_pin().map_err(|_| "操作失败，请重试")?;
-                    }
                     let _gate = park_storage::recovery::gate(&root, true)
                         .map_err(|_| "操作失败，请重试")?;
-                    park_storage::backup::set_preferences(&root, prefs_for_disk.into_iter())
-                        .map_err(|_| "操作失败，请重试")?;
-                    crate::app::save_doh(&endpoint).map_err(|_| "操作失败，请重试")?;
+                    crate::app::save_settings_bundle(
+                        &root, prefs_for_disk, app_lock_enabled, &pin_for_disk, &endpoint,
+                        proxy_changed.then_some(address.as_str()),
+                    )?;
                     park_ffi::configure_site_doh(endpoint);
-                    if proxy_changed {
-                        crate::app::save_proxy(&address).map_err(|_| "操作失败，请重试")?;
-                    }
                     Ok(())
                 })
                 .await;
@@ -785,6 +1220,9 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                             *app_ref.exclusions.borrow_mut() = excluded;
                         }
                         app_ref.apply_preferences(prefs);
+                        if limits_changed {
+                            crate::media::start_queue(&app_ref);
+                        }
                         let msg = if needs_restart_note {
                             app_ref.tr("已保存。重启应用后生效。")
                         } else {
@@ -794,10 +1232,16 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                         if let Some(p) = parent_weak.upgrade() {
                             crate::ui::show_toast(&p, &msg);
                         }
+                        saved.set(true);
                         win.close();
                     }
                     Ok(Err(err_key)) => {
-                        status.set_label(&app_ref.tr(err_key));
+                        if err_key == "下载目录无效" {
+                            directory_error(&app_ref.tr(err_key));
+                            reveal(destination.upcast_ref());
+                        } else {
+                            status.set_label(&app_ref.tr(err_key));
+                        }
                     }
                     Err(_) => {
                         status.set_label(&app_ref.tr("操作失败，请重试"));
@@ -807,61 +1251,43 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
         });
     }
 
-    // --- Section 5: 备份与恢复 ---
-    let backup_sec = group("备份与恢复");
-    let automatic = gtk::CheckButton::with_label(&app.tr("自动备份"));
-    automatic.set_active(app.pref_i64("autoBackupHours").unwrap_or(24) != 0);
-    {
-        let (auto_store, auto_app, auto_status, failure, saved_ok) = (
-            app.store.clone(),
-            app.clone(),
-            status.clone(),
-            app.tr("操作失败，请重试"),
-            app.tr("已保存"),
-        );
-        automatic.connect_toggled(move |toggle| {
-            let (store, app_ref, toggle, msg, failure, ok) = (
-                auto_store.clone(),
-                auto_app.clone(),
-                toggle.clone(),
-                auto_status.clone(),
-                failure.clone(),
-                saved_ok.clone(),
-            );
-            let hours = if toggle.is_active() { 24 } else { 0 };
-            let value = hours.to_string();
-            toggle.set_sensitive(false);
-            glib::spawn_future_local(async move {
-                if matches!(
-                    gio::spawn_blocking(move || {
-                        store.save_preference("autoBackupHours".into(), value)
-                    })
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    app_ref.set_pref_in_memory("autoBackupHours", json!(hours));
-                    msg.set_text(&ok);
-                } else {
-                    msg.set_text(&failure);
-                }
-                toggle.set_sensitive(true);
-            });
-        });
-    }
-    backup_sec.append(&automatic);
+    field_row(&backup_sec, &app.tr("自动备份频率"), &automatic);
+    let schedule = gtk::Label::builder().xalign(0.).wrap(true).build();
+    schedule.add_css_class("dim-label");
+    backup_sec.append(&schedule);
+    let describe = {
+        let state = app.clone();
+        move |field: &gtk::DropDown| {
+            let hours = intervals.get(field.selected() as usize).copied().unwrap_or(0);
+            schedule.set_visible(hours > 0);
+            if hours == 0 { return; }
+            let now = glib::real_time() / 1000;
+            let last = state.pref_i64("lastAutoBackup").unwrap_or(0);
+            let due = last.saturating_add(hours * 3_600_000);
+            let date = (last > 0 && last <= now && due > now)
+                .then(|| glib::DateTime::from_unix_local(due / 1000)
+                    .and_then(|d| d.format("%Y-%m-%d %H:%M")).ok()).flatten();
+            let timing = match date {
+                Some(value) => state.tr("下次备份最早时间为 {time}").replace("{time}", value.as_str()),
+                None => state.tr("下次检查时尝试备份"),
+            };
+            schedule.set_label(&[
+                timing,
+                state.tr("打开应用或回到前台时，若已到设定时间，就会自动备份。"),
+                state.tr("新自动备份使用本机密钥加密，仅可在本机恢复。"),
+            ].join("\n"));
+        }
+    };
+    describe(&automatic);
+    automatic.connect_selected_notify(describe);
+    let scope = gtk::Label::builder().xalign(0.).wrap(true).label(app.tr("书库备份不含离线章节和媒体缓存。")).build();
+    scope.add_css_class("dim-label");
+    backup_sec.append(&scope);
     let credentials = gtk::CheckButton::with_label(&app.tr("站点登录与确认状态"));
     backup_sec.append(&credentials);
-    let encrypt = gtk::CheckButton::with_label(&app.tr("密码加密"));
+    let encrypt = gtk::CheckButton::with_label(&app.tr("用密码加密备份"));
     encrypt.set_active(true);
     backup_sec.append(&encrypt);
-    let password = gtk::PasswordEntry::new();
-    let confirmation = gtk::PasswordEntry::new();
-    stacked_row(
-        &backup_sec,
-        &app.tr("备份密码（本机或未加密备份留空）"),
-        &password,
-    );
-    stacked_row(&backup_sec, &app.tr("确认备份密码"), &confirmation);
     let required = encrypt.clone();
     credentials.connect_toggled(move |check| {
         if check.is_active() {
@@ -871,8 +1297,7 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
     });
     let backup_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     for restore in [false, true] {
-        let (encrypt, password, confirmation) =
-            (encrypt.clone(), password.clone(), confirmation.clone());
+        let encrypt = encrypt.clone();
         let key = if restore {
             "从此备份恢复"
         } else {
@@ -890,22 +1315,6 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
         button.connect_clicked(move |_| {
             let Some(win) = win.upgrade() else { return };
             let protected = restore || credentials.is_active() || encrypt.is_active();
-            let secret = password.text().to_string();
-            if !restore && protected {
-                if secret.is_empty() {
-                    status.set_label(&app.tr("备份密码"));
-                    password.grab_focus();
-                    return;
-                }
-                if secret != confirmation.text().as_str() {
-                    status.set_label(&app.tr("两次输入的密码不一致"));
-                    confirmation.grab_focus();
-                    return;
-                }
-            }
-            let secret = (protected && !secret.is_empty()).then_some(secret);
-            password.set_text("");
-            confirmation.set_text("");
             let chooser = gtk::FileDialog::builder()
                 .modal(true)
                 .title(app.tr(key))
@@ -929,23 +1338,56 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 else {
                     return;
                 };
-                if restore {
-                    let confirm = gtk::AlertDialog::builder()
-                        .modal(true)
-                        .message(state.tr("恢复备份？"))
-                        .detail(state.tr("备份会与当前数据合并：收藏与进度保留合并规则，设置会被覆盖；如果包含登录与确认状态，也会替换对应站点的当前会话。"))
-                        .buttons([state.tr("取消"), state.tr("从此备份恢复")])
-                        .cancel_button(0)
-                        .default_button(0)
-                        .build();
-                    if confirm.choose_future(Some(&win)).await != Ok(1) {
-                        return;
-                    }
-                }
+                let mut secret = if protected {
+                    let Some(secret) = backup_password(&win, &state, restore).await else { return; };
+                    secret
+                } else {
+                    None
+                };
                 let guard = win
                     .transient_for()
                     .and_then(|w| w.application())
                     .map(|a| a.hold());
+                let preview = if restore {
+                    let store = state.store.clone();
+                    let file = path.clone();
+                    let password = secret.take();
+                    status.set_label(&state.tr("加载中"));
+                    win.set_sensitive(false);
+                    let result = gio::spawn_blocking(move || {
+                        store.preview_backup(file, password, Request::new())
+                    }).await;
+                    win.set_sensitive(true);
+                    if !win.is_mapped() { return; }
+                    let decoded = match result {
+                        Ok(Ok(archive)) => archive,
+                        Ok(Err(park_ffi::StorageError::InvalidBackup)) => {
+                            status.set_label(&state.tr("密码或本机密钥不匹配，或备份文件无效。"));
+                            return;
+                        }
+                        _ => {
+                            status.set_label(&state.tr("无法预览备份，请重试"));
+                            return;
+                        }
+                    };
+                    status.set_label("");
+                    let file_name = std::path::Path::new(&path).file_name()
+                        .and_then(|name| name.to_str()).unwrap_or_default();
+                    let confirm = gtk::AlertDialog::builder()
+                        .modal(true)
+                        .message(state.tr("恢复备份？"))
+                        .detail(restore_summary(&state, file_name, decoded.sections()))
+                        .buttons([state.tr("取消"), state.tr("从此备份恢复")])
+                        .cancel_button(0)
+                        .default_button(0)
+                        .build();
+                    if confirm.choose_future(Some(&win)).await != Ok(1) || !win.is_mapped() {
+                        return;
+                    }
+                    Some(decoded)
+                } else {
+                    None
+                };
                 win.set_deletable(false);
                 win.set_sensitive(false);
                 let (store, browser, polyfills) = (
@@ -955,10 +1397,10 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 );
                 let result = gio::spawn_blocking(move || {
                     let request = Request::new();
-                if restore {
-                    return store
-                            .restore_backup(path, polyfills, Box::new(browser), secret, request)
-                        .map_err(|_| ());
+                    if let Some(preview) = preview {
+                        return store
+                            .restore_preview(preview, polyfills, Box::new(browser), request)
+                            .map_err(|_| ());
                     } else {
                         let stamp = glib::DateTime::now_local()
                             .and_then(|dt| dt.format("%Y%m%d_%H%M%S"))
@@ -981,30 +1423,30 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                             )
                             .map_err(|_| ())?;
                     }
-                Ok(Vec::new())
+                    Ok(Vec::new())
                 })
                 .await;
-            if let Ok(Ok(sources)) = &result {
-                if restore {
-                    // The old form contains the entire preferences snapshot. Never re-enable it.
-                    let application = win.transient_for().and_then(|parent| parent.application());
-                    let mut detail = state.tr("恢复已完成。请退出并重新打开应用，使恢复的设置生效。");
-                    if !sources.is_empty() {
-                        detail.push_str(&format!("\n\n{}\n",state.tr("以下站点需要重新安装")));
-                        for source in sources {
-                            detail.push_str(&format!("{}  {}\n", source.key, source.url));
+                if let Ok(Ok(sources)) = &result {
+                    if restore {
+                        // The old form contains the entire preferences snapshot. Never re-enable it.
+                        let application = win.transient_for().and_then(|parent| parent.application());
+                        let mut detail = state.tr("恢复已完成。请退出并重新打开应用，使恢复的设置生效。");
+                        if !sources.is_empty() {
+                            detail.push_str(&format!("\n\n{}\n",state.tr("以下站点需要重新安装")));
+                            for source in sources {
+                                detail.push_str(&format!("{}  {}\n", source.key, source.url));
+                            }
                         }
+                        let dialog = gtk::AlertDialog::builder()
+                            .message(state.tr("恢复完成")).detail(detail).modal(true)
+                            .buttons([state.tr("退出")]).default_button(0).build();
+                        let _ = dialog.choose_future(Some(&win)).await;
+                        win.destroy();
+                        if let Some(application) = application { application.quit(); }
+                        drop(guard);
+                        return;
                     }
-                    let dialog = gtk::AlertDialog::builder()
-                        .message(state.tr("恢复完成")).detail(detail).modal(true)
-                        .buttons([state.tr("退出")]).default_button(0).build();
-                    let _ = dialog.choose_future(Some(&win)).await;
-                    win.destroy();
-                    if let Some(application) = application { application.quit(); }
-                    drop(guard);
-                    return;
-                }
-                let msg = state.tr("备份已保存");
+                    let msg = state.tr("备份已保存");
                     status.set_label(&msg);
                     if let Some(p) = parent_weak.upgrade() {
                         crate::ui::show_toast(&p, &msg);
@@ -1012,18 +1454,17 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
                 } else {
                     status.set_label(&state.tr("操作失败，请重试"));
                 }
-            win.set_deletable(true);
-            win.set_sensitive(true);
-            drop(guard);
+                win.set_deletable(true);
+                win.set_sensitive(true);
+                drop(guard);
             });
         });
     }
     backup_sec.append(&backup_actions);
 
-    // --- Section 6: 存储与诊断 ---
-    let maintenance_sec = group("存储空间");
     storage(&maintenance_sec, &win, &app);
-    let about = group("关于");
+    for control in auto_controls { about.append(&control); }
+    crate::ui::updates::controls(&about, &win, &app);
     crate::diagnostics::controls(&about, &win, &app, &status);
 
     // Restore theme if user closes settings without saving
@@ -1035,15 +1476,77 @@ pub fn open(parent: &gtk::ApplicationWindow, app: Rc<App>) {
         });
     }
 
+    let empty = gtk::Label::new(Some(&app.tr("没有结果")));
+    empty.set_visible(false);
+    empty.set_margin_top(16);
+    pane.prepend(&empty);
+    let indexed: Vec<_> = cards.into_iter().map(|(group, title, body)| {
+        let sections = std::iter::successors(body.first_child(), |child| child.next_sibling())
+            .filter_map(|widget| widget.downcast::<gtk::Box>().ok())
+            .map(|card| {
+                let caption = card.first_child().map(|w| setting_caption(&w)).unwrap_or_default();
+                let rows = settings_rows(&card);
+                (card, caption.to_lowercase(), rows)
+            }).collect::<Vec<_>>();
+        (group, title, sections)
+    }).collect();
     picker.set_selected(0);
-    picker.connect_selected_notify(move |menu| {
-        if let Some(jump) = nav_buttons.borrow().get(menu.selected() as usize) {
-            if !jump.has_css_class("park-sidebar-active") {
-                jump.emit_clicked();
-            }
+    let indices = menu_indices.clone();
+    let buttons = nav_buttons.clone();
+    let changed = picker.connect_selected_notify(move |menu| {
+        let index = indices.borrow().get(menu.selected() as usize).copied();
+        if let Some(index) = index {
+            let jump = &buttons.borrow()[index as usize];
+            if !jump.has_css_class("park-sidebar-active") { jump.emit_clicked(); }
         }
     });
+    lookup.connect_changed(move |entry| {
+        let term = entry.text().trim().to_lowercase();
+        let buttons = nav_buttons.borrow();
+        let mut titles = Vec::new();
+        let mut indices = Vec::new();
+        for header in &headers { header.set_visible(false); }
+        for (index, (group, title, sections)) in indexed.iter().enumerate() {
+            let page_match = title.to_lowercase().contains(&term);
+            let mut any = false;
+            for (card, caption, rows) in sections {
+                let all = page_match || caption.contains(&term);
+                let mut visible = all;
+                for row in rows {
+                    let show = all || row.caption.contains(&term);
+                    visible |= show;
+                    for widget in &row.widgets {
+                        // Do not override a validation message's own visibility.
+                        if widget.is::<gtk::Label>() { widget.set_child_visible(show); }
+                        else { widget.set_visible(show); }
+                    }
+                }
+                card.set_visible(visible);
+                any |= visible;
+            }
+            buttons[index].set_visible(any);
+            if any {
+                headers[*group].set_visible(true);
+                titles.push(title.as_str());
+                indices.push(index as u32);
+            }
+        }
+        let selected = indices.iter().position(|&i| buttons[i as usize].has_css_class("park-sidebar-active"))
+            .unwrap_or(0);
+        let target = indices.get(selected).copied();
+        empty.set_visible(target.is_none());
+        stack.set_visible(target.is_some());
+        picker.set_sensitive(target.is_some());
+        picker.block_signal(&changed);
+        menu_titles.splice(0, menu_titles.n_items(), &titles);
+        *menu_indices.borrow_mut() = indices;
+        picker.set_selected(selected as u32);
+        picker.unblock_signal(&changed);
+        if let Some(index) = target { buttons[index as usize].emit_clicked(); }
+    });
+    // Give GTK a non-editable initial target before it chooses the first entry.
     win.present();
+    cancel_btn.grab_focus();
 }
 
 // Keep changes in the settings draft until Save. Only remove matching records,
@@ -1140,10 +1643,11 @@ fn search_choices(body: &gtk::Box, app: &Rc<App>) -> SiteToggles {
 }
 
 fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
-    let panel = gtk::Expander::new(Some(&app.tr("存储空间")));
+    let categories = ["书库数据库", "自动备份", "主页数据缓存", "图片与订阅媒体缓存", "下载"]
+        .map(|key| app.tr(key));
+    body.set_tooltip_text(Some(&categories.join(" · ")));
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    panel.set_child(Some(&content));
-    body.append(&panel);
+    body.append(&content);
     let info = gtk::Label::new(None);
     info.set_xalign(0.);
     info.set_wrap(true);
@@ -1153,25 +1657,28 @@ fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
     let refresh = gtk::Button::with_label(&app.tr("刷新"));
     refresh.set_halign(gtk::Align::Start);
     let weak = refresh.downgrade();
-    panel.connect_expanded_notify(move |p| {
-        if p.is_expanded() {
-            if let Some(b) = weak.upgrade() {
-                b.emit_clicked();
-            }
+    content.connect_map(move |_| {
+        if let Some(b) = weak.upgrade() {
+            b.emit_clicked();
         }
     });
     let state = app.clone();
     let group = content.downgrade();
+    let refreshing = Rc::new(std::cell::Cell::new(false));
+    let pending = refreshing.clone();
     refresh.connect_clicked(move |_| {
         let Some(group) = group.upgrade() else {
             return;
         };
-        if !group.is_sensitive() {
+        if !group.is_sensitive() || refreshing.replace(true) {
             return;
         }
-        group.set_sensitive(false);
-        let (app, info) = (state.clone(), info.clone());
-        info.set_label(&app.tr("加载中…"));
+        let (app, info, refreshing) = (state.clone(), info.clone(), refreshing.clone());
+        let initial = info.text().is_empty();
+        if initial {
+            group.set_sensitive(false);
+            info.set_label(&app.tr("加载中…"));
+        }
         glib::spawn_future_local(async move {
             let (store, cache, backups) = (
                 app.store.clone(),
@@ -1185,7 +1692,10 @@ fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
                 )
             })
             .await;
-            group.set_sensitive(true);
+            refreshing.set(false);
+            if initial {
+                group.set_sensitive(true);
+            }
             let Ok(Ok(record)) = usage else {
                 info.set_label(&app.tr("加载失败"));
                 return;
@@ -1195,7 +1705,7 @@ fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
                 ("书库数据库", record.database),
                 ("自动备份", record.backups),
                 ("主页数据缓存", record.home_cache),
-                ("媒体缓存", record.media_cache),
+                ("图片与订阅媒体缓存", record.media_cache),
                 ("下载", record.downloads.values().sum()),
             ] {
                 lines.push(format!("{}   {}", app.tr(key), glib::format_size(size)));
@@ -1207,10 +1717,12 @@ fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
         });
     });
     content.append(&refresh);
-    let clear_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    for (name, home) in [("主页数据缓存", true), ("媒体缓存", false)] {
+    let clear_bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    for (name, home) in [("主页数据缓存", true), ("图片与订阅媒体缓存", false)] {
         let caption = format!("{} · {}", app.tr("清除"), app.tr(name));
         let btn = gtk::Button::with_label(&caption);
+        btn.add_css_class("park-danger");
+        let pending = pending.clone();
         let (parent, app, msg, group, reload) = (
             win.downgrade(),
             app.clone(),
@@ -1224,6 +1736,9 @@ fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
             else {
                 return;
             };
+            if pending.get() {
+                return;
+            }
             let (app, msg, caption) = (app.clone(), msg.clone(), caption.clone());
             glib::spawn_future_local(async move {
                 let confirm = gtk::AlertDialog::builder()
@@ -1256,9 +1771,9 @@ fn storage(body: &gtk::Box, win: &gtk::Window, app: &Rc<App>) {
     content.append(&status);
 }
 
-fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> {
+fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, gtk::Widget> {
     let current = app.pref("blockPresets");
-    let panel = gtk::Expander::new(Some(&app.tr("预设屏蔽")));
+    let panel = gtk::Expander::new(Some(&app.tr("预设屏蔽规则")));
     let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
     parent.append(&panel);
     panel.set_child(Some(&list));
@@ -1274,7 +1789,7 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
         let flags = [
             ("on", "已启用"),
             ("title", "同时匹配标题"),
-            ("strong", "强力模式"),
+            ("strong", "匹配更宽泛的关键词"),
         ]
         .map(|(key, name)| {
             let b = gtk::CheckButton::with_label(&app.tr(name));
@@ -1283,22 +1798,39 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
             (key, b)
         });
         let mut sections = vec![];
-        for (key, title) in [("entries", "普通规则"), ("strongEntries", "扩大范围规则")] {
+        for (key, title) in [("entries", "普通规则"), ("strongEntries", "宽泛关键词")] {
             let block = section(&box_, &app.tr(title));
             let insert = gtk::Button::with_label(&app.tr("添加"));
             let fields = gtk::Box::new(gtk::Orientation::Vertical, 4);
             block.append(&fields);
             let (hint, remove) = (app.tr("多语言别名（每行一个）"), app.tr("删除"));
             let add = move |name: &str, words: &str| {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                let term = gtk::Entry::builder().text(name).hexpand(true).build();
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let term = gtk::Entry::builder()
+                    .text(name)
+                    .hexpand(true)
+                    .valign(gtk::Align::Start)
+                    .build();
                 let aliases = gtk::TextView::builder()
                     .hexpand(true)
                     .accepts_tab(false)
+                    .wrap_mode(gtk::WrapMode::WordChar)
+                    .top_margin(4)
+                    .bottom_margin(4)
+                    .left_margin(6)
+                    .right_margin(6)
                     .tooltip_text(&hint)
                     .build();
                 aliases.buffer().set_text(words);
+                let aliases_scroll = gtk::ScrolledWindow::builder()
+                    .child(&aliases)
+                    .has_frame(true)
+                    .hexpand(true)
+                    .min_content_height(48)
+                    .build();
                 let del = gtk::Button::with_label(&remove);
+                del.set_valign(gtk::Align::Start);
+                del.add_css_class("park-danger");
                 let weak = row.downgrade();
                 del.connect_clicked(move |_| {
                     if let Some(r) = weak.upgrade() {
@@ -1308,7 +1840,7 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
                     }
                 });
                 row.append(&term);
-                row.append(&aliases);
+                row.append(&aliases_scroll);
                 row.append(&del);
                 row
             };
@@ -1333,7 +1865,7 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
             block.append(&insert);
             sections.push((key, fields));
         }
-        groups.push((id, flags, sections));
+        groups.push((id, card, flags, sections));
     }
     move || {
         let mut out = if current.is_object() {
@@ -1341,7 +1873,7 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
         } else {
             json!({})
         };
-        for (id, flags, sections) in &groups {
+        for (id, card, flags, sections) in &groups {
             let mut config = json!({"aliases":{}});
             for (key, b) in flags {
                 config[*key] = json!(b.is_active())
@@ -1351,11 +1883,27 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
                 let mut node = block.first_child();
                 while let Some(row) = node {
                     node = row.next_sibling();
-                    let term = row.first_child().and_downcast::<gtk::Entry>().ok_or(())?;
+                    let term = row.first_child().and_downcast::<gtk::Entry>().ok_or_else(|| panel.clone().upcast::<gtk::Widget>())?;
                     let buf = term
                         .next_sibling()
-                        .and_downcast::<gtk::TextView>()
-                        .ok_or(())?
+                        .and_then(|w| {
+                            if let Ok(tv) = w.clone().downcast::<gtk::TextView>() {
+                                Some(tv)
+                            } else {
+                                w.downcast::<gtk::ScrolledWindow>()
+                                    .ok()
+                                    .and_then(|s| s.child())
+                                    .and_then(|c| {
+                                        c.clone().downcast::<gtk::TextView>().ok().or_else(|| {
+                                            c.downcast::<gtk::Viewport>()
+                                                .ok()
+                                                .and_then(|v| v.child())
+                                                .and_then(|inner| inner.downcast::<gtk::TextView>().ok())
+                                        })
+                                    })
+                            }
+                        })
+                        .ok_or_else(|| panel.clone().upcast::<gtk::Widget>())?
                         .buffer();
                     let words = buf.text(&buf.start_iter(), &buf.end_iter(), false);
                     let aliases = words
@@ -1371,7 +1919,9 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
                         || !config["aliases"][&raw].is_null()
                         || park_ffi::block_rule_error(raw.clone()).is_some()
                     {
-                        return Err(());
+                        panel.set_expanded(true);
+                        card.set_expanded(true);
+                        return Err(term.upcast());
                     }
                     config["aliases"][&raw] = json!(aliases);
                     entries.push(raw);
@@ -1382,6 +1932,6 @@ fn edit_presets(app: &App, parent: &gtk::Box) -> impl Fn() -> Result<Value, ()> 
         }
         park_domain::settings::valid("blockPresets", &out)
             .then_some(out)
-            .ok_or(())
+            .ok_or_else(|| panel.clone().upcast())
     }
 }

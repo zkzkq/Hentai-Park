@@ -26,9 +26,101 @@ public sealed class ImagePipeline
     // 只记住本次运行中通过浏览器成功下载并通过格式检查的站点与主机组合。
     private readonly ConcurrentDictionary<(string Site, string Host), bool> _browserHosts = new();
     public Func<SourceManifest, Uri, IReadOnlyDictionary<string, string>, CancellationToken, Task<byte[]>>? BrowserImage { get; set; }
-    private readonly SemaphoreSlim _disk = new(1, 1);
+    private readonly SemaphoreSlim _clearGate = new(1, 1);
+    private readonly Lock _gateLock = new();
+    private int _activeDiskOps;
+    private bool _clearing;
     private long _generation;
+    private TaskCompletionSource _cleared = CompletedSignal();
+    private TaskCompletionSource _drained = CompletedSignal();
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _pendingImages = new();
+
+    private const int MaxMemoryCacheBytes = 32 * 1024 * 1024;
+    private const int MaxMemoryEntryBytes = 1024 * 1024;
+    private readonly Lock _memLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, byte[] Bytes)>> _memMap = new(StringComparer.Ordinal);
+    private readonly LinkedList<(string Key, byte[] Bytes)> _memLru = new();
+    private long _memBytes;
+
+    private static TaskCompletionSource CompletedSignal()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.SetResult();
+        return tcs;
+    }
+
+    private async Task<long> EnterDiskOpAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_gateLock)
+            {
+                if (!_clearing)
+                {
+                    if (++_activeDiskOps == 1)
+                        _drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return _generation;
+                }
+                wait = _cleared.Task;
+            }
+            await wait.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private void ExitDiskOp()
+    {
+        TaskCompletionSource? signal = null;
+        lock (_gateLock)
+        {
+            if (--_activeDiskOps == 0) signal = _drained;
+        }
+        signal?.TrySetResult();
+    }
+
+    private byte[]? TryReadMemoryCache(string key)
+    {
+        lock (_memLock)
+        {
+            if (!_memMap.TryGetValue(key, out var node)) return null;
+            _memLru.Remove(node);
+            _memLru.AddFirst(node);
+            return node.Value.Bytes;
+        }
+    }
+
+    private void WriteMemoryCache(string key, byte[] bytes)
+    {
+        if (bytes.Length == 0 || bytes.Length > MaxMemoryEntryBytes) return;
+        lock (_memLock)
+        {
+            if (_memMap.TryGetValue(key, out var existing))
+            {
+                _memBytes -= existing.Value.Bytes.Length;
+                _memLru.Remove(existing);
+                _memMap.Remove(key);
+            }
+            while (_memBytes + bytes.Length > MaxMemoryCacheBytes && _memLru.Last is { } oldest)
+            {
+                _memBytes -= oldest.Value.Bytes.Length;
+                _memMap.Remove(oldest.Value.Key);
+                _memLru.RemoveLast();
+            }
+            var node = _memLru.AddFirst((key, bytes));
+            _memMap[key] = node;
+            _memBytes += bytes.Length;
+        }
+    }
+
+    private void ClearMemoryCache()
+    {
+        lock (_memLock)
+        {
+            _memMap.Clear();
+            _memLru.Clear();
+            _memBytes = 0;
+        }
+    }
 
     public ImagePipeline(ParkHttpService http, Func<SourceManifest, CancellationToken, Task<SourceManifest>> imageManifest)
     {
@@ -216,75 +308,108 @@ public sealed class ImagePipeline
     private async Task<byte[]> ReadOrLoadAsync(string cacheFile, Func<Task<byte[]>> load,
         CancellationToken ct, bool refresh)
     {
-        long generation;
-        await _disk.WaitAsync(ct).ConfigureAwait(false);
+        long generation = await EnterDiskOpAsync(ct).ConfigureAwait(false);
         try
         {
-            generation = _generation;
-            if (!refresh && File.Exists(cacheFile))
+            if (!refresh)
             {
-                var file = new FileInfo(cacheFile);
-                if (!file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                if (TryReadMemoryCache(cacheFile) is { } memHit) return memHit;
+                if (File.Exists(cacheFile))
                 {
-                    if (file.Length is > 0 and <= MaxImageBytes)
+                    var file = new FileInfo(cacheFile);
+                    if (!file.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     {
-                        var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
-                        if (IsSupportedImageMagic(cached)) return cached;
+                        if (file.Length is > 0 and <= MaxImageBytes)
+                        {
+                            var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
+                            if (IsSupportedImageMagic(cached))
+                            {
+                                WriteMemoryCache(cacheFile, cached);
+                                return cached;
+                            }
+                        }
+                        file.Delete();
                     }
-                    file.Delete();
                 }
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             // A removed or unreadable cache entry is a miss, not a failed network load.
-            generation = _generation;
         }
-        finally { _disk.Release(); }
+        finally { ExitDiskOp(); }
 
         var decoded = await load().ConfigureAwait(false);
 
-        await _disk.WaitAsync(ct).ConfigureAwait(false);
+        var writeGen = await EnterDiskOpAsync(ct).ConfigureAwait(false);
         try
         {
-            if (generation == _generation)
+            if (writeGen == generation)
+            {
+                WriteMemoryCache(cacheFile, decoded);
                 await AppPaths.WriteFileAtomicAsync(cacheFile, decoded, ct).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             // Disk cache failure never blocks image rendering
         }
-
-        finally { _disk.Release(); }
+        finally { ExitDiskOp(); }
         return decoded;
     }
 
+    private static IEnumerable<FileInfo> CacheFiles()
+    {
+        var root = new DirectoryInfo(Path.Combine(AppPaths.CacheDir, "images"));
+        if (!root.Exists) yield break;
+        if (root.Attributes.HasFlag(FileAttributes.ReparsePoint) || root.Parent!.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException();
+        foreach (var partition in root.EnumerateDirectories())
+        {
+            if (partition.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+            foreach (var file in partition.EnumerateFiles("*.img"))
+            {
+                var key = Path.GetFileNameWithoutExtension(file.Name);
+                if (key.Length == 64 && key.All(char.IsAsciiHexDigit) && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    yield return file;
+            }
+        }
+    }
+
+    public Task<long> CacheBytesAsync() => Task.Run(() => CacheFiles().Sum(file => file.Length));
+
     public async Task ClearCacheAsync()
     {
-        await _disk.WaitAsync().ConfigureAwait(false);
+        await _clearGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            _generation++;
+            Task wait;
+            lock (_gateLock)
+            {
+                _clearing = true;
+                _cleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _generation++;
+                wait = _drained.Task;
+            }
+            ClearMemoryCache();
+            await wait.ConfigureAwait(false);
             await Task.Run(() =>
             {
-                var root = new DirectoryInfo(Path.Combine(AppPaths.CacheDir, "images"));
-                if (!root.Exists) return;
-                if (root.Attributes.HasFlag(FileAttributes.ReparsePoint) || root.Parent!.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                    throw new IOException();
-                foreach (var partition in root.EnumerateDirectories())
-                {
-                    if (partition.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
-                    foreach (var file in partition.EnumerateFiles("*.img"))
-                    {
-                        var key = Path.GetFileNameWithoutExtension(file.Name);
-                        if (key.Length == 64 && key.All(char.IsAsciiHexDigit) && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                            file.Delete();
-                    }
-                }
+                foreach (var file in CacheFiles()) file.Delete();
             }).ConfigureAwait(false);
         }
-        finally { _disk.Release(); }
+        finally
+        {
+            TaskCompletionSource signal;
+            lock (_gateLock)
+            {
+                _clearing = false;
+                signal = _cleared;
+            }
+            signal.TrySetResult();
+            _clearGate.Release();
+        }
     }
 
     public static byte[] ProcessImagePayload(byte[] raw, ImageDecryptSpec? decryptSpec, string? imageUrl = null)

@@ -134,7 +134,8 @@ extension ProgressSession {
   }
 
   public func charts(_ library: SourceLibrary, locale: String) async throws -> [SiteChart] {
-    let sources = try await installedSites(library).filter(\.rankings)
+    let hidden = Set(try await privacySettings().hiddenDomains ?? [])
+    let sources = try await installedSites(library).filter { $0.rankings && !hidden.contains($0.category ?? "other") }
     let root = directory
     return try await run { _, request in
       let service = try library.service(directory: root, request: request)
@@ -148,6 +149,7 @@ extension ProgressSession {
         for row in rows {
           guard let key = row["key"] as? String, !key.isEmpty,
                 let category = (row["category"] as? String) ?? site.category else { throw SiteReadError.malformed }
+          if hidden.contains(category) { continue }
           let section = row["section"] as? String ?? (site.rankingOnly == true ? "market" : "site")
           let kind = row["kind"] as? String ?? "work"
           guard ["market","site"].contains(section), ["work","seller","actress","genre"].contains(kind) else { continue }

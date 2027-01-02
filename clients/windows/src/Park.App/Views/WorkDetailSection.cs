@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Park.App.Controls;
@@ -19,41 +20,39 @@ internal static class WorkDetailSection
         TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
     };
 
-    internal static FlowWrapPanel Cards(IReadOnlyList<WorkItem> works, SourceManifest? source,
+    internal static FluidCardGridPanel Cards(IReadOnlyList<WorkItem> works, SourceManifest? source,
         WorkNavigationCallbacks navigation, DiscoveryTitles titles)
     {
         var aspect = CoverLayoutHelper.ComputeBatchAspect(works, source?.Type, source?.Category);
-        var grid = new FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 14, Tag = aspect };
-        AppendCards(grid, works, navigation, titles);
-        grid.SizeChanged += (_, args) =>
-        {
-            var available = args.NewSize.Width;
-            if (available <= 0 || available == args.PreviousSize.Width) return;
-            var columns = CoverLayoutHelper.ComputeGridColumns(available, aspect);
-            var width = CoverLayoutHelper.ComputeFluidItemWidth(available, columns, grid.HorizontalSpacing);
-            foreach (FrameworkElement card in grid.Children) card.Width = width;
-        };
+        var grid = new FluidCardGridPanel { Aspect = aspect, HorizontalSpacing = 10, VerticalSpacing = 14 };
+        AppendCards(grid, works, ShortVideoNavigation.ForList(grid, navigation, works), titles);
         return grid;
     }
 
-    private static void AppendCards(FlowWrapPanel grid, IReadOnlyList<WorkItem> works, WorkNavigationCallbacks navigation, DiscoveryTitles titles)
+    private static void AppendCards(FluidCardGridPanel grid, IReadOnlyList<WorkItem> works, WorkNavigationCallbacks navigation, DiscoveryTitles titles)
     {
-        var width = grid.Children.FirstOrDefault() is FrameworkElement first ? first.Width : 186;
         foreach (var work in works)
-            grid.Children.Add(WorkCardBuilder.CreateCard(work, navigation, width, showSource: false, aspectRatio: (double)grid.Tag, bindTitle: titles.Bind));
+            grid.Children.Add(WorkCardBuilder.CreateCard(work, navigation, width: double.NaN, showSource: false, aspectRatio: grid.Aspect, bindTitle: titles.Bind));
     }
 
     internal static FrameworkElement Create(WorkDetail detail, SourceManifest? source, bool comments,
         WorkNavigationCallbacks navigation, ReviewSitePage review, Func<string, string, FrameworkElement> contentLink, DiscoveryTitles titles, JsonObject? parent = null)
     {
-        var panel = new StackPanel { Spacing = 8 };
-        var rows = new StackPanel { Spacing = 8 };
+        var colors = ParkTheme.Current;
+        var rows = new StackPanel { Spacing = 12 };
         var actions = new StackPanel { Spacing = 6 };
-        var contents = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
+
+        void ShowProgress()
+        {
+            if (actions.Children.FirstOrDefault() is ProgressRing) return;
+            // 翻页时保留“加载更多”的高度，避免替换为较小的进度环时页面缩短。
+            if (!comments) actions.MinHeight = actions.ActualHeight;
+            actions.Children.Clear();
+            actions.Children.Add(new ProgressRing { IsActive = true, Width = 24, Height = 24 });
+        }
+
+        var contents = new StackPanel { Spacing = 8 };
         var sorting = new ComboBox { Header = L.Tr("排序"), Visibility = Visibility.Collapsed };
-        contents.Children.Add(sorting);
-        contents.Children.Add(rows);
-        contents.Children.Add(actions);
         int page = 1;
         JsonNode? cursor = null;
         bool loaded = false;
@@ -65,33 +64,71 @@ internal static class WorkDetailSection
         bool? interrupted = null;
         var inline = parent?["replies"] as JsonArray;
         bool remote = parent is null || (bool?)parent["repliesAvailable"] == true;
+        Button? refreshButton = null;
+        if (comments && remote)
+        {
+            refreshButton = ParkKit.TonalButton(L.Tr("刷新"), "\uE72C");
+            refreshButton.Visibility = Visibility.Collapsed;
+            refreshButton.VerticalAlignment = VerticalAlignment.Bottom;
+            var toolbar = new FlowWrapPanel { HorizontalSpacing = 12, VerticalSpacing = 6 };
+            toolbar.Children.Add(sorting);
+            toolbar.Children.Add(refreshButton);
+            contents.Children.Add(toolbar);
+        }
+        contents.Children.Add(rows);
+        contents.Children.Add(actions);
+        var replyCount = parent?["replyCount"]?.ToString() ?? (remote ? null : inline?.Count.ToString());
         string heading = parent is null ? L.Tr(comments ? "评论" : "相关作品") :
-            L.Tr("查看回复 · {count}", new Dictionary<string, object?> { ["count"] = parent["replyCount"]?.ToString() ?? (inline?.Count ?? 0).ToString() });
+            replyCount is null ? L.Tr("查看回复") :
+            L.Tr("查看回复 · {count}", new Dictionary<string, object?> { ["count"] = replyCount });
         var recommendations = comments ? new List<WorkItem>() :
             detail.Related.Where(w => !AppHost.Instance.CurrentBlockEngine.IsBlocked(w)).ToList();
-        var header = ParkKit.TonalButton(heading, onClick: () =>
+        FrameworkElement panel;
+        if (comments)
         {
-            var open = contents.Visibility == Visibility.Collapsed;
-            contents.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-            if (open && interrupted.HasValue) ResumeInterrupted();
-            else if (open && !loaded)
+            var title = new TextBlock
             {
+                Text = heading, FontSize = parent is null ? 18 : 14,
+                TextWrapping = TextWrapping.Wrap,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
+            };
+            var header = new Grid { ColumnSpacing = 8 };
+            if (parent is null)
+            {
+                header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                header.ColumnDefinitions.Add(new());
+                header.Children.Add(new FontIcon { Glyph = "\uE8BD", FontSize = 18, Foreground = colors.Primary, VerticalAlignment = VerticalAlignment.Center });
+                Grid.SetColumn(title, 1);
+            }
+            header.Children.Add(title);
+            var expander = new Expander
+            {
+                Header = header, Content = contents, HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(parent is null ? 12 : 8), CornerRadius = new CornerRadius(parent is null ? 12 : 6),
+            };
+            AutomationProperties.SetName(expander, heading);
+            panel = expander;
+            expander.Expanding += (_, _) =>
+            {
+                if (interrupted.HasValue) { ResumeInterrupted(); return; }
+                if (loaded) return;
                 if (inline is not null && rows.Children.Count == 0)
                     foreach (var reply in inline.OfType<JsonObject>())
                         if (reply["id"]?.ToString() is { Length: > 0 } key && seen.Add(key))
                             rows.Children.Add(CommentWithReplies(reply));
                 if (remote) _ = Load();
                 else loaded = true;
-            }
-        });
-        if (comments) panel.Children.Add(header);
+            };
+        }
         else
         {
-            panel.Children.Add(Heading(heading));
-            contents.Visibility = Visibility.Visible;
+            // 在占位首次测量时就计入加载指示器，避免 Loaded 后再撑高一行。
+            ShowProgress();
+            panel = new StackPanel { Spacing = 8, Children = { Heading(heading), contents } };
             if (recommendations.Count > 0) rows.Children.Add(Cards(recommendations, source, navigation, titles));
         }
-        panel.Children.Add(contents);
+        if (refreshButton != null) refreshButton.Click += (_, _) => _ = Load(true);
         sorting.SelectionChanged += (_, _) =>
         {
             if (buildingSorts || sorting.SelectedItem is not ComboBoxItem { Tag: string next } || next == sort) return;
@@ -116,7 +153,7 @@ internal static class WorkDetailSection
 
         void ResumeInterrupted()
         {
-            if (interrupted is not bool refresh || pending is not null || !panel.IsLoaded || contents.Visibility != Visibility.Visible) return;
+            if (interrupted is not bool refresh || pending is not null || !panel.IsLoaded || panel is Expander { IsExpanded: false }) return;
             interrupted = null;
             _ = Load(refresh);
         }
@@ -126,7 +163,15 @@ internal static class WorkDetailSection
             var comment = Comment(row, source, contentLink, titles);
             if ((bool?)row["repliesAvailable"] == true || row["replies"] is JsonArray { Count: > 0 })
                 comment.Children.Add(Create(detail, source, true, navigation, review, contentLink, titles, row));
-            return comment;
+            return new Border
+            {
+                Background = parent is null ? colors.Card : null,
+                BorderBrush = parent is null ? colors.OutlineVariant : colors.Outline,
+                BorderThickness = parent is null ? new Thickness(1) : new Thickness(2, 0, 0, 0),
+                CornerRadius = new CornerRadius(parent is null ? 12 : 0),
+                Padding = parent is null ? new Thickness(16, 12, 16, 12) : new Thickness(10, 0, 0, 0),
+                Child = comment,
+            };
         }
 
         async Task Load(bool refresh = false)
@@ -134,8 +179,9 @@ internal static class WorkDetailSection
             if (pending is not null) return;
             using var active = new CancellationTokenSource();
             pending = active;
-            actions.Children.Clear();
-            actions.Children.Add(new ProgressRing { IsActive = true, Width = 24, Height = 24 });
+            var firstRecommendations = !comments && !loaded;
+            if (refreshButton != null) refreshButton.IsEnabled = false;
+            ShowProgress();
             try
             {
                 var requestedPage = refresh ? 1 : page;
@@ -166,9 +212,15 @@ internal static class WorkDetailSection
                 }
                 else
                 {
-                    if (replace) rows.Children.Clear();
-                    if (rows.Children.FirstOrDefault() is FlowWrapPanel grid) AppendCards(grid, incoming, navigation, titles);
-                    else if (incoming.Count > 0) rows.Children.Add(Cards(incoming, source, navigation, titles));
+                    if (replace)
+                    {
+                        rows.Children.Clear();
+                        recommendations.Clear();
+                    }
+                    recommendations.AddRange(incoming);
+                    if (rows.Children.FirstOrDefault() is FluidCardGridPanel grid)
+                        AppendCards(grid, incoming, ShortVideoNavigation.ForList(grid, navigation, recommendations), titles);
+                    else if (recommendations.Count > 0) rows.Children.Add(Cards(recommendations, source, navigation, titles));
                 }
                 if (result.Sorts is { Count: > 0 } options && parent is null)
                 {
@@ -194,8 +246,8 @@ internal static class WorkDetailSection
                 actions.Children.Clear();
                 if (more) actions.Children.Add(ParkKit.TonalButton(L.Tr("加载更多"), onClick: () => _ = Load()));
                 else if (rows.Children.Count == 0)
-                    actions.Children.Add(new TextBlock { Text = L.Tr(comments ? "暂无评论" : "暂无内容") });
-                if (comments && remote) actions.Children.Add(ParkKit.TonalButton(L.Tr("刷新"), onClick: () => _ = Load(true)));
+                    actions.Children.Add(new TextBlock { Text = L.Tr(comments ? "暂无评论" : "暂无内容"), TextWrapping = TextWrapping.Wrap, Foreground = colors.OnSurfaceVariant });
+                if (refreshButton != null) refreshButton.Visibility = Visibility.Visible;
             }
             catch (Exception) when (active.IsCancellationRequested)
             {
@@ -204,14 +256,18 @@ internal static class WorkDetailSection
             catch
             {
                 actions.Children.Clear();
-                actions.Children.Add(new TextBlock { Text = L.Tr("站点加载失败，请重试") });
-                actions.Children.Add(ParkKit.TonalButton(L.Tr("重试"), onClick: () => _ = Load(refresh)));
+                actions.Children.Add(new TextBlock { Text = L.Tr("站点加载失败，请重试"), TextWrapping = TextWrapping.Wrap, Foreground = colors.Error });
+                actions.Children.Add(ParkKit.TonalButton(L.Tr("重试"), "\uE72C", onClick: () => _ = Load(refresh)));
             }
             finally
             {
                 if (ReferenceEquals(pending, active))
                 {
+                    actions.MinHeight = 0;
+                    if (firstRecommendations && !active.IsCancellationRequested)
+                        ScrollAnchoring.PreserveBottomForLayout(panel);
                     pending = null;
+                    if (refreshButton != null) refreshButton.IsEnabled = true;
                     ResumeInterrupted();
                 }
             }
@@ -221,9 +277,13 @@ internal static class WorkDetailSection
     private static StackPanel Comment(JsonObject row, SourceManifest? source, Func<string, string, FrameworkElement> contentLink, DiscoveryTitles titles)
     {
         if (row["body"] is not JsonArray body) throw new FormatException();
-        var view = new StackPanel { Spacing = 4 };
+        var view = new StackPanel { Spacing = 8 };
+        var byline = new FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 2 };
         if (row["author"]?["name"]?.ToString() is { Length: > 0 } author)
-            view.Children.Add(new TextBlock { Text = author, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+            byline.Children.Add(new TextBlock { Text = author, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        if (row["date"]?.ToString() is { Length: > 0 } date)
+            byline.Children.Add(new TextBlock { Text = date, FontSize = 12, Foreground = ParkTheme.Current.OnSurfaceVariant, TextWrapping = TextWrapping.Wrap });
+        if (byline.Children.Count > 0) view.Children.Add(byline);
         const int previewLength = 800;
         var content = new StackPanel { Spacing = 4 };
         view.Children.Add(content);

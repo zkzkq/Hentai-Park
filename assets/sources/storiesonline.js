@@ -110,7 +110,7 @@
     },
     key: 'storiesonline',
     name: 'StoriesOnline',
-    version: '0.0.10', minAppVersion: '0.9.2',
+    version: '0.0.11', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'en',
@@ -119,7 +119,8 @@
     domains: ['storiesonline.net'],
     description:
       '英文长短篇与连载小说，支持推荐、搜索与章节目录；部分正文需要登录',
-    network: { mode: 'native', vpnHint: true },
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://storiesonline.net'}], mode: 'native', vpnHint: true },
     account: {
       type: 'cookies',
       title: '站点账号',

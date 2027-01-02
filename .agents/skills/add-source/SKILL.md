@@ -9,6 +9,8 @@ description: 新增或大改一个 HentaiPark 站点插件（assets/sources/*.js
 
 ## 1. 先调查，再声明
 
+- 对照[域名优先级与站点诊断](../../../docs/SOURCE_API.md#域名优先级与站点诊断)声明 `network.endpoints` 和 `diagnostics.checks`。逐一确认同站归属、内容标识和权限，区分浏览域名、API 与独立资源域名。检查时遵守固定入口，避免写入或登录。更新共享模板后重新生成并核对全部受影响的条目。
+
 - 通过真实请求确认站点能力：首页有哪些入口（推荐 / 排行 / 热门 / 最新）、分页方式（页号还是游标）、搜索接口、详情结构、图片或视频地址、是否需要登录、Cloudflare 或年龄确认。
 - 必须评估是否需要项目已有的无感交互框架，并记录判断依据；结合验证页、跳转和会话要求检查，不能仅凭一次 HTTP 200 判定不需要。框架通过隐藏浏览器会话处理支持的站点验证，能力与限制见 `docs/SOURCE_API.md` 的网络章节。
 - 按内容行为选择 `type`，按站点分类选择 `category`。可用值见 `assets/public-contract.json` 的 `sourceProtocol.types` 和 `sourceProtocol.categories`。

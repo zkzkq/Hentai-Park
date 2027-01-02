@@ -57,6 +57,7 @@ internal suspend fun readSubscriptionPost(reader: ManualSiteReader, context: Con
     } while (true)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, revision: Int,
                                 open: (SubscriptionRead) -> Unit) {
@@ -69,7 +70,6 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
     var loadFailed by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     var editFailed by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
     var deletion by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -125,14 +125,16 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             finally { editing = false }
         }
     }
-    Box(Modifier.padding(horizontal=16.dp)) {
-        ParkTool(prefs.tr("管理"), R.drawable.more_action, enabled = rows.isNotEmpty() && !editing && !loading) { menu=true }
-        DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem(text = { Text(prefs.tr("全部标为已读")) }, onClick = {
-                menu = false
-                change { store.readAllSubscriptionEvents() }
-            })
-            DropdownMenuItem(text = { Text(prefs.tr("清空订阅更新")) }, onClick = { menu = false; deletion = "" })
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
+        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+    ) {
+        val actionsEnabled = rows.isNotEmpty() && !editing && !loading
+        ParkTool(prefs.tr("全部标为已读"), R.drawable.read_action, enabled = actionsEnabled) {
+            change { store.readAllSubscriptionEvents() }
+        }
+        ParkTool(prefs.tr("清空订阅更新"), R.drawable.delete_action, enabled = actionsEnabled) {
+            deletion = ""
         }
     }
     HorizontalDivider(Modifier.padding(horizontal=16.dp), color=MaterialTheme.colorScheme.outlineVariant)
@@ -172,7 +174,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             confirmButton = { TextButton(onClick = {
                 deletion = null
                 change { store.removeSubscriptionEvents(key.ifEmpty { null }) }
-            }) { Text(prefs.tr(if (key.isEmpty()) "清空" else "删除")) } },
+            }) { Text(prefs.tr(if (key.isEmpty()) "清空" else "删除"), color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { deletion = null }) { Text(prefs.tr("取消")) } })
     }
 }
